@@ -17,6 +17,8 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 import kotlin.random.Random
 
@@ -43,13 +45,17 @@ class PrSocialEngine(
 ) {
     private val statsRepo = StatsRepository.getInstance(context)
     private val prefsRepo = AutomationPreferences.getInstance(context)
+    private val diagPrefs = context.getSharedPreferences("pr_social_engine_diag", Context.MODE_PRIVATE)
 
     private val _state = MutableStateFlow(AutomationUiState())
     val state: StateFlow<AutomationUiState> = _state.asStateFlow()
 
     private var loopJob: Job? = null
+    @Volatile
+    private var isEngineActiveFlag: Boolean = false
     private var lastActivityMs: Long = System.currentTimeMillis()
     private val skippedUsernames = mutableMapOf<String, Long>()
+    private val recentFollowedUsernames = mutableMapOf<String, Long>()
     private var takenNextAttempts: Int = 0
     private var consecutiveTakenCount: Int = 0
     private var justCompletedTask: Boolean = false
@@ -57,12 +63,27 @@ class PrSocialEngine(
     private var sessionFollowsForCoffeeBreak: Int = 0
     private var tasksPausedBackoffLevel: Int = 0
 
-    fun isRunning(): Boolean = loopJob?.isActive == true
+    init {
+        val lastReason = diagPrefs.getString("last_stop_reason", null)
+        val lastTime = diagPrefs.getString("last_stop_time_label", null)
+        if (!lastReason.isNullOrBlank()) {
+            val summary = if (!lastTime.isNullOrBlank()) {
+                "Last stop ($lastTime): $lastReason"
+            } else {
+                "Last stop: $lastReason"
+            }
+            _state.value = _state.value.copy(stepText = summary)
+            statsRepo.appendLog(summary)
+        }
+    }
+
+    fun isRunning(): Boolean = isEngineActiveFlag && loopJob?.isActive == true
 
     fun start() {
-        if (loopJob?.isActive == true) return
+        if (loopJob?.isActive == true && isEngineActiveFlag) return
         alarmManager.stopAlarm()
         skippedUsernames.clear()
+        recentFollowedUsernames.clear()
         takenNextAttempts = 0
         consecutiveTakenCount = 0
         justCompletedTask = false
@@ -71,6 +92,7 @@ class PrSocialEngine(
         tasksPausedBackoffLevel = 0
         prefsRepo.refreshPrunedCount()
         lastActivityMs = System.currentTimeMillis()
+        isEngineActiveFlag = true
         _state.value = _state.value.copy(
             status = EngineStatus.RUNNING,
             stepText = "State 1: Loading pr.social..."
@@ -78,19 +100,30 @@ class PrSocialEngine(
         statsRepo.appendLog("Automation started -> ${AppConfig.TARGET_URL}")
 
         loopJob = scope.launch {
-            try {
-                runAutomationLoop()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                statsRepo.appendLog("Engine recovered from error: ${e.localizedMessage}", isError = true)
+            while (isActive && isEngineActiveFlag) {
+                try {
+                    runAutomationLoop()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    statsRepo.appendLog(
+                        "Engine recovered from error: ${t.localizedMessage ?: t::class.java.simpleName}",
+                        isError = true
+                    )
+                    lastActivityMs = System.currentTimeMillis()
+                    delay(1500L)
+                }
             }
         }
     }
 
-    fun stop(reason: String = "Stopped by user") {
+    fun stopEngine(reason: String) {
+        val cleanReason = reason.trim().ifBlank { "Stopped (unspecified)" }
+        val timeLabel = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
+        isEngineActiveFlag = false
         loopJob?.cancel()
         loopJob = null
+        recentFollowedUsernames.clear()
         takenNextAttempts = 0
         consecutiveTakenCount = 0
         justCompletedTask = false
@@ -99,13 +132,23 @@ class PrSocialEngine(
         tasksPausedBackoffLevel = 0
         alarmManager.stopAlarm()
         webViewManager.activeLiveWebTab.value = 0
+
+        diagPrefs.edit()
+            .putString("last_stop_reason", cleanReason)
+            .putString("last_stop_time_label", timeLabel)
+            .putLong("last_stop_timestamp_ms", System.currentTimeMillis())
+            .commit()
+
+        val displayMsg = "Stopped ($timeLabel): $cleanReason"
         _state.value = _state.value.copy(
             status = EngineStatus.IDLE,
-            stepText = reason,
+            stepText = displayMsg,
             currentTargetHandle = ""
         )
-        statsRepo.appendLog(reason)
+        statsRepo.appendLog(displayMsg, isError = !cleanReason.contains("user", ignoreCase = true) && !cleanReason.contains("completed", ignoreCase = true))
     }
+
+    fun stop(reason: String) = stopEngine(reason)
 
     fun updateCountdownState(remainingMs: Long, isNonStop: Boolean) {
         _state.value = _state.value.copy(
@@ -116,7 +159,7 @@ class PrSocialEngine(
 
     fun resumeAfterUserAction() {
         alarmManager.stopAlarm()
-        if (loopJob?.isActive == true) {
+        if (loopJob?.isActive == true && isEngineActiveFlag) {
             lastActivityMs = System.currentTimeMillis()
             _state.value = _state.value.copy(
                 status = EngineStatus.RUNNING,
@@ -136,7 +179,7 @@ class PrSocialEngine(
             delay(2500L)
         }
 
-        while (scope.isActive) {
+        while (scope.isActive && isEngineActiveFlag) {
             try {
                 // If paused for login or captcha, freeze watchdog and wait cleanly
                 if (_state.value.status == EngineStatus.PAUSED_CAPTCHA ||
@@ -182,6 +225,11 @@ class PrSocialEngine(
                     continue
                 }
 
+                if (mainInfo.isFollowsChecking || mainInfo.modalState == "follows_checking") {
+                    performFollowsBeingCheckedCooldown(hasOpenModal = mainInfo.modalState == "follows_checking")
+                    continue
+                }
+
                 if (mainInfo.taskCount > 0) {
                     tasksPausedBackoffLevel = 0
                 }
@@ -192,6 +240,10 @@ class PrSocialEngine(
 
                 // Jump straight into modal if already open
                 when (mainInfo.modalState) {
+                    "follows_checking" -> {
+                        performFollowsBeingCheckedCooldown(hasOpenModal = true)
+                        continue
+                    }
                     "start_ready", "all_taken" -> {
                         handleOpenModalState(mainInfo)
                         continue
@@ -217,6 +269,12 @@ class PrSocialEngine(
                         webViewManager.loadInMainTab(AppConfig.TASKS_URL)
                     }
                     delay(postClickDelayMs())
+                    continue
+                }
+
+                // Handle "Task in progress" top banner -> tap Continue ONCE -> finish or verify
+                if (mainInfo.hasTaskInProgressBanner) {
+                    handleTaskInProgressBanner()
                     continue
                 }
 
@@ -357,6 +415,10 @@ class PrSocialEngine(
                 }
 
                 val opened = modalInfo ?: continue
+                if (opened.isFollowsChecking || opened.modalState == "follows_checking") {
+                    performFollowsBeingCheckedCooldown(hasOpenModal = opened.modalState == "follows_checking")
+                    continue
+                }
                 when (opened.modalState) {
                     "start_ready", "all_taken" -> handleOpenModalState(opened)
                     "in_progress" -> handleInProgressTask(opened)
@@ -364,8 +426,11 @@ class PrSocialEngine(
                 }
             } catch (e: CancellationException) {
                 throw e
-            } catch (e: Exception) {
-                statsRepo.appendLog("Loop iteration recovered: ${e.localizedMessage}", isError = true)
+            } catch (t: Throwable) {
+                statsRepo.appendLog(
+                    "Loop iteration recovered: ${t.localizedMessage ?: t::class.java.simpleName}",
+                    isError = true
+                )
                 delay(1500L)
             }
         }
@@ -378,6 +443,11 @@ class PrSocialEngine(
 
         while (scope.isActive && safetySkipCount < 15) {
             lastActivityMs = System.currentTimeMillis()
+            if (current.isFollowsChecking || current.modalState == "follows_checking") {
+                takenNextAttempts = 0
+                performFollowsBeingCheckedCooldown(hasOpenModal = current.modalState == "follows_checking")
+                return
+            }
             if (current.modalState == "all_taken") {
                 if (takenNextAttempts < 2) {
                     takenNextAttempts++
@@ -394,7 +464,7 @@ class PrSocialEngine(
                         delay(allTakenRetryDelayMs())
                         val nextModal = waitForModalChange(prevUsername = prevUser, timeoutMs = 4000L)
                             ?: inspectMain()
-                        if (nextModal != null && nextModal.modalState != "none") {
+                        if (nextModal != null && (nextModal.modalState != "none" || nextModal.isFollowsChecking)) {
                             current = nextModal
                             safetySkipCount++
                             continue
@@ -438,13 +508,20 @@ class PrSocialEngine(
 
             if (current.modalState == "start_ready") {
                 if (justCompletedTask) {
-                    val preStartWaitMs = Random.nextLong(4500L, 6501L)
-                    val waitEnd = System.currentTimeMillis() + preStartWaitMs
-                    while (scope.isActive && _state.value.status == EngineStatus.RUNNING && System.currentTimeMillis() < waitEnd) {
-                        val remSec = ((waitEnd - System.currentTimeMillis() + 999L) / 1000L).coerceAtLeast(1L)
-                        updateStep("Waiting ${remSec}s before Start (${current.modalUsername})...")
+                    if (isFastMode()) {
+                        val preStartWaitMs = Random.nextLong(1950L, 2151L)
+                        updateStep("Fast Mode: Next Start in 2s (${current.modalUsername})...")
                         lastActivityMs = System.currentTimeMillis()
-                        delay(minOf(500L, (waitEnd - System.currentTimeMillis()).coerceAtLeast(100L)))
+                        delay(preStartWaitMs)
+                    } else {
+                        val preStartWaitMs = Random.nextLong(4500L, 6501L)
+                        val waitEnd = System.currentTimeMillis() + preStartWaitMs
+                        while (scope.isActive && _state.value.status == EngineStatus.RUNNING && System.currentTimeMillis() < waitEnd) {
+                            val remSec = ((waitEnd - System.currentTimeMillis() + 999L) / 1000L).coerceAtLeast(1L)
+                            updateStep("Waiting ${remSec}s before Start (${current.modalUsername})...")
+                            lastActivityMs = System.currentTimeMillis()
+                            delay(minOf(500L, (waitEnd - System.currentTimeMillis()).coerceAtLeast(100L)))
+                        }
                     }
                     justCompletedTask = false
                     if (_state.value.status != EngineStatus.RUNNING) return
@@ -461,12 +538,17 @@ class PrSocialEngine(
                 var updated: MainPageInfo? = null
                 pollUntil(3500L, 200L) {
                     val snap = inspectMain()
-                    if (snap != null && (snap.modalState == "in_progress" || snap.modalState == "all_taken")) {
+                    if (snap != null && (snap.modalState == "in_progress" || snap.modalState == "all_taken" || snap.modalState == "follows_checking" || snap.isFollowsChecking)) {
                         updated = snap
                         true
                     } else false
                 }
                 val afterStart = updated ?: return
+                if (afterStart.isFollowsChecking || afterStart.modalState == "follows_checking") {
+                    takenNextAttempts = 0
+                    performFollowsBeingCheckedCooldown(hasOpenModal = afterStart.modalState == "follows_checking")
+                    return
+                }
                 if (afterStart.modalState == "all_taken") {
                     current = afterStart
                     safetySkipCount++
@@ -496,7 +578,7 @@ class PrSocialEngine(
     }
 
     // STATE 4 & STATE 5: Follow on Tab 2 -> Return to Tab 1 -> Check my follow -> Next task
-    private suspend fun handleInProgressTask(info: MainPageInfo) {
+    private suspend fun handleInProgressTask(info: MainPageInfo, fromContinueBanner: Boolean = false) {
         takenNextAttempts = 0
         val handle = info.modalUsername.ifBlank { "Instagram user" }
         _state.value = _state.value.copy(currentTargetHandle = handle)
@@ -504,6 +586,13 @@ class PrSocialEngine(
 
         var profileActionResult = "ok"
         var pausedInState4 = false
+        if (fromContinueBanner && isRecentlyFollowed(handle)) {
+            updateStep("State 5: $handle already followed -> verifying follow...")
+            statsRepo.appendLog("Continue banner -> $handle already followed; skipping Tab 2 -> Check my follow")
+            webViewManager.activeLiveWebTab.value = 0
+            webViewManager.clearViewerTab()
+            lastActivityMs = System.currentTimeMillis()
+        } else {
         try {
             webViewManager.activeLiveWebTab.value = 1
             updateStep("State 4: Opening Instagram profile $handle...")
@@ -559,14 +648,20 @@ class PrSocialEngine(
                 statsRepo.appendLog("Instagram profile unavailable ($handle) -> reporting broken")
                 profileActionResult = "broken"
             } else if (profile.followState == "following") {
-                statsRepo.appendLog("Already following $handle -> glancing profile before verify")
-                if (Random.nextBoolean()) {
-                    webViewManager.performHumanSwipe(
-                        webViewManager.viewerWebView,
-                        Random.nextInt(120, 241).toFloat()
-                    )
+                markUsernameFollowed(handle)
+                if (isFastMode()) {
+                    statsRepo.appendLog("Already following $handle -> fast verify")
+                    delay(postClickDelayMs())
+                } else {
+                    statsRepo.appendLog("Already following $handle -> glancing profile before verify")
+                    if (Random.nextBoolean()) {
+                        webViewManager.performHumanSwipe(
+                            webViewManager.viewerWebView,
+                            Random.nextInt(120, 241).toFloat()
+                        )
+                    }
+                    delay(Random.nextLong(1200L, 2201L))
                 }
-                delay(Random.nextLong(1200L, 2201L))
             } else if (profile.followState == "follow") {
                 updateStep("State 4: Tapping Follow on $handle...")
                 val tappedNative = tapElementViaJsCoords(
@@ -610,19 +705,27 @@ class PrSocialEngine(
                     return
                 }
 
-                val baseFollowDwellMs = Random.nextLong(4800L, 6801L)
-                val speedFollowMs = prefsRepo.settings.value.speed.nextFollowDelayMs()
-                val postFollowWaitMs = maxOf(baseFollowDwellMs, speedFollowMs)
+                if (confirmed || tappedNative) {
+                    markUsernameFollowed(handle)
+                }
+
+                val postFollowWaitMs = if (isFastMode()) {
+                    Random.nextLong(3900L, 4201L)
+                } else {
+                    val baseFollowDwellMs = Random.nextLong(4800L, 6801L)
+                    val speedFollowMs = prefsRepo.settings.value.speed.nextFollowDelayMs()
+                    maxOf(baseFollowDwellMs, speedFollowMs)
+                }
                 val dwellStartMs = System.currentTimeMillis()
-                updateStep("State 4: Dwelling ${postFollowWaitMs / 1000L}s on $handle...")
+                updateStep("State 4: Dwelling ${String.format(Locale.US, "%.1fs", postFollowWaitMs / 1000.0)} on $handle...")
                 if (confirmed) {
                     statsRepo.appendLog("Followed $handle successfully -> dwelling ${postFollowWaitMs}ms")
                 } else {
                     statsRepo.appendLog("Follow tap sent for $handle -> dwelling ${postFollowWaitMs}ms")
                 }
 
-                // Natural Instagram profile glance (~50% of tasks) during dwell window
-                if (Random.nextBoolean()) {
+                // Natural Instagram profile glance (~50% of tasks) during dwell window (skipped in Fast mode)
+                if (!isFastMode() && Random.nextBoolean()) {
                     delay(Random.nextLong(900L, 1500L))
                     if (scope.isActive && _state.value.status == EngineStatus.RUNNING) {
                         webViewManager.performHumanSwipe(
@@ -647,6 +750,7 @@ class PrSocialEngine(
             profileActionResult = "stalled"
         } finally {
             webViewManager.activeLiveWebTab.value = 0
+        }
         }
 
         if (pausedInState4 || _state.value.status != EngineStatus.RUNNING) return
@@ -691,8 +795,8 @@ class PrSocialEngine(
             return
         }
 
-        // Pre-Check my follow transition pause (1500ms-2600ms) after returning to Tab 1
-        delay(Random.nextLong(1500L, 2601L))
+        // Pre-Check my follow transition pause after returning to Tab 1
+        delay(if (isFastMode()) Random.nextLong(850L, 1101L) else Random.nextLong(1500L, 2601L))
 
         // STATE 5: Tap Check my follow ONCE -> wait -> tap Next task
         updateStep("State 5: Tapping Check my follow...")
@@ -714,7 +818,7 @@ class PrSocialEngine(
         var reviewInfo: MainPageInfo? = null
         pollUntil(5500L, 200L) {
             val snap = inspectMain()
-            if (snap != null && (snap.modalState == "on_review" || snap.modalState == "none")) {
+            if (snap != null && (snap.modalState == "on_review" || snap.modalState == "none" || snap.modalState == "follows_checking" || snap.isFollowsChecking)) {
                 reviewInfo = snap
                 true
             } else false
@@ -732,13 +836,23 @@ class PrSocialEngine(
         statsRepo.appendLog("Task verified ($handle) +$${String.format(Locale.US, "%.4f", rewardUsd)} [$completedBurstCount/5 | $sessionFollowsForCoffeeBreak/20]")
         lastActivityMs = System.currentTimeMillis()
 
-        if (sessionFollowsForCoffeeBreak >= 20) {
-            completedBurstCount = 0
-            performExtendedSafeBreak()
-            if (_state.value.status != EngineStatus.RUNNING) return
-        } else if (completedBurstCount >= 5) {
-            performHumanBurstRest()
-            if (_state.value.status != EngineStatus.RUNNING) return
+        if (reviewInfo?.isFollowsChecking == true || reviewInfo?.modalState == "follows_checking") {
+            performFollowsBeingCheckedCooldown(hasOpenModal = reviewInfo?.modalState == "follows_checking")
+            return
+        }
+
+        if (!isFastMode()) {
+            if (sessionFollowsForCoffeeBreak >= 20) {
+                completedBurstCount = 0
+                performExtendedSafeBreak()
+                if (_state.value.status != EngineStatus.RUNNING) return
+            } else if (completedBurstCount >= 5) {
+                performHumanBurstRest()
+                if (_state.value.status != EngineStatus.RUNNING) return
+            }
+        } else {
+            if (sessionFollowsForCoffeeBreak >= 20) sessionFollowsForCoffeeBreak = 0
+            if (completedBurstCount >= 5) completedBurstCount = 0
         }
 
         if (reviewInfo?.modalState == "on_review") {
@@ -754,8 +868,14 @@ class PrSocialEngine(
         )
         delay(postClickDelayMs())
         val nextModal = waitForModalChange(prevUsername = info.modalUsername, timeoutMs = 4000L)
-        if (nextModal != null && (nextModal.modalState == "start_ready" || nextModal.modalState == "all_taken")) {
-            handleOpenModalState(nextModal)
+        if (nextModal != null) {
+            if (nextModal.isFollowsChecking || nextModal.modalState == "follows_checking") {
+                performFollowsBeingCheckedCooldown(hasOpenModal = nextModal.modalState == "follows_checking")
+            } else if (nextModal.modalState == "start_ready" || nextModal.modalState == "all_taken") {
+                handleOpenModalState(nextModal)
+            } else if (nextModal.modalState == "in_progress") {
+                handleInProgressTask(nextModal)
+            }
         }
     }
 
@@ -859,6 +979,83 @@ class PrSocialEngine(
         performFullTaskListReload("Cooldown complete -> calmly reloading pr.social/tasks...")
     }
 
+    private suspend fun handleTaskInProgressBanner() {
+        updateStep("State 1: Found 'Task in progress' banner -> tapping Continue...")
+        statsRepo.appendLog("Task in progress banner detected -> tapping Continue")
+        val tapped = tapElementViaJsCoords(
+            webViewManager.mainWebView,
+            PrSocialJsScripts.FIND_CONTINUE_TASK_COORDS
+        )
+        if (!tapped) {
+            delay(400L)
+            return
+        }
+        lastActivityMs = System.currentTimeMillis()
+        delay(postClickDelayMs())
+
+        var bannerModal: MainPageInfo? = null
+        pollUntil(3500L, 200L) {
+            val snap = inspectMain()
+            if (snap != null && (snap.modalState != "none" || snap.isFollowsChecking)) {
+                bannerModal = snap
+                true
+            } else false
+        }
+        val opened = bannerModal ?: return
+        if (opened.isFollowsChecking || opened.modalState == "follows_checking") {
+            performFollowsBeingCheckedCooldown(hasOpenModal = opened.modalState == "follows_checking")
+            return
+        }
+        when (opened.modalState) {
+            "start_ready", "all_taken" -> handleOpenModalState(opened)
+            "in_progress" -> handleInProgressTask(opened, fromContinueBanner = true)
+            "on_review" -> handleOnReviewState(opened)
+        }
+    }
+
+    private suspend fun performFollowsBeingCheckedCooldown(hasOpenModal: Boolean) {
+        statsRepo.appendLog("Your follows are being checked -> waiting 5 minutes before restart", isError = true)
+        if (hasOpenModal) {
+            updateStep("Closing check modal & starting 5m cooldown...")
+            tapElementViaJsCoords(
+                webViewManager.mainWebView,
+                PrSocialJsScripts.FIND_MODAL_CLOSE_COORDS
+            )
+            delay(postClickDelayMs())
+            val checkAfterClose = inspectMain()
+            if (checkAfterClose != null && checkAfterClose.modalState != "none") {
+                webViewManager.evaluateJs(
+                    webViewManager.mainWebView,
+                    PrSocialJsScripts.CLICK_MODAL_CLOSE_FALLBACK
+                )
+                delay(postClickDelayMs())
+            }
+        }
+
+        val totalSec = 300
+        for (remSec in totalSec downTo 1) {
+            if (!scope.isActive || _state.value.status != EngineStatus.RUNNING) return
+            lastActivityMs = System.currentTimeMillis()
+            val mins = remSec / 60
+            val secs = remSec % 60
+            updateStep("⏳ Follows being checked — restarting in ${mins}m ${secs}s...")
+            delay(1000L)
+        }
+        if (!scope.isActive || _state.value.status != EngineStatus.RUNNING) return
+
+        skippedUsernames.clear()
+        consecutiveTakenCount = 0
+        takenNextAttempts = 0
+        justCompletedTask = false
+        webViewManager.activeLiveWebTab.value = 0
+        webViewManager.clearViewerTab()
+        updateStep("Cooldown complete -> restarting from Step 1...")
+        statsRepo.appendLog("5m follow-check cooldown complete -> reloading pr.social/tasks")
+        webViewManager.loadInMainTab(AppConfig.TASKS_URL)
+        lastActivityMs = System.currentTimeMillis()
+        delay(2500L)
+    }
+
     private suspend fun performAllTakenCooldownAndReload() {
         val coolSec = Random.nextInt(20, 31)
         statsRepo.appendLog("4 consecutive 'All places are taken' -> resting ${coolSec}s before refresh")
@@ -932,7 +1129,7 @@ class PrSocialEngine(
         updateStep("Loading next page of tasks (>)...")
         statsRepo.appendLog("Tapped pagination '>' -> loading next page")
         lastActivityMs = System.currentTimeMillis()
-        delay(Random.nextLong(900L, 1201L))
+        delay(if (isFastMode()) Random.nextLong(850L, 1101L) else Random.nextLong(900L, 1201L))
         return true
     }
 
@@ -1006,6 +1203,8 @@ class PrSocialEngine(
                 isLogin = j.optBoolean("isLogin"),
                 isCaptcha = j.optBoolean("isCaptcha"),
                 isTasksPaused = j.optBoolean("isTasksPaused", false),
+                isFollowsChecking = j.optBoolean("isFollowsChecking", false),
+                hasTaskInProgressBanner = j.optBoolean("hasTaskInProgressBanner", false),
                 balance = j.optString("balance"),
                 isOnTasks = j.optBoolean("isOnTasks"),
                 isInstagramSelected = j.optBoolean("isInstagramSelected"),
@@ -1091,9 +1290,31 @@ class PrSocialEngine(
         return skippedUsernames.keys.toList()
     }
 
+    private fun markUsernameFollowed(rawHandle: String) {
+        val clean = rawHandle.trim().removePrefix("@").lowercase(Locale.US)
+        if (clean.isBlank() || clean == "instagram user") return
+        recentFollowedUsernames["@$clean"] = System.currentTimeMillis() + 30 * 60_000L
+    }
+
+    private fun isRecentlyFollowed(rawHandle: String): Boolean {
+        val clean = rawHandle.trim().removePrefix("@").lowercase(Locale.US)
+        if (clean.isBlank() || clean == "instagram user") return false
+        val exp = recentFollowedUsernames["@$clean"] ?: return false
+        if (exp <= System.currentTimeMillis()) {
+            recentFollowedUsernames.remove("@$clean")
+            return false
+        }
+        return true
+    }
+
+    private fun isFastMode(): Boolean = prefsRepo.settings.value.speed == AutomationSpeed.FAST
+
     private fun postClickDelayMs(): Long {
+        if (isFastMode()) {
+            return Random.nextLong(850L, 1101L)
+        }
         val base = when (prefsRepo.settings.value.speed) {
-            AutomationSpeed.FAST -> Random.nextLong(1500L, 2801L)
+            AutomationSpeed.FAST -> Random.nextLong(850L, 1101L)
             AutomationSpeed.NORMAL -> Random.nextLong(1800L, 3201L)
             AutomationSpeed.SAFE -> Random.nextLong(2200L, 3801L)
         }
@@ -1101,7 +1322,13 @@ class PrSocialEngine(
         return base + microPause
     }
 
-    private fun allTakenRetryDelayMs(): Long = Random.nextLong(2200L, 3401L)
+    private fun allTakenRetryDelayMs(): Long {
+        return if (isFastMode()) {
+            Random.nextLong(850L, 1101L)
+        } else {
+            Random.nextLong(2200L, 3401L)
+        }
+    }
 
     private fun parseUsdReward(raw: String): Double {
         return raw.replace("$", "").trim().toDoubleOrNull() ?: 0.0024
@@ -1112,6 +1339,8 @@ class PrSocialEngine(
         val isLogin: Boolean,
         val isCaptcha: Boolean,
         val isTasksPaused: Boolean,
+        val isFollowsChecking: Boolean,
+        val hasTaskInProgressBanner: Boolean,
         val balance: String,
         val isOnTasks: Boolean,
         val isInstagramSelected: Boolean,

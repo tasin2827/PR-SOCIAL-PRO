@@ -523,6 +523,9 @@ class WebViewManager(private val context: Context) {
         val events = mutableListOf<MotionEvent>()
         try {
             val geom = withContext(Dispatchers.Main) {
+                if (webView.width <= 0 || webView.height <= 0) {
+                    ensureSizedIfDetached()
+                }
                 val w = webView.width.toFloat()
                 val h = webView.height.toFloat()
                 if (w < 20f || h < 20f) return@withContext null
@@ -604,7 +607,32 @@ class WebViewManager(private val context: Context) {
         val humanTouch = AutomationPreferences.getInstance(context).settings.value.humanTouchEnabled
         val events = mutableListOf<MotionEvent>()
         try {
-            val (px, py, maxW, maxH) = withContext(Dispatchers.Main) {
+            val tapGeom = withContext(Dispatchers.Main) {
+                if (webView.width <= 0 || webView.height <= 0) {
+                    ensureSizedIfDetached()
+                }
+                if (webView.width <= 0 || webView.height <= 0) {
+                    try {
+                        val safeX = if (cssX.isFinite()) cssX else 0f
+                        val safeY = if (cssY.isFinite()) cssY else 0f
+                        val jsClickFallback = """
+                            (function() {
+                                try {
+                                    var el = document.elementFromPoint($safeX, $safeY);
+                                    if (el) {
+                                        el.click();
+                                        return 'clicked';
+                                    }
+                                } catch (e) {}
+                                return 'none';
+                            })();
+                        """.trimIndent()
+                        webView.evaluateJavascript(jsClickFallback, null)
+                    } catch (_: Exception) {
+                    }
+                    return@withContext null
+                }
+
                 val mw = (webView.width - 2).coerceAtLeast(1).toFloat()
                 val mh = (webView.height - 2).coerceAtLeast(1).toFloat()
                 val densityScale = webView.scale.takeIf { it > 0f } ?: context.resources.displayMetrics.density
@@ -649,7 +677,11 @@ class WebViewManager(private val context: Context) {
                 events.add(downEvt)
                 webView.dispatchTouchEvent(downEvt)
                 listOf(tapX, tapY, mw, mh)
-            }
+            } ?: return
+            val px = tapGeom[0]
+            val py = tapGeom[1]
+            val maxW = tapGeom[2]
+            val maxH = tapGeom[3]
 
             if (humanTouch) {
                 val holdMs = kotlin.random.Random.nextLong(55L, 131L)
@@ -734,21 +766,25 @@ class WebViewManager(private val context: Context) {
         }
     }
 
-    fun detachFromOverlayViewport() {
+    fun detachFromOverlayViewport(expectedParent: ViewGroup? = null) {
         try {
-            (mainWebView.parent as? ViewGroup)?.removeView(mainWebView)
-            mainWebView.layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
+            if (expectedParent == null || mainWebView.parent === expectedParent) {
+                (mainWebView.parent as? ViewGroup)?.removeView(mainWebView)
+                mainWebView.layoutParams = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            }
         } catch (_: Exception) {
         }
         try {
-            (viewerWebView.parent as? ViewGroup)?.removeView(viewerWebView)
-            viewerWebView.layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
+            if (expectedParent == null || viewerWebView.parent === expectedParent) {
+                (viewerWebView.parent as? ViewGroup)?.removeView(viewerWebView)
+                viewerWebView.layoutParams = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            }
         } catch (_: Exception) {
         }
         if (com.example.service.AutomationForegroundService.isServiceRunning) {

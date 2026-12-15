@@ -160,7 +160,10 @@ object PrSocialJsScripts {
                     if (dr.width < 240 || dr.height < 180) continue;
                     if (dr.height >= window.innerHeight - 20 && dr.width >= window.innerWidth - 20) continue;
                     var dt = (dlg.innerText || '').toLowerCase();
-                    if (dt.indexOf('all places are taken') !== -1 || dt.indexOf('someone took the last place') !== -1) {
+                    if (dt.indexOf('all places are taken') !== -1 ||
+                        dt.indexOf('someone took the last place') !== -1 ||
+                        dt.indexOf('your follows are being checked') !== -1 ||
+                        dt.indexOf('we are checking the follows you have sent') !== -1) {
                         var da = dr.width * dr.height;
                         if (da < bestModalArea) {
                             bestModalArea = da;
@@ -173,11 +176,13 @@ object PrSocialJsScripts {
             var modalText = modalContainer ? (modalContainer.innerText || '') : bodyText;
             var modalLower = modalText.toLowerCase();
 
-            if (modalContainer && (modalLower.indexOf('all places are taken') !== -1 || modalLower.indexOf('someone took the last place') !== -1 || (hasNext && modalLower.indexOf('places are taken') !== -1))) {
+            if (modalContainer && (modalLower.indexOf('your follows are being checked') !== -1 || modalLower.indexOf('we are checking the follows you have sent') !== -1)) {
+                modalState = 'follows_checking';
+            } else if (modalContainer && (modalLower.indexOf('all places are taken') !== -1 || modalLower.indexOf('someone took the last place') !== -1 || (hasNext && modalLower.indexOf('places are taken') !== -1))) {
                 modalState = 'all_taken';
             } else if (hasNext && (modalLower.indexOf('on review') !== -1 || modalLower.indexOf('completed') !== -1 || modalLower.indexOf('verified') !== -1 || !hasCheck)) {
                 modalState = 'on_review';
-            } else if (hasCheck || modalLower.indexOf('in progress') !== -1) {
+            } else if (hasCheck || (modalContainer && modalLower.indexOf('in progress') !== -1)) {
                 modalState = 'in_progress';
             } else if (hasStart) {
                 modalState = 'start_ready';
@@ -229,7 +234,7 @@ object PrSocialJsScripts {
                 if (rr.width < 140 || rr.height < 32 || rr.height > 320) continue;
                 var txt = (row.innerText || '').replace(/\s+/g, ' ').trim();
                 var txtL = txt.toLowerCase();
-                if (txtL.indexOf('tasks • @') !== -1 || txtL.indexOf('top reward') !== -1) continue;
+                if (txtL.indexOf('tasks • @') !== -1 || txtL.indexOf('top reward') !== -1 || txtL.indexOf('task in progress') !== -1) continue;
                 if (txtL.indexOf('follow on instagram') !== -1 && (txt.indexOf('$0.') !== -1 || txtL.indexOf('left') !== -1 || txt.indexOf('@') !== -1) && txt.length < 260) {
                     var dup = false;
                     for (var s = 0; s < seenTops.length; s++) {
@@ -246,12 +251,41 @@ object PrSocialJsScripts {
             var isTasksPaused = lower.indexOf('tasks are paused for a short time') !== -1 ||
                                 lower.indexOf('new tasks are not given out right now') !== -1 ||
                                 lower.indexOf('too many requests') !== -1;
+            var isFollowsChecking = lower.indexOf('your follows are being checked') !== -1 ||
+                                    lower.indexOf('we are checking the follows you have sent') !== -1;
+
+            var hasTaskInProgressBanner = false;
+            if (isOnTasks && modalState === 'none') {
+                var cBtns = document.querySelectorAll('button, [role="button"], a');
+                for (var cb = 0; cb < cBtns.length; cb++) {
+                    var cBtn = cBtns[cb];
+                    if (!isElVisible(cBtn)) continue;
+                    if (cBtn.closest && cBtn.closest('[role="dialog"], [aria-modal="true"]')) continue;
+                    var cTxt = (cBtn.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                    if (cTxt !== 'continue') continue;
+                    var cRect = cBtn.getBoundingClientRect();
+                    if (cRect.width < 48 || cRect.height < 24 || cRect.top < 20 || cRect.top > window.innerHeight * 0.65) continue;
+                    var p = cBtn.parentElement;
+                    for (var lv = 0; lv < 5 && p && p !== document.body; lv++) {
+                        var pr = p.getBoundingClientRect();
+                        var pt = (p.innerText || '').toLowerCase();
+                        if (pr.height <= 240 && pt.indexOf('task in progress') !== -1) {
+                            hasTaskInProgressBanner = true;
+                            break;
+                        }
+                        p = p.parentElement;
+                    }
+                    if (hasTaskInProgressBanner) break;
+                }
+            }
 
             return JSON.stringify({
                 url: url,
                 isLogin: isLogin,
                 isCaptcha: isCaptcha,
                 isTasksPaused: isTasksPaused,
+                isFollowsChecking: isFollowsChecking,
+                hasTaskInProgressBanner: hasTaskInProgressBanner,
                 balance: balance,
                 isOnTasks: isOnTasks,
                 hasTasksNav: hasTasksNav,
@@ -367,7 +401,7 @@ object PrSocialJsScripts {
                 if (!isElVisible(c)) continue;
                 var cr = c.getBoundingClientRect();
                 if (cr.width < 32 || cr.width > 180 || cr.height < 28 || cr.height > 140) continue;
-                if (cr.top < 20 || cr.top > 520) continue;
+                if (cr.top < 20 || cr.top > 700) continue;
                 var txt = (c.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
                 if (/^all\b/.test(txt) && txt.length <= 16) {
                     var area = cr.width * cr.height;
@@ -511,7 +545,7 @@ object PrSocialJsScripts {
                 if (!isElVisible(el)) continue;
                 var r = el.getBoundingClientRect();
                 if (r.width < 36 || r.width > 160 || r.height < 36 || r.height > 140) continue;
-                if (r.top < 20 || r.top > 520) continue;
+                if (r.top < 20 || r.top > 700) continue;
                 var html = (el.innerHTML || '').toLowerCase();
                 var aria = (el.getAttribute('aria-label') || '').toLowerCase();
                 var title = (el.getAttribute('title') || '').toLowerCase();
@@ -581,7 +615,7 @@ object PrSocialJsScripts {
                 if (r.width < 140 || r.height < 32 || r.height > 320) continue;
                 var txt = (el.innerText || '').replace(/\s+/g, ' ').trim();
                 var txtL = txt.toLowerCase();
-                if (txtL.indexOf('tasks • @') !== -1 || txtL.indexOf('top reward') !== -1) continue;
+                if (txtL.indexOf('tasks • @') !== -1 || txtL.indexOf('top reward') !== -1 || txtL.indexOf('task in progress') !== -1) continue;
                 if (txtL.indexOf('follow on instagram') !== -1 && (txt.indexOf('$0.') !== -1 || txtL.indexOf('left') !== -1 || txt.indexOf('@') !== -1) && txt.length < 260) {
                     var isDupTop = false;
                     for (var st = 0; st < skippedSeenTops.length; st++) {
@@ -814,6 +848,8 @@ object PrSocialJsScripts {
                 var dt = (d.innerText || '').toLowerCase();
                 if (dt.indexOf('all places are taken') !== -1 ||
                     dt.indexOf('someone took the last place') !== -1 ||
+                    dt.indexOf('your follows are being checked') !== -1 ||
+                    dt.indexOf('we are checking the follows you have sent') !== -1 ||
                     dt.indexOf('follow on instagram') !== -1) {
                     var btnsInside = d.querySelectorAll('button, [role="button"]');
                     if (btnsInside.length > 0) {
@@ -885,6 +921,52 @@ object PrSocialJsScripts {
                 return 'clicked';
             }
             return 'not_found';
+        })();
+    """.trimIndent()
+
+    // Top "Task in progress" banner -> "Continue" button
+    val FIND_CONTINUE_TASK_COORDS = """
+        (function() {
+            $VISIBILITY_HELPER_JS
+            var btns = document.querySelectorAll('button, [role="button"], a');
+            for (var i = 0; i < btns.length; i++) {
+                var b = btns[i];
+                if (!isElVisible(b)) continue;
+                if (b.closest && b.closest('[role="dialog"], [aria-modal="true"]')) continue;
+                var tl = (b.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                if (tl !== 'continue') continue;
+                var r = b.getBoundingClientRect();
+                if (r.width < 48 || r.height < 24 || r.top < 20 || r.top > window.innerHeight * 0.72) continue;
+                var p = b.parentElement;
+                var inBanner = false;
+                for (var lv = 0; lv < 5 && p && p !== document.body; lv++) {
+                    var pr = p.getBoundingClientRect();
+                    var pt = (p.innerText || '').toLowerCase();
+                    if (pr.height <= 240 && pt.indexOf('task in progress') !== -1) {
+                        inBanner = true;
+                        break;
+                    }
+                    p = p.parentElement;
+                }
+                if (!inBanner) continue;
+                var didScroll = false;
+                if (r.top < 10 || r.bottom > window.innerHeight - 10) {
+                    b.scrollIntoView({ behavior: 'instant', block: 'center' });
+                    didScroll = true;
+                }
+                var nr = b.getBoundingClientRect();
+                return JSON.stringify({
+                    found: true,
+                    scrolled: didScroll,
+                    x: nr.left + nr.width / 2,
+                    y: nr.top + nr.height / 2,
+                    width: nr.width,
+                    height: nr.height,
+                    innerWidth: window.innerWidth,
+                    innerHeight: window.innerHeight
+                });
+            }
+            return JSON.stringify({ found: false, scrolled: false, x: 0, y: 0, width: 0, height: 0, innerWidth: window.innerWidth, innerHeight: window.innerHeight });
         })();
     """.trimIndent()
 

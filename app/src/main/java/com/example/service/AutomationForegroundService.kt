@@ -12,9 +12,11 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.graphics.PixelFormat
-import android.hardware.display.DisplayManager
-import android.hardware.display.VirtualDisplay
-import android.media.ImageReader
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioTrack
+import android.media.session.MediaSession
+import android.media.session.PlaybackState
 import android.net.wifi.WifiManager
 import android.os.Binder
 import android.os.Build
@@ -24,7 +26,6 @@ import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
 import android.view.Gravity
-import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.FrameLayout
 import androidx.core.app.NotificationCompat
@@ -91,8 +92,9 @@ class AutomationForegroundService : Service() {
     private var overlayScreenW: Int = 0
     private var overlayScreenH: Int = 0
     private var overlayWindowManager: WindowManager? = null
-    private var virtualDisplay: VirtualDisplay? = null
-    private var virtualImageReader: ImageReader? = null
+    private var mediaSession: MediaSession? = null
+    private var silentAudioTrack: AudioTrack? = null
+    private var audioKeepAliveJob: Job? = null
     private var screenStateReceiver: BroadcastReceiver? = null
     private val runPrefs by lazy { getSharedPreferences("pr_social_service_run", Context.MODE_PRIVATE) }
     @Volatile
@@ -127,6 +129,7 @@ class AutomationForegroundService : Service() {
         const val ACTION_START = "com.tasin.prsocialpro.START"
         const val ACTION_STOP = "com.tasin.prsocialpro.STOP"
         const val EXTRA_HOURS = "extra_hours"
+        const val EXTRA_STOP_REASON = "extra_stop_reason"
 
         @Volatile
         var isServiceRunning: Boolean = false
@@ -135,8 +138,9 @@ class AutomationForegroundService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        ensureFirebaseInitialized()
         createNotificationChannel()
+        promoteToForeground("PR Social Pro 24/7 Host Ready")
+        ensureFirebaseInitialized()
         webViewManager = WebViewManager(this)
         proxyManager = ProxyManager(this)
         alarmManager = CaptchaAlarmManager(this)
@@ -174,9 +178,11 @@ class AutomationForegroundService : Service() {
     override fun onBind(intent: Intent?): IBinder = binder
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        promoteToForeground("PR Social Pro 24/7 Active")
         when (intent?.action) {
             ACTION_STOP -> {
-                stopAutomationAndService()
+                val reason = intent.getStringExtra(EXTRA_STOP_REASON) ?: "Stopped via notification Stop button"
+                stopAutomationAndService(reason)
                 return START_NOT_STICKY
             }
             ACTION_START -> {
@@ -195,9 +201,11 @@ class AutomationForegroundService : Service() {
                 val remaining = savedEndAtMs - System.currentTimeMillis()
                 if (wasActive && (wasNonStop || remaining > 5_000L)) {
                     launchRunPipeline(isNonStop = wasNonStop, endAtMs = savedEndAtMs)
+                } else if (wasActive) {
+                    stopAutomationAndService("Saved run timer expired while service restarted")
+                    return START_NOT_STICKY
                 } else {
-                    if (wasActive) clearActiveRunState()
-                    startForegroundNotification("PR Social Pro 24/7 Host Ready")
+                    promoteToForeground("PR Social Pro 24/7 Host Ready")
                 }
             }
         }
@@ -207,6 +215,7 @@ class AutomationForegroundService : Service() {
     private fun launchRunPipeline(isNonStop: Boolean, endAtMs: Long) {
         startForegroundNotification("Starting PR Social Pro...")
         acquireWakeLocks()
+        startSilentMediaKeepAlive()
         val activeUid = safeFirebaseAuth()?.currentUser?.uid
         if (activeUid != monitoredUid || subscriptionListener == null) {
             startSubscriptionMonitor(activeUid)
@@ -217,8 +226,7 @@ class AutomationForegroundService : Service() {
                 StatsRepository.getInstance(this@AutomationForegroundService)
                     .appendLog("Proxy Fail-Safe blocked start: fix proxy in Settings", isError = true)
                 launch(Dispatchers.Main) {
-                    engine.stop("Proxy Fail-Safe blocked start: fix proxy in Settings")
-                    stopAutomationAndService()
+                    stopAutomationAndService("Proxy Fail-Safe blocked start: fix proxy in Settings")
                 }
                 return@launch
             }
@@ -243,14 +251,16 @@ class AutomationForegroundService : Service() {
             removeOverlayHost()
         } else if (engine.isRunning() || isServiceRunning) {
             acquireWakeLocks()
+            startSilentMediaKeepAlive()
             attachFullViewport1PxOverlayHost()
         }
     }
 
-    fun stopAutomationAndService() {
+    fun stopAutomationAndService(reason: String) {
         clearActiveRunState()
         countdownJob?.cancel()
-        engine.stop("Automation stopped")
+        stopSilentMediaKeepAlive()
+        engine.stopEngine(reason)
         removeOverlayHost()
         releaseWakeLocks()
         isServiceRunning = false
@@ -281,7 +291,7 @@ class AutomationForegroundService : Service() {
                 updateNotification("${formatDuration(left)} left • ${status.stepText}")
                 if (left <= 0L) {
                     launch(Dispatchers.Main) {
-                        stopAutomationAndService()
+                        stopAutomationAndService("Selected run timer completed")
                     }
                     break
                 }
@@ -420,10 +430,11 @@ class AutomationForegroundService : Service() {
             if (expMs > 0L) verifiedExpiresAtMs = expMs
 
             if (!engine.isRunning()) return@addSnapshotListener
-            val isPlanClaimedActive = status == "active" || status == "trial"
             val currentServerNow = trueServerNowMs()
-            val possiblyExpired = !isPlanClaimedActive || (currentServerNow > 0L && expMs in 1L..currentServerNow)
-            if (!possiblyExpired) return@addSnapshotListener
+            // HARD BAN on false stops: NEVER stop unless BOTH trueServerNowMs > 0 and expMs > 0 and serverNow >= expMs
+            if (currentServerNow <= 0L || expMs <= 0L || currentServerNow < expMs) {
+                return@addSnapshotListener
+            }
 
             serviceScope.launch {
                 verifyWithServerBeforeStopping(uid, docRef)
@@ -470,12 +481,12 @@ class AutomationForegroundService : Service() {
             verifiedStatus = status
             if (expMs > 0L) verifiedExpiresAtMs = expMs
 
-            val stillActive = (status == "active" || status == "trial") && (expMs <= 0L || expMs > serverNow)
-            if (!stillActive && engine.isRunning()) {
+            // HARD BAN on false stops: ONLY stop if trueServerNowMs > 0 && verifiedExpiresAtMs > 0 && trueServerNowMs >= verifiedExpiresAtMs
+            if (serverNow > 0L && expMs > 0L && serverNow >= expMs && engine.isRunning()) {
                 serviceScope.launch(Dispatchers.Main) {
                     StatsRepository.getInstance(this@AutomationForegroundService)
                         .appendLog("Subscription expired — automation stopped", isError = true)
-                    stopAutomationAndService()
+                    stopAutomationAndService("Subscription expired (server verified)")
                 }
             }
         } catch (e: CancellationException) {
@@ -533,6 +544,7 @@ class AutomationForegroundService : Service() {
                 try {
                     if (engine.isRunning() || isServiceRunning) {
                         acquireWakeLocks()
+                        startSilentMediaKeepAlive()
                         if ((!isAppInForeground || !isScreenInteractive()) && overlayRoot == null) {
                             attachFullViewport1PxOverlayHost()
                         }
@@ -543,6 +555,119 @@ class AutomationForegroundService : Service() {
                 delay(2_000L)
             }
         }
+    }
+
+    private fun startSilentMediaKeepAlive() {
+        if (mediaSession == null) {
+            try {
+                val session = MediaSession(this, "PRSocialProKeepAlive").apply {
+                    @Suppress("DEPRECATION")
+                    setFlags(
+                        MediaSession.FLAG_HANDLES_MEDIA_BUTTONS or
+                            MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS
+                    )
+                    val playbackState = PlaybackState.Builder()
+                        .setActions(PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE)
+                        .setState(PlaybackState.STATE_PLAYING, 0L, 1.0f)
+                        .build()
+                    setPlaybackState(playbackState)
+                    isActive = true
+                }
+                mediaSession = session
+            } catch (_: Exception) {
+            }
+        } else {
+            try {
+                val playbackState = PlaybackState.Builder()
+                    .setActions(PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE)
+                    .setState(PlaybackState.STATE_PLAYING, 0L, 1.0f)
+                    .build()
+                mediaSession?.setPlaybackState(playbackState)
+                mediaSession?.isActive = true
+            } catch (_: Exception) {
+            }
+        }
+
+        if (silentAudioTrack == null) {
+            try {
+                val sampleRate = 8000
+                val minBytes = AudioTrack.getMinBufferSize(
+                    sampleRate,
+                    AudioFormat.CHANNEL_OUT_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT
+                ).coerceAtLeast(1600)
+                val frameCount = maxOf(sampleRate / 2, (minBytes + 1) / 2)
+                val bufferBytes = frameCount * 2
+                val silence = ShortArray(frameCount)
+                val attrs = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build()
+                val format = AudioFormat.Builder()
+                    .setSampleRate(sampleRate)
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                    .build()
+                val track = AudioTrack.Builder()
+                    .setAudioAttributes(attrs)
+                    .setAudioFormat(format)
+                    .setBufferSizeInBytes(bufferBytes)
+                    .setTransferMode(AudioTrack.MODE_STATIC)
+                    .build()
+                track.write(silence, 0, silence.size)
+                track.setLoopPoints(0, frameCount, -1)
+                track.setVolume(0.001f)
+                track.play()
+                silentAudioTrack = track
+            } catch (_: Exception) {
+            }
+        }
+
+        if (audioKeepAliveJob?.isActive != true) {
+            audioKeepAliveJob = serviceScope.launch {
+                while (true) {
+                    delay(10_000L)
+                    if (!isServiceRunning && !engine.isRunning()) break
+                    try {
+                        silentAudioTrack?.let { tr ->
+                            if (tr.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                                tr.play()
+                            }
+                        }
+                        val st = PlaybackState.Builder()
+                            .setActions(PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE)
+                            .setState(PlaybackState.STATE_PLAYING, 0L, 1.0f)
+                            .build()
+                        mediaSession?.setPlaybackState(st)
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+        }
+    }
+
+    private fun stopSilentMediaKeepAlive() {
+        audioKeepAliveJob?.cancel()
+        audioKeepAliveJob = null
+        try {
+            silentAudioTrack?.apply {
+                if (playState == AudioTrack.PLAYSTATE_PLAYING) {
+                    pause()
+                }
+                stop()
+                release()
+            }
+        } catch (_: Exception) {
+        }
+        silentAudioTrack = null
+        try {
+            mediaSession?.apply {
+                isActive = false
+                release()
+            }
+        } catch (_: Exception) {
+        }
+        mediaSession = null
     }
 
     @SuppressLint("WakelockTimeout")
@@ -610,6 +735,7 @@ class AutomationForegroundService : Service() {
             return
         }
         if (!Settings.canDrawOverlays(this)) {
+            // Do NOT detach WebViewContainer into nowhere when overlay permission is missing; keep safely attached
             webViewManager.ensureSizedIfDetached()
             webViewManager.keepWebViewsAwake()
             return
@@ -618,16 +744,9 @@ class AutomationForegroundService : Service() {
         val dm = resources.displayMetrics
         val screenW = dm.widthPixels.coerceAtLeast(720)
         val screenH = dm.heightPixels.coerceAtLeast(1280)
-        val densityDpi = dm.densityDpi.coerceAtLeast(160)
         overlayScreenW = screenW
         overlayScreenH = screenH
 
-        // Path A: Private STATE_ON VirtualDisplay keeps WebView compositor & rAF ticking even when physical screen is OFF
-        if (tryAttachOnVirtualDisplay(screenW, screenH, densityDpi)) {
-            return
-        }
-
-        // Path B: Fallback to hardware-accelerated 1px overlay window on default display
         val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         val outer = FrameLayout(this).apply {
             alpha = 0.01f
@@ -663,86 +782,11 @@ class AutomationForegroundService : Service() {
             overlayViewport = innerViewport
             _overlayActive.value = true
         } catch (_: Exception) {
-            webViewManager.detachFromOverlayViewport()
+            webViewManager.detachFromOverlayViewport(innerViewport)
             overlayWindowManager = null
             overlayRoot = null
             overlayViewport = null
             _overlayActive.value = false
-        }
-    }
-
-    private fun tryAttachOnVirtualDisplay(screenW: Int, screenH: Int, densityDpi: Int): Boolean {
-        var reader: ImageReader? = null
-        var vd: VirtualDisplay? = null
-        return try {
-            val displayManager = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
-            reader = ImageReader.newInstance(screenW, screenH, PixelFormat.RGBA_8888, 2).apply {
-                setOnImageAvailableListener({ r ->
-                    try {
-                        r.acquireLatestImage()?.close()
-                    } catch (_: Exception) {
-                    }
-                }, mainHandler)
-            }
-            vd = displayManager.createVirtualDisplay(
-                "PRSocialProVirtualHost",
-                screenW,
-                screenH,
-                densityDpi,
-                reader.surface,
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY or DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION
-            )
-            val display = vd?.display ?: return false
-            val baseDisplayCtx = createDisplayContext(display)
-            val windowCtx = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                baseDisplayCtx.createWindowContext(WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, null)
-            } else {
-                baseDisplayCtx
-            }
-            val displayWm = windowCtx.getSystemService(Context.WINDOW_SERVICE) as WindowManager
-
-            val hostContainer = FrameLayout(windowCtx).apply {
-                layoutParams = ViewGroup.LayoutParams(screenW, screenH)
-            }
-            val params = WindowManager.LayoutParams(
-                screenW,
-                screenH,
-                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
-                    WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
-                PixelFormat.TRANSLUCENT
-            ).apply {
-                gravity = Gravity.TOP or Gravity.START
-                x = 0
-                y = 0
-            }
-
-            displayWm.addView(hostContainer, params)
-            webViewManager.attachToOverlayViewport(hostContainer, screenW, screenH)
-
-            virtualImageReader = reader
-            virtualDisplay = vd
-            overlayWindowManager = displayWm
-            overlayRoot = hostContainer
-            overlayViewport = hostContainer
-            _overlayActive.value = true
-            true
-        } catch (_: Throwable) {
-            try {
-                webViewManager.detachFromOverlayViewport()
-            } catch (_: Exception) {
-            }
-            try {
-                vd?.release()
-            } catch (_: Exception) {
-            }
-            try {
-                reader?.close()
-            } catch (_: Exception) {
-            }
-            false
         }
     }
 
@@ -752,10 +796,11 @@ class AutomationForegroundService : Service() {
             return
         }
         val root = overlayRoot
+        val viewport = overlayViewport
         val wm = overlayWindowManager ?: (getSystemService(Context.WINDOW_SERVICE) as WindowManager)
         if (root != null) {
             try {
-                webViewManager.detachFromOverlayViewport()
+                webViewManager.detachFromOverlayViewport(viewport)
                 wm.removeViewImmediate(root)
             } catch (_: Exception) {
                 try {
@@ -764,35 +809,33 @@ class AutomationForegroundService : Service() {
                 }
             }
         }
-        try {
-            virtualDisplay?.release()
-        } catch (_: Exception) {
-        }
-        try {
-            virtualImageReader?.close()
-        } catch (_: Exception) {
-        }
-        virtualDisplay = null
-        virtualImageReader = null
         overlayWindowManager = null
         overlayRoot = null
         overlayViewport = null
         _overlayActive.value = false
     }
 
-    private fun startForegroundNotification(content: String) {
-        isServiceRunning = true
+    private fun promoteToForeground(content: String) {
         try {
             val notification = buildNotification(content)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 startForeground(
                     NOTIFICATION_ID,
                     notification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC or
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
                 )
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun startForegroundNotification(content: String) {
+        isServiceRunning = true
+        try {
+            promoteToForeground(content)
         } catch (_: Exception) {
             isServiceRunning = false
         }
@@ -819,6 +862,7 @@ class AutomationForegroundService : Service() {
 
         val stopIntent = Intent(this, AutomationForegroundService::class.java).apply {
             action = ACTION_STOP
+            putExtra(EXTRA_STOP_REASON, "Stopped via notification Stop button")
         }
         val stopPi = PendingIntent.getService(
             this,
@@ -859,7 +903,7 @@ class AutomationForegroundService : Service() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        // Never stop active timer or service on task removal; keep 1px overlay host alive
+        // NEVER stop active timer or service on task removal; keep 1px overlay host alive
         if (isServiceRunning || engine.isRunning()) {
             setAppForegroundState(false)
             val status = engine.state.value
@@ -873,8 +917,8 @@ class AutomationForegroundService : Service() {
     override fun onTimeout(startId: Int, fgsType: Int) {
         try {
             StatsRepository.getInstance(this)
-                .appendLog("Android foreground time limit reached — stopping cleanly")
-            stopAutomationAndService()
+                .appendLog("Android foreground time limit reached (type=$fgsType) — stopping cleanly", isError = true)
+            stopAutomationAndService("Android foreground service timeout (fgsType=$fgsType)")
         } catch (_: Exception) {
             stopSelf()
         }
@@ -892,6 +936,7 @@ class AutomationForegroundService : Service() {
         expiryCheckJob?.cancel()
         countdownJob?.cancel()
         timerKeepAliveJob?.cancel()
+        stopSilentMediaKeepAlive()
         removeOverlayHost()
         releaseWakeLocks()
         proxyManager.shutdown()

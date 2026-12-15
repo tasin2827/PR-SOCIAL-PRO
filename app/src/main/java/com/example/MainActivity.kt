@@ -152,6 +152,7 @@ class MainActivity : ComponentActivity() {
                 PRSocialAppRoot(
                     service = boundServiceState,
                     onStartAutomation = { hours ->
+                        ensureOemBatteryAndAutostartGuard()
                         val intent = Intent(this, AutomationForegroundService::class.java).apply {
                             action = AutomationForegroundService.ACTION_START
                             putExtra(AutomationForegroundService.EXTRA_HOURS, hours)
@@ -161,14 +162,44 @@ class MainActivity : ComponentActivity() {
                         } catch (_: Exception) {
                         }
                     },
-                    onStopAutomation = {
-                        boundServiceState?.stopAutomationAndService()
+                    onStopAutomation = { reason ->
+                        boundServiceState?.stopAutomationAndService(reason)
                     },
                     onMoveToBack = {
                         moveTaskToBack(true)
                     }
                 )
             }
+        }
+    }
+
+    private fun ensureOemBatteryAndAutostartGuard() {
+        try {
+            val prefs = getSharedPreferences("pr_social_service_run", Context.MODE_PRIVATE)
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+            val ignoringBattery = pm?.isIgnoringBatteryOptimizations(packageName) == true
+            if (!ignoringBattery && !prefs.getBoolean("prompted_battery_guard", false)) {
+                prefs.edit().putBoolean("prompted_battery_guard", true).apply()
+                StatsRepository.getInstance(applicationContext)
+                    .appendLog("Requesting Unrestricted Battery for 24/7 screen-off survival")
+                runCatching {
+                    val intent = Intent(
+                        android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                        android.net.Uri.parse("package:$packageName")
+                    )
+                    startActivity(intent)
+                }
+            }
+            val oem = Build.MANUFACTURER.orEmpty().lowercase()
+            if ((oem.contains("xiaomi") || oem.contains("redmi") || oem.contains("poco") ||
+                    oem.contains("oppo") || oem.contains("realme") || oem.contains("vivo")) &&
+                !prefs.getBoolean("logged_oem_autostart_hint", false)
+            ) {
+                prefs.edit().putBoolean("logged_oem_autostart_hint", true).apply()
+                StatsRepository.getInstance(applicationContext)
+                    .appendLog("OEM device (${Build.MANUFACTURER}): enable Autostart + No Restrictions in Battery Saver for 24/7 screen-off")
+            }
+        } catch (_: Exception) {
         }
     }
 
@@ -222,7 +253,7 @@ class MainActivity : ComponentActivity() {
 private fun PRSocialAppRoot(
     service: AutomationForegroundService?,
     onStartAutomation: (Int) -> Unit,
-    onStopAutomation: () -> Unit,
+    onStopAutomation: (String) -> Unit,
     onMoveToBack: () -> Unit
 ) {
     val context = LocalContext.current
@@ -273,7 +304,7 @@ private fun PRSocialAppRoot(
                 onStopAutomation = onStopAutomation,
                 onMoveToBack = onMoveToBack,
                 onSignOut = {
-                    onStopAutomation()
+                    onStopAutomation("User signed out")
                     authRepo.signOut()
                 }
             )
@@ -288,7 +319,7 @@ private fun MainAuthenticatedShell(
     displayName: String,
     service: AutomationForegroundService?,
     onStartAutomation: (Int) -> Unit,
-    onStopAutomation: () -> Unit,
+    onStopAutomation: (String) -> Unit,
     onMoveToBack: () -> Unit,
     onSignOut: () -> Unit
 ) {
@@ -613,7 +644,7 @@ private fun MainAuthenticatedShell(
                         onStartRequested = { hours ->
                             if (subState.isPlanActive) onStartAutomation(hours)
                         },
-                        onStopRequested = onStopAutomation,
+                        onStopRequested = { onStopAutomation("Stopped by user") },
                         onGoToAutomation = {
                             if (subState.isPlanActive) selectedTab = 1
                         }
@@ -623,7 +654,7 @@ private fun MainAuthenticatedShell(
                         subViewModel = subViewModel,
                         statsRepo = statsRepo,
                         onStartRequested = onStartAutomation,
-                        onStopRequested = onStopAutomation,
+                        onStopRequested = { onStopAutomation("Stopped by user") },
                         onRequirePlan = { selectedTab = 0 }
                     )
                     2 -> DailyStatsScreen(statsRepo = statsRepo)
