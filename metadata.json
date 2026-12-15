@@ -1,0 +1,6 @@
+{
+  "name": "PR Social Pro",
+  "description": "Automated Instagram task workflow and proxy manager for PR Social with real-time stats and subscription access.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

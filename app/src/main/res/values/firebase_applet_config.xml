@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8" standalone="no"?>
+<resources>
+    <string name="firestore_database_id" translatable="false">(default)</string>
+    <string name="firebase_api_key" translatable="false">AIzaSyByu4BCviGzW8HoKmLISpG01QjFrJTdcZA</string>
+    <string name="firebase_project_id" translatable="false">pr-social-42e9e</string>
+    <string name="firebase_storage_bucket" translatable="false">pr-social-42e9e.firebasestorage.app</string>
+    <string name="firebase_sender_id" translatable="false">985344281716</string>
+    <string name="firebase_app_id" translatable="false">1:985344281716:web:ccc34eb7b173421c89d521</string>
+</resources>

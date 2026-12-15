@@ -1,0 +1,90 @@
+package com.example.subscription
+
+import com.example.config.AppConfig
+import java.util.Locale
+
+import kotlin.math.roundToInt
+
+data class SubscriptionPackage(
+    val id: String,
+    val packageType: String = "",
+    val name: String,
+    val description: String,
+    val priceBdt: Double,
+    val durationDays: Int,
+    val isActive: Boolean = true
+) {
+    val usdAmount: Double
+        get() = priceBdt / AppConfig.BDT_PER_USD
+
+    fun formattedBdt(): String {
+        return if (priceBdt % 1.0 == 0.0) {
+            "${priceBdt.toLong()} TK"
+        } else {
+            String.format(Locale.US, "%.2f TK", priceBdt)
+        }
+    }
+
+    fun formattedUsdOrCents(): String {
+        val usd = usdAmount
+        val cents = (usd * 100.0).roundToInt().coerceAtLeast(1)
+        return String.format(Locale.US, "$%.2f / %d Cents", usd, cents)
+    }
+
+    companion object {
+        val FALLBACK_PACKAGES: List<SubscriptionPackage> = listOf(
+            SubscriptionPackage(
+                id = "pkg_15d",
+                packageType = "15d",
+                name = "15 Days Pro Plan",
+                description = "Full 24/7 PR Social & Instagram Automation",
+                priceBdt = 60.0,
+                durationDays = 15,
+                isActive = true
+            ),
+            SubscriptionPackage(
+                id = "pkg_30d",
+                packageType = "30d",
+                name = "30 Days Pro Plan",
+                description = "Best Value 30-Day 24/7 Automation",
+                priceBdt = 150.0,
+                durationDays = 30,
+                isActive = true
+            )
+        )
+    }
+}
+
+enum class PaymentMethod(val id: String, val displayName: String, val accountLabel: String, val accountNumber: String) {
+    NAGAD("nagad", "Nagad", "Nagad Personal", AppConfig.NAGAD_NUMBER),
+    BKASH("bkash", "bKash", "bKash Personal", AppConfig.BKASH_NUMBER),
+    BINANCE("binance", "Binance Pay", "Binance Pay ID", AppConfig.BINANCE_PAY_ID)
+}
+
+data class PaymentRequestRecord(
+    val id: String,
+    val packageName: String,
+    val amountBdt: Double,
+    val durationDays: Int,
+    val method: String,
+    val trxId: String,
+    val status: String,
+    val createdAtMs: Long,
+    val updatedAtMs: Long,
+    val explicitExpiresAtMs: Long? = null
+)
+
+data class SubscriptionState(
+    val isPlanActive: Boolean = false,
+    val planStatus: String = "free",
+    val activePackageName: String = "Free Tier",
+    val expiresAtMs: Long = 0L,
+    val remainingTimeMs: Long = 0L,
+    val hasUsedTrial: Boolean = false,
+    val deviceTrialClaimed: Boolean = false,
+    val serverTimeOffsetMs: Long = 0L,
+    val packages: List<SubscriptionPackage> = SubscriptionPackage.FALLBACK_PACKAGES,
+    val paymentRequests: List<PaymentRequestRecord> = emptyList(),
+    val syncDiagnostic: String = "Default plans active • Syncing...",
+    val isLoadingPackages: Boolean = false
+)

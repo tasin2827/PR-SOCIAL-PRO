@@ -1,0 +1,1137 @@
+package com.example.automation
+
+object PrSocialJsScripts {
+
+    private const val VISIBILITY_HELPER_JS = """
+        function isElVisible(el) {
+            if (!el) return false;
+            var r = el.getBoundingClientRect();
+            if (r.width <= 0 || r.height <= 0) return false;
+            try {
+                var st = window.getComputedStyle(el);
+                if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) === 0) return false;
+            } catch (e) {}
+            return true;
+        }
+    """
+
+    val INSPECT_MAIN_PAGE = """
+        (function() {
+            $VISIBILITY_HELPER_JS
+            var url = window.location.href || '';
+            var path = window.location.pathname || '';
+            var bodyText = (document.body && document.body.innerText) ? document.body.innerText : '';
+            var lower = bodyText.toLowerCase();
+
+            var isCaptcha = lower.indexOf('verify you are human') !== -1 ||
+                            (lower.indexOf('cloudflare') !== -1 && lower.indexOf('checking your browser') !== -1) ||
+                            !!document.querySelector('iframe[src*="challenges.cloudflare"], iframe[src*="hcaptcha"], iframe[src*="recaptcha"]');
+
+            var hasTasksNav = false;
+            var navCandidates = document.querySelectorAll('a, button, [role="button"], nav div');
+            for (var i = 0; i < navCandidates.length; i++) {
+                var el = navCandidates[i];
+                if (!isElVisible(el)) continue;
+                var nr = el.getBoundingClientRect();
+                var t = (el.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                var href = (el.getAttribute('href') || '').toLowerCase();
+                if ((t === 'tasks' || (href.endsWith('/tasks') && t !== 'my tasks')) && nr.top > window.innerHeight * 0.72) {
+                    hasTasksNav = true;
+                    break;
+                }
+            }
+
+            var hasPasswordInput = !!document.querySelector('input[type="password"]');
+            var isLogin = !hasTasksNav && (
+                path.indexOf('/login') !== -1 ||
+                path.indexOf('/signin') !== -1 ||
+                path.indexOf('/auth') !== -1 ||
+                hasPasswordInput ||
+                (lower.indexOf('sign in') !== -1 && lower.indexOf('$') === -1)
+            );
+
+            var balanceMatch = bodyText.match(/\$\s*[0-9]+(?:\.[0-9]+)?/);
+            var balance = balanceMatch ? balanceMatch[0].replace(/\s+/g, '') : '';
+
+            var isOnTasks = path.indexOf('/tasks') !== -1;
+
+            function isDarkBg(el) {
+                if (!el) return false;
+                var cls = (el.className && typeof el.className === 'string') ? el.className.toLowerCase() : '';
+                if (el.getAttribute('aria-selected') === 'true' || el.getAttribute('aria-pressed') === 'true') return true;
+                if (cls.indexOf('bg-black') !== -1 || cls.indexOf('bg-gray-900') !== -1 || cls.indexOf('bg-neutral-900') !== -1 || cls.indexOf('active') !== -1) {
+                    return true;
+                }
+                try {
+                    var bg = window.getComputedStyle(el).backgroundColor || '';
+                    var m = bg.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
+                    if (m) {
+                        var lum = (parseInt(m[1], 10) + parseInt(m[2], 10) + parseInt(m[3], 10)) / 3;
+                        if (lum < 85) return true;
+                    }
+                } catch (e) {}
+                return false;
+            }
+
+            var headerTaskCount = 0;
+            var headerIgMatch = bodyText.match(/Instagram[\s\r\n]+(\d+)\s+tasks?\s*•\s*@/i);
+            if (headerIgMatch) {
+                headerTaskCount = parseInt(headerIgMatch[1], 10) || 0;
+            }
+
+            var isInstagramSelected = false;
+            if (isOnTasks) {
+                if (headerIgMatch) {
+                    isInstagramSelected = true;
+                } else {
+                    var hasIgHeader = false;
+                    var hasOtherPlatformHeader = false;
+                    var headings = document.querySelectorAll('h1, h2, h3, div, span, p');
+                    for (var h = 0; h < headings.length; h++) {
+                        var hEl = headings[h];
+                        if (!isElVisible(hEl)) continue;
+                        var hr = hEl.getBoundingClientRect();
+                        if (hr.top < 110 || hr.top > 760) continue;
+                        var ht = (hEl.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                        if (ht === 'instagram' || /^instagram\s+\d+\s+tasks?/.test(ht)) {
+                            hasIgHeader = true;
+                        } else if (
+                            /^(tiktok|youtube|telegram|twitter|x|facebook|vk|threads)(\s+\d+\s+tasks?)?$/.test(ht) ||
+                            /^(tiktok|youtube|telegram|twitter|facebook|vk|threads)\s+\d+\s+tasks?\s*•/.test(ht)
+                        ) {
+                            hasOtherPlatformHeader = true;
+                        }
+                    }
+                    isInstagramSelected = hasIgHeader && !hasOtherPlatformHeader;
+                }
+            }
+
+            var modalState = 'none';
+            var modalReward = '';
+            var modalUsername = '';
+            var modalIgUrl = '';
+            var modalContainer = null;
+
+            var buttons = document.querySelectorAll('button, [role="button"], a');
+            var hasStart = false;
+            var hasNext = false;
+            var hasCheck = false;
+            var actionBtn = null;
+            for (var k = 0; k < buttons.length; k++) {
+                var b = buttons[k];
+                if (!isElVisible(b)) continue;
+                var bt = (b.innerText || '').replace(/\s+/g, ' ').trim();
+                var btl = bt.toLowerCase();
+                if (/^start\b/.test(btl) && (bt.indexOf('$') !== -1 || btl === 'start' || btl === 'start task')) {
+                    hasStart = true;
+                    actionBtn = b;
+                    var rm = bt.match(/\$[0-9]+(?:\.[0-9]+)?/);
+                    if (rm) modalReward = rm[0];
+                }
+                if (btl.indexOf('next task') !== -1) {
+                    hasNext = true;
+                    if (!actionBtn) actionBtn = b;
+                }
+                if (btl.indexOf('check my follow') !== -1) {
+                    hasCheck = true;
+                    if (!actionBtn) actionBtn = b;
+                }
+            }
+
+            if (actionBtn) {
+                var cur = actionBtn;
+                for (var up = 0; up < 8 && cur && cur.parentElement && cur.parentElement !== document.body; up++) {
+                    cur = cur.parentElement;
+                    var cr = cur.getBoundingClientRect();
+                    var isFullBackdrop = (cr.height >= window.innerHeight - 20 && cr.width >= window.innerWidth - 20);
+                    if (!isFullBackdrop && cr.height > 180 && cr.width > 240 && (cur.innerText || '').toLowerCase().indexOf('follow on instagram') !== -1) {
+                        modalContainer = cur;
+                    }
+                }
+                if (!modalContainer) modalContainer = actionBtn.parentElement;
+            }
+            if (!modalContainer) {
+                var dialogs = document.querySelectorAll('[role="dialog"], [aria-modal="true"], div, section');
+                var bestModalArea = 99999999;
+                for (var d = 0; d < dialogs.length; d++) {
+                    var dlg = dialogs[d];
+                    if (!isElVisible(dlg)) continue;
+                    var dr = dlg.getBoundingClientRect();
+                    if (dr.width < 240 || dr.height < 180) continue;
+                    if (dr.height >= window.innerHeight - 20 && dr.width >= window.innerWidth - 20) continue;
+                    var dt = (dlg.innerText || '').toLowerCase();
+                    if (dt.indexOf('all places are taken') !== -1 || dt.indexOf('someone took the last place') !== -1) {
+                        var da = dr.width * dr.height;
+                        if (da < bestModalArea) {
+                            bestModalArea = da;
+                            modalContainer = dlg;
+                        }
+                    }
+                }
+            }
+
+            var modalText = modalContainer ? (modalContainer.innerText || '') : bodyText;
+            var modalLower = modalText.toLowerCase();
+
+            if (modalContainer && (modalLower.indexOf('all places are taken') !== -1 || modalLower.indexOf('someone took the last place') !== -1 || (hasNext && modalLower.indexOf('places are taken') !== -1))) {
+                modalState = 'all_taken';
+            } else if (hasNext && (modalLower.indexOf('on review') !== -1 || modalLower.indexOf('completed') !== -1 || modalLower.indexOf('verified') !== -1 || !hasCheck)) {
+                modalState = 'on_review';
+            } else if (hasCheck || modalLower.indexOf('in progress') !== -1) {
+                modalState = 'in_progress';
+            } else if (hasStart) {
+                modalState = 'start_ready';
+            }
+
+            if (modalState !== 'none') {
+                var scopedText = modalText;
+                var followHeaderIdx = scopedText.toLowerCase().indexOf('follow on instagram');
+                if (followHeaderIdx !== -1) {
+                    scopedText = scopedText.substring(followHeaderIdx + 'follow on instagram'.length);
+                }
+                var accountLabelIdx = scopedText.search(/\bACCOUNT\b/i);
+                var headerSlice = accountLabelIdx !== -1 ? scopedText.substring(0, accountLabelIdx) : scopedText;
+                var userMatch = headerSlice.match(/@[a-zA-Z0-9._]{2,40}/);
+                if (!userMatch) {
+                    userMatch = modalText.match(/@[a-zA-Z0-9._]{2,40}/);
+                }
+                if (userMatch) modalUsername = userMatch[0];
+
+                var linkScope = modalContainer || document;
+                var links = linkScope.querySelectorAll('a[href*="instagram"]');
+                for (var m = 0; m < links.length; m++) {
+                    var hrefVal = links[m].getAttribute('href') || '';
+                    if (hrefVal.indexOf('instagram') !== -1) {
+                        modalIgUrl = hrefVal;
+                        break;
+                    }
+                }
+                if (!modalIgUrl) {
+                    var igTextMatch = modalText.match(/https?:\/\/(?:www\.)?instagram\.com\/[a-zA-Z0-9._\/?=-]+/i);
+                    if (igTextMatch) modalIgUrl = igTextMatch[0];
+                }
+                if (!modalReward) {
+                    var rewMatch = modalText.match(/REWARD\s*(\$[0-9]+(?:\.[0-9]+)?)/i);
+                    if (rewMatch) modalReward = rewMatch[1];
+                }
+            }
+
+            // Count ALL visible task rows regardless of viewport scroll position (NEVER exclude rect.top >= innerHeight)
+            var taskCount = 0;
+            var seenTops = [];
+            var allEls = document.querySelectorAll('div, a, button, li, article');
+            for (var j = 0; j < allEls.length; j++) {
+                var row = allEls[j];
+                if (!isElVisible(row)) continue;
+                if (modalContainer && modalContainer.contains(row)) continue;
+                if (row.closest && row.closest('[role="dialog"]')) continue;
+                var rr = row.getBoundingClientRect();
+                if (rr.width < 140 || rr.height < 32 || rr.height > 320) continue;
+                var txt = (row.innerText || '').replace(/\s+/g, ' ').trim();
+                var txtL = txt.toLowerCase();
+                if (txtL.indexOf('tasks • @') !== -1 || txtL.indexOf('top reward') !== -1) continue;
+                if (txtL.indexOf('follow on instagram') !== -1 && (txt.indexOf('$0.') !== -1 || txtL.indexOf('left') !== -1 || txt.indexOf('@') !== -1) && txt.length < 260) {
+                    var dup = false;
+                    for (var s = 0; s < seenTops.length; s++) {
+                        if (Math.abs(seenTops[s] - rr.top) < 12) { dup = true; break; }
+                    }
+                    if (!dup) {
+                        seenTops.push(rr.top);
+                        taskCount++;
+                    }
+                }
+            }
+
+            var isEndOfList = lower.indexOf('this is the end of the list') !== -1;
+            var isTasksPaused = lower.indexOf('tasks are paused for a short time') !== -1 ||
+                                lower.indexOf('new tasks are not given out right now') !== -1 ||
+                                lower.indexOf('too many requests') !== -1;
+
+            return JSON.stringify({
+                url: url,
+                isLogin: isLogin,
+                isCaptcha: isCaptcha,
+                isTasksPaused: isTasksPaused,
+                balance: balance,
+                isOnTasks: isOnTasks,
+                hasTasksNav: hasTasksNav,
+                isInstagramSelected: isInstagramSelected,
+                headerTaskCount: headerTaskCount,
+                taskCount: taskCount,
+                isEndOfList: isEndOfList,
+                modalState: modalState,
+                modalReward: modalReward,
+                modalUsername: modalUsername,
+                modalIgUrl: modalIgUrl
+            });
+        })();
+    """.trimIndent()
+
+    // Dismiss promo banner ("हिन्दी" notice) if visible & scroll task list into view
+    val REVEAL_TASKS_LIST = """
+        (function() {
+            $VISIBILITY_HELPER_JS
+            var action = 'scrolled';
+            var nodes = document.querySelectorAll('div, section, aside');
+            for (var i = 0; i < nodes.length; i++) {
+                var box = nodes[i];
+                if (!isElVisible(box)) continue;
+                var br = box.getBoundingClientRect();
+                if (br.height < 40 || br.height > 260 || br.top > 450) continue;
+                var txt = (box.innerText || '');
+                if (txt.indexOf('हिन्दी') !== -1 || txt.toLowerCase().indexOf('pr.social') !== -1 && txt.indexOf('×') !== -1) {
+                    var btns = box.querySelectorAll('button, [role="button"], a, span, div, svg');
+                    for (var b = 0; b < btns.length; b++) {
+                        var el = btns[b];
+                        if (!isElVisible(el)) continue;
+                        var er = el.getBoundingClientRect();
+                        var et = (el.innerText || '').trim();
+                        var aria = (el.getAttribute('aria-label') || '').toLowerCase();
+                        if ((et === '×' || et === 'x' || et === '✕' || aria.indexOf('close') !== -1) && er.width <= 56 && er.height <= 56) {
+                            el.click();
+                            action = 'closed_banner';
+                            break;
+                        }
+                    }
+                    if (action === 'closed_banner') break;
+                }
+            }
+            try {
+                window.scrollTo({ top: 260, behavior: 'smooth' });
+            } catch (e) {
+                window.scrollTo(0, 260);
+            }
+            var scrollers = document.querySelectorAll('main, div, section');
+            for (var s = 0; s < scrollers.length; s++) {
+                var sc = scrollers[s];
+                if (sc.scrollHeight > sc.clientHeight + 80 && sc.clientHeight > 200) {
+                    if (sc.scrollTop < 200) {
+                        sc.scrollTop = 260;
+                    }
+                }
+            }
+            return action;
+        })();
+    """.trimIndent()
+
+    // Target 1: Bottom Nav "Tasks" button ONLY (strictly in bottom 18%, NEVER "My tasks")
+    val FIND_TASKS_NAV_COORDS = """
+        (function() {
+            $VISIBILITY_HELPER_JS
+            var els = document.querySelectorAll('a, button, [role="button"], nav div, div');
+            var best = null;
+            var bestArea = 99999999;
+            var minTop = window.innerHeight * 0.80;
+            for (var i = 0; i < els.length; i++) {
+                var el = els[i];
+                if (!isElVisible(el)) continue;
+                var r = el.getBoundingClientRect();
+                if (r.width < 24 || r.height < 18 || r.height > 130 || r.top < minTop) continue;
+                var txt = (el.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                var href = (el.getAttribute('href') || '').toLowerCase();
+                if (txt === 'my tasks' || txt.indexOf('my tasks') !== -1) continue;
+                var isTasksExact = (txt === 'tasks');
+                var isTasksHref = (href === '/tasks' || href.endsWith('/tasks')) && (txt === '' || txt === 'tasks');
+                if (isTasksExact || isTasksHref) {
+                    var area = r.width * r.height;
+                    if (area < bestArea) {
+                        bestArea = area;
+                        best = el;
+                    }
+                }
+            }
+            if (best) {
+                var br = best.getBoundingClientRect();
+                return JSON.stringify({
+                    found: true,
+                    scrolled: false,
+                    x: br.left + br.width / 2,
+                    y: br.top + br.height / 2,
+                    width: br.width,
+                    height: br.height,
+                    innerWidth: window.innerWidth,
+                    innerHeight: window.innerHeight
+                });
+            }
+            return JSON.stringify({ found: false, scrolled: false, x: 0, y: 0, width: 0, height: 0, innerWidth: window.innerWidth, innerHeight: window.innerHeight });
+        })();
+    """.trimIndent()
+
+    private const val CATEGORY_STRIP_HELPER_JS = """
+        function collectCategoryNetworkPills() {
+            var candidates = document.querySelectorAll('button, a, [role="button"], div, span');
+            var allPill = null;
+            var allBestArea = 99999999;
+            for (var j = 0; j < candidates.length; j++) {
+                var c = candidates[j];
+                if (!isElVisible(c)) continue;
+                var cr = c.getBoundingClientRect();
+                if (cr.width < 32 || cr.width > 180 || cr.height < 28 || cr.height > 140) continue;
+                if (cr.top < 20 || cr.top > 520) continue;
+                var txt = (c.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                if (/^all\b/.test(txt) && txt.length <= 16) {
+                    var area = cr.width * cr.height;
+                    if (area < allBestArea) {
+                        allBestArea = area;
+                        allPill = c;
+                    }
+                }
+            }
+            var pills = [];
+            if (allPill) {
+                var allRect = allPill.getBoundingClientRect();
+                var rowParent = allPill.parentElement;
+                if (rowParent && rowParent.children.length < 2 && rowParent.parentElement) {
+                    rowParent = rowParent.parentElement;
+                }
+                if (rowParent) {
+                    for (var s = 0; s < rowParent.children.length; s++) {
+                        var sib = rowParent.children[s];
+                        if (!isElVisible(sib)) continue;
+                        var sr = sib.getBoundingClientRect();
+                        if (sr.width < 30 || sr.height < 28 || sr.left <= allRect.right - 8 || Math.abs(sr.top - allRect.top) >= 48) continue;
+                        var stxt = (sib.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                        if (/^all\b/.test(stxt) || /^\+\s*\d+/.test(stxt) || stxt === '...' || stxt === '•••') continue;
+                        pills.push({ el: sib, rect: sr });
+                    }
+                    pills.sort(function(a, b) { return a.rect.left - b.rect.left; });
+                }
+            }
+            return pills;
+        }
+
+        function scoreInstagramPill(el) {
+            if (!el) return -999;
+            var score = 0;
+            var attrChunks = [];
+            var nodes = [el];
+            var desc = el.querySelectorAll('*');
+            for (var d = 0; d < desc.length; d++) {
+                nodes.push(desc[d]);
+            }
+            for (var n = 0; n < nodes.length; n++) {
+                var nd = nodes[n];
+                var attrs = nd.attributes;
+                if (attrs) {
+                    for (var a = 0; a < attrs.length; a++) {
+                        var aname = (attrs[a].name || '').toLowerCase();
+                        var aval = (attrs[a].value || '').toLowerCase();
+                        if (aname === 'aria-label' || aname === 'title' || aname === 'href' || aname === 'alt' ||
+                            aname === 'src' || aname === 'id' || aname.indexOf('data-') === 0) {
+                            attrChunks.push(aval);
+                        }
+                    }
+                }
+            }
+            var attrBlob = attrChunks.join(' ');
+            var htmlLower = (el.innerHTML || '').toLowerCase();
+            if (attrBlob.indexOf('instagram') !== -1 || htmlLower.indexOf('instagram') !== -1) {
+                score += 120;
+            }
+            if (attrBlob.indexOf('tiktok') !== -1 || attrBlob.indexOf('youtube') !== -1 ||
+                attrBlob.indexOf('telegram') !== -1 || attrBlob.indexOf('twitter') !== -1 ||
+                attrBlob.indexOf('facebook') !== -1 || attrBlob.indexOf('threads') !== -1) {
+                score -= 120;
+            }
+
+            // Inspect inline <svg> brand palette & camera geometry
+            var igColors = ['f09433', 'e6683c', 'dc2743', 'cc2366', 'bc1888', 'fd5949', 'd6249f', 'e4405f', 'c13584', '833ab4', 'fcaf45', 'f56040', '405de6', '225, 48, 108', '214, 36, 159', '253, 89, 73', '240, 148, 51'];
+            var colorHits = 0;
+            for (var c = 0; c < igColors.length; c++) {
+                if (htmlLower.indexOf(igColors[c]) !== -1) colorHits++;
+            }
+            if (colorHits >= 2) score += 75;
+            else if (colorHits === 1) score += 35;
+
+            var otherColors = ['2aabee', '229ed9', '0088cc', 'ff0000', '25f4ee', 'fe2c55', '1877f2'];
+            for (var oc = 0; oc < otherColors.length; oc++) {
+                if (htmlLower.indexOf(otherColors[oc]) !== -1) {
+                    score -= 45;
+                }
+            }
+
+            var svgs = el.querySelectorAll('svg');
+            for (var sv = 0; sv < svgs.length; sv++) {
+                var svg = svgs[sv];
+                var rects = svg.querySelectorAll('rect');
+                var circles = svg.querySelectorAll('circle');
+                var stops = svg.querySelectorAll('stop');
+                var polygons = svg.querySelectorAll('polygon');
+                var hasRoundedRect = false;
+                for (var r = 0; r < rects.length; r++) {
+                    var rx = parseFloat(rects[r].getAttribute('rx') || '0');
+                    var ry = parseFloat(rects[r].getAttribute('ry') || '0');
+                    if (rx > 0 || ry > 0 || rects.length > 0) hasRoundedRect = true;
+                }
+                if (hasRoundedRect && circles.length >= 1) score += 65;
+                else if (circles.length >= 2) score += 40;
+                if (stops.length >= 3) score += 45;
+                if (polygons.length > 0 && circles.length === 0) score -= 30;
+            }
+            return score;
+        }
+    """
+
+    // Target 2: Identify Instagram category pill strictly by logo/SVG/attributes (NEVER slot position)
+    val FIND_INSTAGRAM_CATEGORY_COORDS = """
+        (function() {
+            $VISIBILITY_HELPER_JS
+            $CATEGORY_STRIP_HELPER_JS
+            var pills = collectCategoryNetworkPills();
+            if (pills.length > 0) {
+                var bestIdx = -1;
+                var bestScore = -9999;
+                for (var i = 0; i < pills.length; i++) {
+                    var sc = scoreInstagramPill(pills[i].el);
+                    if (sc > bestScore) {
+                        bestScore = sc;
+                        bestIdx = i;
+                    }
+                }
+                if (bestIdx >= 0) {
+                    var target = pills[bestIdx].rect;
+                    return JSON.stringify({
+                        found: true,
+                        scrolled: false,
+                        matchedIndex: bestIdx,
+                        totalPills: pills.length,
+                        score: bestScore,
+                        x: target.left + target.width / 2,
+                        y: target.top + target.height / 2,
+                        width: target.width,
+                        height: target.height,
+                        innerWidth: window.innerWidth,
+                        innerHeight: window.innerHeight
+                    });
+                }
+            }
+            var candidates = document.querySelectorAll('button, a, [role="button"], div, span');
+            for (var k = 0; k < candidates.length; k++) {
+                var el = candidates[k];
+                if (!isElVisible(el)) continue;
+                var r = el.getBoundingClientRect();
+                if (r.width < 36 || r.width > 160 || r.height < 36 || r.height > 140) continue;
+                if (r.top < 20 || r.top > 520) continue;
+                var html = (el.innerHTML || '').toLowerCase();
+                var aria = (el.getAttribute('aria-label') || '').toLowerCase();
+                var title = (el.getAttribute('title') || '').toLowerCase();
+                if (aria.indexOf('instagram') !== -1 || title.indexOf('instagram') !== -1 || html.indexOf('instagram') !== -1) {
+                    return JSON.stringify({
+                        found: true,
+                        scrolled: false,
+                        matchedIndex: 0,
+                        totalPills: 1,
+                        score: 120,
+                        x: r.left + r.width / 2,
+                        y: r.top + r.height / 2,
+                        width: r.width,
+                        height: r.height,
+                        innerWidth: window.innerWidth,
+                        innerHeight: window.innerHeight
+                    });
+                }
+            }
+            return JSON.stringify({ found: false, scrolled: false, matchedIndex: -1, totalPills: 0, score: 0, x: 0, y: 0, width: 0, height: 0, innerWidth: window.innerWidth, innerHeight: window.innerHeight });
+        })();
+    """.trimIndent()
+
+    fun findCategoryPillAtScript(index: Int): String = """
+        (function() {
+            $VISIBILITY_HELPER_JS
+            $CATEGORY_STRIP_HELPER_JS
+            var pills = collectCategoryNetworkPills();
+            if ($index < 0 || $index >= pills.length) {
+                return JSON.stringify({ found: false, scrolled: false, totalPills: pills.length, x: 0, y: 0, width: 0, height: 0, innerWidth: window.innerWidth, innerHeight: window.innerHeight });
+            }
+            var target = pills[$index].rect;
+            return JSON.stringify({
+                found: true,
+                scrolled: false,
+                totalPills: pills.length,
+                x: target.left + target.width / 2,
+                y: target.top + target.height / 2,
+                width: target.width,
+                height: target.height,
+                innerWidth: window.innerWidth,
+                innerHeight: window.innerHeight
+            });
+        })();
+    """.trimIndent()
+
+    private const val FOLLOW_TASK_MATCHER_JS = """
+        function findBestFollowRow(skippedHandles) {
+            var skipMap = {};
+            if (skippedHandles && skippedHandles.length) {
+                for (var sk = 0; sk < skippedHandles.length; sk++) {
+                    var h = (skippedHandles[sk] || '').toLowerCase().trim();
+                    if (h) skipMap[h] = true;
+                }
+            }
+            var nodes = document.querySelectorAll('a, button, [role="button"], div, li, article');
+            var best = null;
+            var bestTop = 99999999;
+            var bestArea = 99999999;
+            var totalFollowRows = 0;
+            var skippedSeenTops = [];
+            for (var i = 0; i < nodes.length; i++) {
+                var el = nodes[i];
+                if (!isElVisible(el)) continue;
+                if (el.closest && el.closest('[role="dialog"]')) continue;
+                var r = el.getBoundingClientRect();
+                if (r.width < 140 || r.height < 32 || r.height > 320) continue;
+                var txt = (el.innerText || '').replace(/\s+/g, ' ').trim();
+                var txtL = txt.toLowerCase();
+                if (txtL.indexOf('tasks • @') !== -1 || txtL.indexOf('top reward') !== -1) continue;
+                if (txtL.indexOf('follow on instagram') !== -1 && (txt.indexOf('$0.') !== -1 || txtL.indexOf('left') !== -1 || txt.indexOf('@') !== -1) && txt.length < 260) {
+                    var isDupTop = false;
+                    for (var st = 0; st < skippedSeenTops.length; st++) {
+                        if (Math.abs(skippedSeenTops[st] - r.top) < 12) { isDupTop = true; break; }
+                    }
+                    if (!isDupTop) {
+                        skippedSeenTops.push(r.top);
+                        totalFollowRows++;
+                    }
+                    var rowHandles = txtL.match(/@[a-z0-9._]{2,40}/g) || [];
+                    var isRowSkipped = false;
+                    for (var rh = 0; rh < rowHandles.length; rh++) {
+                        if (skipMap[rowHandles[rh]]) {
+                            isRowSkipped = true;
+                            break;
+                        }
+                    }
+                    if (isRowSkipped) continue;
+                    var area = r.width * r.height;
+                    if (r.top < bestTop - 15 || (Math.abs(r.top - bestTop) <= 15 && area < bestArea)) {
+                        bestTop = r.top;
+                        bestArea = area;
+                        best = el;
+                    }
+                }
+            }
+            return { best: best, totalFollowRows: totalFollowRows };
+        }
+    """
+
+    // Target 3 Step 1: Find unskipped task row anywhere in DOM & scroll into center view immediately
+    fun scrollToFirstFollowTaskScript(skippedUsernamesJson: String = "[]"): String = """
+        (function() {
+            $VISIBILITY_HELPER_JS
+            $FOLLOW_TASK_MATCHER_JS
+            var prev = document.querySelectorAll('[data-pr-target-row="1"]');
+            for (var p = 0; p < prev.length; p++) {
+                prev[p].removeAttribute('data-pr-target-row');
+            }
+            var skipped = $skippedUsernamesJson;
+            var res = findBestFollowRow(skipped);
+            var best = res.best;
+            if (!best) {
+                return JSON.stringify({
+                    found: false,
+                    allSkipped: res.totalFollowRows > 0,
+                    totalFollowRows: res.totalFollowRows,
+                    text: ''
+                });
+            }
+            best.setAttribute('data-pr-target-row', '1');
+            best.scrollIntoView({ behavior: 'instant', block: 'center' });
+            var txt = (best.innerText || '').replace(/\s+/g, ' ').trim();
+            return JSON.stringify({
+                found: true,
+                allSkipped: false,
+                totalFollowRows: res.totalFollowRows,
+                text: txt.slice(0, 80)
+            });
+        })();
+    """.trimIndent()
+
+    // Target 3 Step 2 (called 150ms AFTER scroll settles): Read bounding rect + innerWidth/innerHeight
+    val MEASURE_FIRST_FOLLOW_TASK = """
+        (function() {
+            $VISIBILITY_HELPER_JS
+            $FOLLOW_TASK_MATCHER_JS
+            var row = document.querySelector('[data-pr-target-row="1"]') || findBestFollowRow([]).best;
+            if (!row) {
+                return JSON.stringify({ found: false, x: 0, y: 0, width: 0, height: 0, innerWidth: window.innerWidth, innerHeight: window.innerHeight, text: '' });
+            }
+            var r = row.getBoundingClientRect();
+            var txt = (row.innerText || '').replace(/\s+/g, ' ').trim();
+            return JSON.stringify({
+                found: r.width > 0 && r.height > 0,
+                x: r.left + r.width / 2,
+                y: r.top + r.height / 2,
+                width: r.width,
+                height: r.height,
+                innerWidth: window.innerWidth,
+                innerHeight: window.innerHeight,
+                text: txt.slice(0, 80)
+            });
+        })();
+    """.trimIndent()
+
+    val CLICK_FIRST_FOLLOW_TASK_FALLBACK = """
+        (function() {
+            $VISIBILITY_HELPER_JS
+            $FOLLOW_TASK_MATCHER_JS
+            var row = document.querySelector('[data-pr-target-row="1"]') || findBestFollowRow([]).best;
+            if (row) {
+                row.click();
+                return 'clicked';
+            }
+            return 'not_found';
+        })();
+    """.trimIndent()
+
+    // Bottom pagination '>' (Next Page) button next to '<' and '1-6 of 89'
+    val FIND_PAGINATION_NEXT_COORDS = """
+        (function() {
+            $VISIBILITY_HELPER_JS
+            function isBtnEnabled(btn) {
+                if (!btn) return false;
+                if (btn.disabled === true || btn.hasAttribute('disabled')) return false;
+                if (btn.getAttribute('aria-disabled') === 'true') return false;
+                try {
+                    var st = window.getComputedStyle(btn);
+                    if (st.pointerEvents === 'none') return false;
+                    if (parseFloat(st.opacity || '1') < 0.55) return false;
+                    var svg = btn.querySelector('svg');
+                    if (svg) {
+                        var sst = window.getComputedStyle(svg);
+                        if (parseFloat(sst.opacity || '1') < 0.55) return false;
+                    }
+                } catch (e) {}
+                return true;
+            }
+
+            var rangeEl = null;
+            var rangeMatch = null;
+            var smallNodes = document.querySelectorAll('div, span, p');
+            var bestArea = 99999999;
+            for (var i = 0; i < smallNodes.length; i++) {
+                var el = smallNodes[i];
+                if (!isElVisible(el)) continue;
+                var txt = (el.innerText || '').replace(/\s+/g, ' ').trim();
+                if (txt.length > 36) continue;
+                var m = txt.match(/^\d+\s*[–-]\s*\d+\s+of\s+(\d+)$/i);
+                if (m) {
+                    var r = el.getBoundingClientRect();
+                    var area = r.width * r.height;
+                    if (area > 0 && area < bestArea) {
+                        bestArea = area;
+                        rangeEl = el;
+                        rangeMatch = txt;
+                    }
+                }
+            }
+
+            if (rangeEl) {
+                rangeEl.scrollIntoView({ behavior: 'instant', block: 'center' });
+                var nums = rangeMatch.match(/(\d+)\s*[–-]\s*(\d+)\s+of\s+(\d+)/i);
+                if (nums) {
+                    var endIdx = parseInt(nums[2], 10) || 0;
+                    var totalIdx = parseInt(nums[3], 10) || 0;
+                    if (totalIdx > 0 && endIdx >= totalIdx) {
+                        return JSON.stringify({ found: false, enabled: false, scrolled: false, x: 0, y: 0, width: 0, height: 0, innerWidth: window.innerWidth, innerHeight: window.innerHeight });
+                    }
+                }
+            } else {
+                try { window.scrollTo(0, document.body.scrollHeight); } catch (e) {}
+            }
+
+            var rr = rangeEl ? rangeEl.getBoundingClientRect() : null;
+            var candidates = [];
+            var btns = document.querySelectorAll('button, [role="button"], a');
+            for (var j = 0; j < btns.length; j++) {
+                var b = btns[j];
+                if (!isElVisible(b)) continue;
+                if (b.closest && b.closest('[role="dialog"]')) continue;
+                var br = b.getBoundingClientRect();
+                if (br.width < 26 || br.width > 96 || br.height < 26 || br.height > 96) continue;
+                if (br.top > window.innerHeight * 0.86) continue;
+                if (rr) {
+                    if (Math.abs((br.top + br.height / 2) - (rr.top + rr.height / 2)) <= 44 && br.left >= rr.right - 10) {
+                        candidates.push({ el: b, rect: br });
+                    }
+                } else {
+                    var aria = (b.getAttribute('aria-label') || '').toLowerCase();
+                    var bt = (b.innerText || '').trim();
+                    if (aria.indexOf('next') !== -1 || bt === '>' || bt === '›') {
+                        candidates.push({ el: b, rect: br });
+                    }
+                }
+            }
+
+            candidates.sort(function(a, b) { return a.rect.left - b.rect.left; });
+            var nextBtn = null;
+            for (var c = 0; c < candidates.length; c++) {
+                var cand = candidates[c].el;
+                var cAria = (cand.getAttribute('aria-label') || '').toLowerCase();
+                var cTxt = (cand.innerText || '').trim();
+                if (cAria.indexOf('next') !== -1 || cTxt === '>' || cTxt === '›') {
+                    nextBtn = cand;
+                    break;
+                }
+            }
+            if (!nextBtn && candidates.length >= 2) {
+                nextBtn = candidates[candidates.length - 1].el;
+            }
+            if (!nextBtn || !isBtnEnabled(nextBtn)) {
+                return JSON.stringify({ found: false, enabled: false, scrolled: false, x: 0, y: 0, width: 0, height: 0, innerWidth: window.innerWidth, innerHeight: window.innerHeight });
+            }
+
+            nextBtn.scrollIntoView({ behavior: 'instant', block: 'center' });
+            var nr = nextBtn.getBoundingClientRect();
+            return JSON.stringify({
+                found: true,
+                enabled: true,
+                scrolled: true,
+                x: nr.left + nr.width / 2,
+                y: nr.top + nr.height / 2,
+                width: nr.width,
+                height: nr.height,
+                innerWidth: window.innerWidth,
+                innerHeight: window.innerHeight
+            });
+        })();
+    """.trimIndent()
+
+    // Top-right × (SVG/close icon) button on the "All places are taken" modal
+    val FIND_MODAL_CLOSE_COORDS = """
+        (function() {
+            $VISIBILITY_HELPER_JS
+            var prev = document.querySelectorAll('[data-pr-close-btn="1"]');
+            for (var p = 0; p < prev.length; p++) {
+                prev[p].removeAttribute('data-pr-close-btn');
+            }
+            var modalContainer = null;
+            var dialogs = document.querySelectorAll('[role="dialog"], [aria-modal="true"], div, section');
+            var bestArea = 99999999;
+            for (var i = 0; i < dialogs.length; i++) {
+                var d = dialogs[i];
+                if (!isElVisible(d)) continue;
+                var dr = d.getBoundingClientRect();
+                if (dr.width < 240 || dr.height < 180) continue;
+                if (dr.height >= window.innerHeight - 20 && dr.width >= window.innerWidth - 20) continue;
+                var dt = (d.innerText || '').toLowerCase();
+                if (dt.indexOf('all places are taken') !== -1 ||
+                    dt.indexOf('someone took the last place') !== -1 ||
+                    dt.indexOf('follow on instagram') !== -1) {
+                    var btnsInside = d.querySelectorAll('button, [role="button"]');
+                    if (btnsInside.length > 0) {
+                        var area = dr.width * dr.height;
+                        if (area < bestArea) {
+                            bestArea = area;
+                            modalContainer = d;
+                        }
+                    }
+                }
+            }
+            if (!modalContainer) {
+                return JSON.stringify({ found: false, scrolled: false, x: 0, y: 0, innerWidth: window.innerWidth, innerHeight: window.innerHeight });
+            }
+            var mr = modalContainer.getBoundingClientRect();
+            var btns = modalContainer.querySelectorAll('button, [role="button"]');
+            var bestBtn = null;
+            var bestScore = -999999;
+            for (var j = 0; j < btns.length; j++) {
+                var b = btns[j];
+                if (!isElVisible(b)) continue;
+                var r = b.getBoundingClientRect();
+                if (r.width < 24 || r.width > 80 || r.height < 24 || r.height > 80) continue;
+                if (r.top >= mr.top - 8 && r.top < mr.top + 120 && r.left > mr.left + mr.width * 0.65) {
+                    var bt = (b.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                    var aria = (b.getAttribute('aria-label') || '').toLowerCase();
+                    var hasSvg = !!b.querySelector('svg');
+                    var isCloseText = (bt === '×' || bt === '✕' || bt === 'x' || bt === '✖');
+                    var isCloseAria = (aria.indexOf('close') !== -1 || aria.indexOf('dismiss') !== -1);
+                    if (hasSvg || isCloseAria || isCloseText) {
+                        var score = (r.left - mr.left) - (r.top - mr.top);
+                        if (score > bestScore) {
+                            bestScore = score;
+                            bestBtn = b;
+                        }
+                    }
+                }
+            }
+            if (!bestBtn) {
+                return JSON.stringify({ found: false, scrolled: false, x: 0, y: 0, innerWidth: window.innerWidth, innerHeight: window.innerHeight });
+            }
+            bestBtn.setAttribute('data-pr-close-btn', '1');
+            var br = bestBtn.getBoundingClientRect();
+            var didScroll = false;
+            if (br.top < 10 || br.bottom > window.innerHeight - 10) {
+                bestBtn.scrollIntoView({ behavior: 'instant', block: 'center' });
+                didScroll = true;
+            }
+            var nr = bestBtn.getBoundingClientRect();
+            return JSON.stringify({
+                found: true,
+                scrolled: didScroll,
+                x: nr.left + nr.width / 2,
+                y: nr.top + nr.height / 2,
+                width: nr.width,
+                height: nr.height,
+                innerWidth: window.innerWidth,
+                innerHeight: window.innerHeight
+            });
+        })();
+    """.trimIndent()
+
+    val CLICK_MODAL_CLOSE_FALLBACK = """
+        (function() {
+            $VISIBILITY_HELPER_JS
+            var btn = document.querySelector('[data-pr-close-btn="1"]');
+            if (btn && isElVisible(btn)) {
+                btn.click();
+                return 'clicked';
+            }
+            return 'not_found';
+        })();
+    """.trimIndent()
+
+    // Target 4a: Modal "Start • $..." button
+    val FIND_START_BUTTON_COORDS = """
+        (function() {
+            $VISIBILITY_HELPER_JS
+            var btns = document.querySelectorAll('button, [role="button"], a');
+            for (var i = 0; i < btns.length; i++) {
+                var b = btns[i];
+                if (!isElVisible(b)) continue;
+                var r = b.getBoundingClientRect();
+                if (r.width < 80 || r.height < 28) continue;
+                var t = (b.innerText || '').replace(/\s+/g, ' ').trim();
+                var tl = t.toLowerCase();
+                if (/^start\b/.test(tl) && (t.indexOf('$') !== -1 || tl === 'start' || tl === 'start task')) {
+                    var didScroll = false;
+                    if (r.top < 10 || r.bottom > window.innerHeight - 10) {
+                        b.scrollIntoView({ behavior: 'instant', block: 'center' });
+                        didScroll = true;
+                    }
+                    var nr = b.getBoundingClientRect();
+                    return JSON.stringify({
+                        found: true,
+                        scrolled: didScroll,
+                        x: nr.left + nr.width / 2,
+                        y: nr.top + nr.height / 2,
+                        width: nr.width,
+                        height: nr.height,
+                        innerWidth: window.innerWidth,
+                        innerHeight: window.innerHeight
+                    });
+                }
+            }
+            return JSON.stringify({ found: false, scrolled: false, x: 0, y: 0, width: 0, height: 0, innerWidth: window.innerWidth, innerHeight: window.innerHeight });
+        })();
+    """.trimIndent()
+
+    // Target 4b / 6b: Modal "Next task" button
+    val FIND_NEXT_TASK_BUTTON_COORDS = """
+        (function() {
+            $VISIBILITY_HELPER_JS
+            var btns = document.querySelectorAll('button, [role="button"], a');
+            for (var i = 0; i < btns.length; i++) {
+                var b = btns[i];
+                if (!isElVisible(b)) continue;
+                var r = b.getBoundingClientRect();
+                if (r.width < 80 || r.height < 28) continue;
+                var tl = (b.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                if (tl.indexOf('next task') !== -1) {
+                    var didScroll = false;
+                    if (r.top < 10 || r.bottom > window.innerHeight - 10) {
+                        b.scrollIntoView({ behavior: 'instant', block: 'center' });
+                        didScroll = true;
+                    }
+                    var nr = b.getBoundingClientRect();
+                    return JSON.stringify({
+                        found: true,
+                        scrolled: didScroll,
+                        x: nr.left + nr.width / 2,
+                        y: nr.top + nr.height / 2,
+                        width: nr.width,
+                        height: nr.height,
+                        innerWidth: window.innerWidth,
+                        innerHeight: window.innerHeight
+                    });
+                }
+            }
+            return JSON.stringify({ found: false, scrolled: false, x: 0, y: 0, width: 0, height: 0, innerWidth: window.innerWidth, innerHeight: window.innerHeight });
+        })();
+    """.trimIndent()
+
+    // Target 6a: Modal "Check my follow" button
+    val FIND_CHECK_FOLLOW_COORDS = """
+        (function() {
+            $VISIBILITY_HELPER_JS
+            var btns = document.querySelectorAll('button, [role="button"], a');
+            for (var i = 0; i < btns.length; i++) {
+                var b = btns[i];
+                if (!isElVisible(b)) continue;
+                var r = b.getBoundingClientRect();
+                if (r.width < 80 || r.height < 28) continue;
+                var tl = (b.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                if (tl.indexOf('check my follow') !== -1) {
+                    var didScroll = false;
+                    if (r.top < 10 || r.bottom > window.innerHeight - 10) {
+                        b.scrollIntoView({ behavior: 'instant', block: 'center' });
+                        didScroll = true;
+                    }
+                    var nr = b.getBoundingClientRect();
+                    return JSON.stringify({
+                        found: true,
+                        scrolled: didScroll,
+                        x: nr.left + nr.width / 2,
+                        y: nr.top + nr.height / 2,
+                        width: nr.width,
+                        height: nr.height,
+                        innerWidth: window.innerWidth,
+                        innerHeight: window.innerHeight
+                    });
+                }
+            }
+            return JSON.stringify({ found: false, scrolled: false, x: 0, y: 0, width: 0, height: 0, innerWidth: window.innerWidth, innerHeight: window.innerHeight });
+        })();
+    """.trimIndent()
+
+    val FIND_CANCEL_OR_BROKEN_COORDS = """
+        (function() {
+            $VISIBILITY_HELPER_JS
+            var btns = document.querySelectorAll('button, [role="button"], a, span, div');
+            var best = null;
+            var bestArea = 99999999;
+            for (var i = 0; i < btns.length; i++) {
+                var b = btns[i];
+                if (!isElVisible(b)) continue;
+                var r = b.getBoundingClientRect();
+                var tl = (b.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                if (tl === 'link does not work' || tl === 'cancel task') {
+                    var area = r.width * r.height;
+                    if (area < bestArea) {
+                        bestArea = area;
+                        best = b;
+                    }
+                }
+            }
+            if (best) {
+                best.scrollIntoView({ behavior: 'instant', block: 'center' });
+                var nr = best.getBoundingClientRect();
+                return JSON.stringify({
+                    found: true,
+                    scrolled: true,
+                    x: nr.left + nr.width / 2,
+                    y: nr.top + nr.height / 2,
+                    width: nr.width,
+                    height: nr.height,
+                    innerWidth: window.innerWidth,
+                    innerHeight: window.innerHeight
+                });
+            }
+            return JSON.stringify({ found: false, scrolled: false, x: 0, y: 0, width: 0, height: 0, innerWidth: window.innerWidth, innerHeight: window.innerHeight });
+        })();
+    """.trimIndent()
+
+    val INSPECT_INSTAGRAM_PROFILE = """
+        (function() {
+            $VISIBILITY_HELPER_JS
+            var url = window.location.href || '';
+            var path = window.location.pathname || '';
+            var bodyText = (document.body && document.body.innerText) ? document.body.innerText : '';
+            var lower = bodyText.toLowerCase();
+
+            var isLogin = path.indexOf('/accounts/login') !== -1 ||
+                          !!document.querySelector('input[name="username"], input[name="password"]');
+
+            var isRateLimited = lower.indexOf('try again later') !== -1 ||
+                                lower.indexOf('action blocked') !== -1 ||
+                                lower.indexOf('we restrict certain activity') !== -1 ||
+                                lower.indexOf('confirm it\'s you') !== -1 ||
+                                path.indexOf('/challenge') !== -1;
+
+            var isUnavailable = lower.indexOf('sorry, this page isn\'t available') !== -1 ||
+                                lower.indexOf('page isn\'t available') !== -1 ||
+                                lower.indexOf('page not found') !== -1 ||
+                                lower.indexOf('the link you followed may be broken') !== -1;
+
+            var followState = 'loading';
+            var bx = 0;
+            var by = 0;
+            var btns = document.querySelectorAll('button, [role="button"]');
+            for (var i = 0; i < btns.length; i++) {
+                var b = btns[i];
+                if (!isElVisible(b)) continue;
+                var r = b.getBoundingClientRect();
+                if (r.width < 50 || r.height < 24 || r.top < 0 || r.top > 900) continue;
+                var t = (b.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                if (t === 'follow' || t === 'follow back') {
+                    followState = 'follow';
+                    bx = r.left + r.width / 2;
+                    by = r.top + r.height / 2;
+                    break;
+                } else if (t === 'following' || t === 'requested') {
+                    followState = 'following';
+                }
+            }
+
+            return JSON.stringify({
+                url: url,
+                isLogin: isLogin,
+                isRateLimited: isRateLimited,
+                isUnavailable: isUnavailable,
+                followState: followState,
+                x: bx,
+                y: by
+            });
+        })();
+    """.trimIndent()
+
+    // Target 5: Instagram Follow / Follow Back button coordinates (NEVER taps Following/Requested)
+    val FIND_INSTAGRAM_FOLLOW_COORDS = """
+        (function() {
+            $VISIBILITY_HELPER_JS
+            var btns = document.querySelectorAll('button, [role="button"]');
+            for (var i = 0; i < btns.length; i++) {
+                var b = btns[i];
+                if (!isElVisible(b)) continue;
+                var r = b.getBoundingClientRect();
+                if (r.width < 50 || r.height < 24 || r.top < 0 || r.top > 900) continue;
+                var t = (b.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                if (t === 'follow' || t === 'follow back') {
+                    var didScroll = false;
+                    if (r.top < 20 || r.bottom > window.innerHeight - 20) {
+                        b.scrollIntoView({ behavior: 'instant', block: 'center' });
+                        didScroll = true;
+                    }
+                    var nr = b.getBoundingClientRect();
+                    return JSON.stringify({
+                        found: true,
+                        scrolled: didScroll,
+                        x: nr.left + nr.width / 2,
+                        y: nr.top + nr.height / 2,
+                        width: nr.width,
+                        height: nr.height,
+                        innerWidth: window.innerWidth,
+                        innerHeight: window.innerHeight
+                    });
+                }
+            }
+            return JSON.stringify({ found: false, scrolled: false, x: 0, y: 0, width: 0, height: 0, innerWidth: window.innerWidth, innerHeight: window.innerHeight });
+        })();
+    """.trimIndent()
+
+    val FALLBACK_CLICK_INSTAGRAM_FOLLOW = """
+        (function() {
+            $VISIBILITY_HELPER_JS
+            var btns = document.querySelectorAll('button, [role="button"]');
+            for (var i = 0; i < btns.length; i++) {
+                var b = btns[i];
+                if (!isElVisible(b)) continue;
+                var r = b.getBoundingClientRect();
+                if (r.width < 50 || r.height < 24 || r.top < 0 || r.top > 900) continue;
+                var t = (b.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                if (t === 'follow' || t === 'follow back') {
+                    b.click();
+                    return 'clicked';
+                }
+            }
+            return 'not_found';
+        })();
+    """.trimIndent()
+}

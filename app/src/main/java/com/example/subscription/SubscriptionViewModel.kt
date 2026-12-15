@@ -1,0 +1,272 @@
+package com.example.subscription
+
+import android.app.Application
+import android.content.Context
+import android.net.Uri
+import android.os.SystemClock
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.config.AppConfig
+import com.example.config.FirebaseBootstrap
+import com.google.firebase.firestore.DocumentSnapshot
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
+
+class SubscriptionViewModel @JvmOverloads constructor(
+    application: Application,
+    private val repository: SubscriptionRepository = SubscriptionRepository(application.applicationContext)
+) : AndroidViewModel(application) {
+
+    private val _state = MutableStateFlow(SubscriptionState())
+    val state: StateFlow<SubscriptionState> = _state.asStateFlow()
+
+    private val _actionMessage = MutableStateFlow<String?>(null)
+    val actionMessage: StateFlow<String?> = _actionMessage.asStateFlow()
+
+    private val _isBusy = MutableStateFlow(false)
+    val isBusy: StateFlow<Boolean> = _isBusy.asStateFlow()
+
+    companion object {
+        private const val TRIAL_PREFS_NAME = "pr_social_trial_prefs"
+        private const val KEY_AWAITING_TELEGRAM_TRIAL = "awaiting_telegram_trial"
+        private const val KEY_LEFT_APP_ELAPSED_MS = "left_app_elapsed_ms"
+    }
+
+    private var pendingTrialOpenedAtMs: Long = 0L
+    private var lastUserSnap: DocumentSnapshot? = null
+    private var lastPayments: List<PaymentRequestRecord> = emptyList()
+    private var currentUid: String? = null
+
+    init {
+        startTicker()
+    }
+
+    fun bindUser(uid: String) {
+        if (currentUid == uid) return
+        currentUid = uid
+        viewModelScope.launch {
+            val deviceId = repository.hardwareDeviceId()
+            val deviceClaimed = repository.checkDeviceTrialClaimed(deviceId)
+            val offset = repository.measureServerTimeOffsetMs(uid)
+            _state.value = _state.value.copy(
+                deviceTrialClaimed = deviceClaimed,
+                serverTimeOffsetMs = offset
+            )
+            recomputePlanState()
+        }
+
+        viewModelScope.launch {
+            repository.observeUserDocument(uid).collectLatest { snap ->
+                lastUserSnap = snap
+                recomputePlanState()
+            }
+        }
+
+        viewModelScope.launch {
+            repository.observePackages().collectLatest { (pkgs, diag) ->
+                if (pkgs.isNotEmpty() && pkgs !== SubscriptionPackage.FALLBACK_PACKAGES) {
+                    _state.value = _state.value.copy(
+                        packages = pkgs,
+                        syncDiagnostic = diag,
+                        isLoadingPackages = false
+                    )
+                } else {
+                    val (fallbackPkgs, fallbackDiag) = repository.fetchPackagesFromServerWithFallbacks()
+                    val resolved = fallbackPkgs.ifEmpty { SubscriptionPackage.FALLBACK_PACKAGES }
+                    _state.value = _state.value.copy(
+                        packages = resolved,
+                        syncDiagnostic = if (fallbackPkgs.isNotEmpty()) fallbackDiag else diag,
+                        isLoadingPackages = false
+                    )
+                }
+            }
+        }
+
+        viewModelScope.launch {
+            repository.observePaymentRequests(uid).collectLatest { list ->
+                lastPayments = if (list.isNotEmpty()) list else {
+                    repository.fetchFallbackPaymentRequests(
+                        uid,
+                        safeCurrentUserEmail()
+                    )
+                }
+                checkAndSelfHeal(uid)
+                recomputePlanState()
+            }
+        }
+    }
+
+    private fun safeCurrentUserEmail(): String? =
+        FirebaseBootstrap.auth(getApplication())?.currentUser?.email
+
+    fun refreshNow() {
+        val uid = currentUid ?: return
+        viewModelScope.launch {
+            _isBusy.value = true
+            val offset = repository.measureServerTimeOffsetMs(uid)
+            val (pkgs, diag) = repository.fetchPackagesFromServerWithFallbacks()
+            val payments = repository.fetchFallbackPaymentRequests(
+                uid,
+                safeCurrentUserEmail()
+            )
+            lastPayments = payments
+            _state.value = _state.value.copy(
+                serverTimeOffsetMs = offset,
+                packages = pkgs.ifEmpty { SubscriptionPackage.FALLBACK_PACKAGES },
+                syncDiagnostic = diag
+            )
+            checkAndSelfHeal(uid)
+            recomputePlanState()
+            _isBusy.value = false
+        }
+    }
+
+    fun refreshPackagesOnResume() {
+        currentUid ?: return
+        viewModelScope.launch {
+            val (pkgs, diag) = repository.fetchPackagesFromServerWithFallbacks()
+            _state.value = _state.value.copy(
+                packages = pkgs.ifEmpty { SubscriptionPackage.FALLBACK_PACKAGES },
+                syncDiagnostic = diag,
+                isLoadingPackages = false
+            )
+        }
+    }
+
+    private suspend fun checkAndSelfHeal(uid: String) {
+        val approved = lastPayments.firstOrNull {
+            it.status.lowercase() in setOf("approved", "accepted", "active", "verified", "completed", "success")
+        } ?: return
+        val currentExp = repository.parseFlexibleTimeMs(lastUserSnap?.get("planExpiresAt"))
+            ?: repository.parseFlexibleTimeMs(lastUserSnap?.get("expiresAt"))
+            ?: 0L
+        repository.selfHealApprovedPlan(uid, approved, currentExp)
+    }
+
+    fun markTelegramTrialOpened() {
+        val nowElapsed = SystemClock.elapsedRealtime()
+        pendingTrialOpenedAtMs = nowElapsed
+        getApplication<Application>()
+            .getSharedPreferences(TRIAL_PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_AWAITING_TELEGRAM_TRIAL, true)
+            .putLong(KEY_LEFT_APP_ELAPSED_MS, nowElapsed)
+            .commit()
+    }
+
+    fun onAppResumedCheckTrial() {
+        val prefs = getApplication<Application>()
+            .getSharedPreferences(TRIAL_PREFS_NAME, Context.MODE_PRIVATE)
+        val awaiting = prefs.getBoolean(KEY_AWAITING_TELEGRAM_TRIAL, false)
+        val savedLeftAt = prefs.getLong(KEY_LEFT_APP_ELAPSED_MS, 0L)
+        val openedAt = if (awaiting && savedLeftAt > 0L) savedLeftAt else pendingTrialOpenedAtMs
+        if (openedAt <= 0L) return
+
+        val elapsed = SystemClock.elapsedRealtime() - openedAt
+        pendingTrialOpenedAtMs = 0L
+        prefs.edit()
+            .putBoolean(KEY_AWAITING_TELEGRAM_TRIAL, false)
+            .remove(KEY_LEFT_APP_ELAPSED_MS)
+            .commit()
+
+        if (elapsed < AppConfig.TRIAL_MIN_RETURN_MS) {
+            _actionMessage.value = "Please join our Telegram channel (@autoearn25) and stay at least 1 second to verify your 4-Hour Free Trial."
+            return
+        }
+        viewModelScope.launch {
+            _isBusy.value = true
+            val offset = _state.value.serverTimeOffsetMs
+            val result = repository.activateFourHourTrial(offset)
+            _isBusy.value = false
+            result.onSuccess { expiresAtMs ->
+                val remaining = (expiresAtMs - (System.currentTimeMillis() + offset)).coerceAtLeast(0L)
+                _state.value = _state.value.copy(
+                    deviceTrialClaimed = true,
+                    hasUsedTrial = true,
+                    isPlanActive = remaining > 0L,
+                    planStatus = "trial",
+                    activePackageName = "4-Hour Free Trial",
+                    expiresAtMs = expiresAtMs,
+                    remainingTimeMs = remaining
+                )
+                _actionMessage.value = "4-Hour Free Trial activated! Enjoy full PR Social automation."
+            }.onFailure { err ->
+                _actionMessage.value = err.localizedMessage ?: "Unable to activate trial."
+            }
+        }
+    }
+
+    fun submitPayment(
+        pkg: SubscriptionPackage,
+        method: PaymentMethod,
+        senderInput: String,
+        trxIdInput: String,
+        screenshotUri: Uri?,
+        onSuccess: () -> Unit
+    ) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            val result = repository.submitPaymentRequest(pkg, method, senderInput, trxIdInput, screenshotUri)
+            _isBusy.value = false
+            result.onSuccess {
+                _actionMessage.value = "Payment submitted! Waiting for admin approval (syncs automatically)."
+                onSuccess()
+            }.onFailure { err ->
+                _actionMessage.value = err.localizedMessage ?: "Payment submission failed."
+            }
+        }
+    }
+
+    fun redeemCode(code: String, pkg: SubscriptionPackage) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            val result = repository.redeemActivationCode(code, pkg, _state.value.serverTimeOffsetMs)
+            _isBusy.value = false
+            result.onSuccess { msg ->
+                _actionMessage.value = msg
+            }.onFailure { err ->
+                _actionMessage.value = err.localizedMessage ?: "Activation code invalid."
+            }
+        }
+    }
+
+    fun clearMessage() {
+        _actionMessage.value = null
+    }
+
+    private fun startTicker() {
+        viewModelScope.launch {
+            while (true) {
+                delay(1000L)
+                recomputePlanState()
+            }
+        }
+    }
+
+    private fun recomputePlanState() {
+        val snap = lastUserSnap
+        val nowMs = System.currentTimeMillis() + _state.value.serverTimeOffsetMs
+        val expiresAtMs = repository.parseFlexibleTimeMs(snap?.get("planExpiresAt"))
+            ?: repository.parseFlexibleTimeMs(snap?.get("expiresAt"))
+            ?: 0L
+        val status = (snap?.getString("planStatus") ?: snap?.getString("planType"))?.lowercase() ?: "free"
+        val pkgName = snap?.getString("activePackageName") ?: "Free Tier"
+        val hasUsedTrial = (snap?.getBoolean("hasUsedTrial") == true) || _state.value.deviceTrialClaimed
+        val remaining = (expiresAtMs - nowMs).coerceAtLeast(0L)
+        val active = (status == "active" || status == "trial") && remaining > 0L
+
+        _state.value = _state.value.copy(
+            isPlanActive = active,
+            planStatus = if (active) status else if (expiresAtMs > 0L) "expired" else "free",
+            activePackageName = if (active) pkgName else "Free Tier",
+            expiresAtMs = expiresAtMs,
+            remainingTimeMs = remaining,
+            hasUsedTrial = hasUsedTrial,
+            paymentRequests = lastPayments
+        )
+    }
+}

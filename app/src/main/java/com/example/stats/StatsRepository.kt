@@ -1,0 +1,230 @@
+package com.example.stats
+
+import android.annotation.SuppressLint
+import android.content.Context
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.floatPreferencesKey
+import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import com.example.config.AppConfig
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import org.json.JSONArray
+import org.json.JSONObject
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+private val Context.prSocialDataStore: DataStore<Preferences> by preferencesDataStore(name = "pr_social_prefs")
+
+data class DailyStatPoint(
+    val date: String,
+    val tasks: Int,
+    val earningsUsd: Double
+)
+
+data class LogEntry(
+    val timestamp: String,
+    val message: String,
+    val isError: Boolean = false
+)
+
+data class StatsSnapshot(
+    val todayTasks: Int = 0,
+    val todayEarningsUsd: Double = 0.0,
+    val totalTasks: Int = 0,
+    val siteBalanceText: String = "$0.0000",
+    val history: List<DailyStatPoint> = emptyList(),
+    val antiBanDelaySec: Int = AppConfig.DEFAULT_ANTIBAN_DELAY_SEC,
+    val alarmVolume: Float = 0.85f,
+    val selectedHours: Int = 4
+)
+
+class StatsRepository private constructor(private val context: Context) {
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private val _stats = MutableStateFlow(StatsSnapshot())
+    val stats: StateFlow<StatsSnapshot> = _stats.asStateFlow()
+
+    private val _logs = MutableStateFlow<List<LogEntry>>(emptyList())
+    val logs: StateFlow<List<LogEntry>> = _logs.asStateFlow()
+
+    private object Keys {
+        val TODAY_DATE = stringPreferencesKey("today_date")
+        val TODAY_TASKS = intPreferencesKey("today_tasks")
+        val TODAY_EARNINGS = stringPreferencesKey("today_earnings")
+        val TOTAL_TASKS = intPreferencesKey("total_tasks")
+        val SITE_BALANCE = stringPreferencesKey("site_balance")
+        val HISTORY_JSON = stringPreferencesKey("history_json")
+        val ANTIBAN_DELAY = intPreferencesKey("antiban_delay_sec")
+        val ALARM_VOLUME = floatPreferencesKey("alarm_volume")
+        val SELECTED_HOURS = intPreferencesKey("selected_hours")
+    }
+
+    init {
+        scope.launch { loadInitial() }
+    }
+
+    private fun todayKey(): String = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+    private fun timeLabel(): String = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
+
+    private suspend fun loadInitial() {
+        val prefs = context.prSocialDataStore.data.first()
+        val currentDay = todayKey()
+        val storedDay = prefs[Keys.TODAY_DATE] ?: currentDay
+        var todayTasks = prefs[Keys.TODAY_TASKS] ?: 0
+        var todayEarnings = prefs[Keys.TODAY_EARNINGS]?.toDoubleOrNull() ?: 0.0
+        val history = parseHistory(prefs[Keys.HISTORY_JSON]).toMutableList()
+
+        if (storedDay != currentDay) {
+            if (todayTasks > 0 || todayEarnings > 0.0) {
+                history.removeAll { it.date == storedDay }
+                history.add(DailyStatPoint(storedDay, todayTasks, todayEarnings))
+            }
+            todayTasks = 0
+            todayEarnings = 0.0
+            context.prSocialDataStore.edit {
+                it[Keys.TODAY_DATE] = currentDay
+                it[Keys.TODAY_TASKS] = 0
+                it[Keys.TODAY_EARNINGS] = "0.0"
+                it[Keys.HISTORY_JSON] = encodeHistory(history.takeLast(7))
+            }
+        }
+
+        _stats.value = StatsSnapshot(
+            todayTasks = todayTasks,
+            todayEarningsUsd = todayEarnings,
+            totalTasks = prefs[Keys.TOTAL_TASKS] ?: 0,
+            siteBalanceText = prefs[Keys.SITE_BALANCE] ?: "$0.0000",
+            history = history.takeLast(7),
+            antiBanDelaySec = (prefs[Keys.ANTIBAN_DELAY] ?: AppConfig.DEFAULT_ANTIBAN_DELAY_SEC).coerceIn(3, 6),
+            alarmVolume = (prefs[Keys.ALARM_VOLUME] ?: 0.85f).coerceIn(0f, 1f),
+            selectedHours = prefs[Keys.SELECTED_HOURS] ?: 4
+        )
+    }
+
+    fun recordTaskCompleted(rewardUsd: Double, updatedSiteBalance: String?) {
+        val current = _stats.value
+        val newTodayTasks = current.todayTasks + 1
+        val newTodayEarnings = current.todayEarningsUsd + rewardUsd.coerceAtLeast(0.0)
+        val newTotal = current.totalTasks + 1
+        val bal = updatedSiteBalance?.takeIf { it.isNotBlank() } ?: current.siteBalanceText
+        val today = todayKey()
+        val updatedHistory = current.history.toMutableList().apply {
+            removeAll { it.date == today }
+            add(DailyStatPoint(today, newTodayTasks, newTodayEarnings))
+        }.takeLast(7)
+
+        _stats.value = current.copy(
+            todayTasks = newTodayTasks,
+            todayEarningsUsd = newTodayEarnings,
+            totalTasks = newTotal,
+            siteBalanceText = bal,
+            history = updatedHistory
+        )
+
+        scope.launch {
+            context.prSocialDataStore.edit {
+                it[Keys.TODAY_DATE] = today
+                it[Keys.TODAY_TASKS] = newTodayTasks
+                it[Keys.TODAY_EARNINGS] = newTodayEarnings.toString()
+                it[Keys.TOTAL_TASKS] = newTotal
+                it[Keys.SITE_BALANCE] = bal
+                it[Keys.HISTORY_JSON] = encodeHistory(updatedHistory)
+            }
+        }
+    }
+
+    fun updateSiteBalance(balanceText: String) {
+        if (balanceText.isBlank()) return
+        _stats.value = _stats.value.copy(siteBalanceText = balanceText)
+        scope.launch {
+            context.prSocialDataStore.edit { it[Keys.SITE_BALANCE] = balanceText }
+        }
+    }
+
+    fun setAntiBanDelay(seconds: Int) {
+        val clamped = seconds.coerceIn(3, 6)
+        _stats.value = _stats.value.copy(antiBanDelaySec = clamped)
+        scope.launch {
+            context.prSocialDataStore.edit { it[Keys.ANTIBAN_DELAY] = clamped }
+        }
+    }
+
+    fun setAlarmVolume(volume: Float) {
+        val clamped = volume.coerceIn(0f, 1f)
+        _stats.value = _stats.value.copy(alarmVolume = clamped)
+        scope.launch {
+            context.prSocialDataStore.edit { it[Keys.ALARM_VOLUME] = clamped }
+        }
+    }
+
+    fun setSelectedHours(hours: Int) {
+        _stats.value = _stats.value.copy(selectedHours = hours)
+        scope.launch {
+            context.prSocialDataStore.edit { it[Keys.SELECTED_HOURS] = hours }
+        }
+    }
+
+    fun appendLog(message: String, isError: Boolean = false) {
+        val entry = LogEntry(timeLabel(), message, isError)
+        _logs.value = (listOf(entry) + _logs.value).take(120)
+    }
+
+    fun clearLogs() {
+        _logs.value = emptyList()
+    }
+
+    private fun parseHistory(raw: String?): List<DailyStatPoint> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return try {
+            val arr = JSONArray(raw)
+            (0 until arr.length()).mapNotNull { idx ->
+                val obj = arr.optJSONObject(idx) ?: return@mapNotNull null
+                DailyStatPoint(
+                    date = obj.optString("date"),
+                    tasks = obj.optInt("tasks"),
+                    earningsUsd = obj.optDouble("earningsUsd", 0.0)
+                )
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun encodeHistory(list: List<DailyStatPoint>): String {
+        val arr = JSONArray()
+        for (item in list) {
+            arr.put(
+                JSONObject().apply {
+                    put("date", item.date)
+                    put("tasks", item.tasks)
+                    put("earningsUsd", item.earningsUsd)
+                }
+            )
+        }
+        return arr.toString()
+    }
+
+    companion object {
+        @SuppressLint("StaticFieldLeak")
+        @Volatile
+        private var instance: StatsRepository? = null
+
+        fun getInstance(context: Context): StatsRepository {
+            return instance ?: synchronized(this) {
+                instance ?: StatsRepository(context.applicationContext).also { instance = it }
+            }
+        }
+    }
+}

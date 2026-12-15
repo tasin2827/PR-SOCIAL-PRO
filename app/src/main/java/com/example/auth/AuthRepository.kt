@@ -1,0 +1,229 @@
+package com.example.auth
+
+import android.content.Context
+import com.example.config.FirebaseBootstrap
+import com.example.data.OperationType
+import com.example.data.handleFirestoreError
+import com.example.security.DeviceSecurityHelper
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.FirebaseUser
+import com.google.firebase.auth.UserProfileChangeRequest
+import com.google.firebase.firestore.FieldValue
+import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.Source
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.tasks.await
+import java.util.UUID
+
+class AuthRepository(
+    private val context: Context,
+    private val auth: FirebaseAuth? = FirebaseBootstrap.auth(context),
+    private val db: FirebaseFirestore? = FirebaseBootstrap.firestore(context)
+) {
+    private val missingFirebaseMessage =
+        "Firebase is not initialized in this APK. Ensure app/google-services.json for com.tasin.prsocialpro is included in the build."
+
+    fun observeAuthState(): Flow<FirebaseUser?> = callbackFlow {
+        val firebaseAuth = auth
+        if (firebaseAuth == null) {
+            trySend(null)
+            awaitClose { }
+            return@callbackFlow
+        }
+        val listener = FirebaseAuth.AuthStateListener { fa ->
+            trySend(fa.currentUser)
+        }
+        firebaseAuth.addAuthStateListener(listener)
+        awaitClose { firebaseAuth.removeAuthStateListener(listener) }
+    }
+
+    fun currentUser(): FirebaseUser? = auth?.currentUser
+
+    suspend fun login(email: String, password: String): Result<FirebaseUser> {
+        val firebaseAuth = auth ?: return Result.failure(IllegalStateException(missingFirebaseMessage))
+        val integrity = DeviceSecurityHelper.verifyAppIntegrity(context)
+        if (!integrity.isSafe) {
+            return Result.failure(IllegalStateException(integrity.reason ?: "Unsupported cloned environment."))
+        }
+
+        val cleanEmail = email.trim()
+        if (cleanEmail.isBlank() || password.length < 6) {
+            return Result.failure(IllegalArgumentException("Enter a valid email and password (min 6 chars)."))
+        }
+
+        return try {
+            val result = firebaseAuth.signInWithEmailAndPassword(cleanEmail, password).await()
+            val user = result.user ?: error("Authentication failed: user missing.")
+            val hardwareId = DeviceSecurityHelper.getHardwareDeviceId(context)
+            verifyAndBindDevice(user, hardwareId)
+            Result.success(user)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun signUp(
+        name: String,
+        email: String,
+        password: String,
+        confirmPassword: String
+    ): Result<FirebaseUser> {
+        val firebaseAuth = auth ?: return Result.failure(IllegalStateException(missingFirebaseMessage))
+        val integrity = DeviceSecurityHelper.verifyAppIntegrity(context)
+        if (!integrity.isSafe) {
+            return Result.failure(IllegalStateException(integrity.reason ?: "Unsupported cloned environment."))
+        }
+
+        val cleanName = name.trim()
+        if (cleanName.length < 2) {
+            return Result.failure(IllegalArgumentException("Enter your full name (min 2 chars)."))
+        }
+
+        val cleanEmail = email.trim()
+        if (cleanEmail.isBlank() || password.length < 6) {
+            return Result.failure(IllegalArgumentException("Enter a valid email and password (min 6 chars)."))
+        }
+
+        if (password != confirmPassword) {
+            return Result.failure(IllegalArgumentException("Password and Confirm Password do not match."))
+        }
+
+        return try {
+            val result = firebaseAuth.createUserWithEmailAndPassword(cleanEmail, password).await()
+            val user = result.user ?: error("Account creation failed.")
+            try {
+                val profileUpdates = UserProfileChangeRequest.Builder()
+                    .setDisplayName(cleanName)
+                    .build()
+                user.updateProfile(profileUpdates).await()
+            } catch (_: Exception) {
+                // Non-fatal if profile update fails; Firestore still stores displayName
+            }
+            val hardwareId = DeviceSecurityHelper.getHardwareDeviceId(context)
+            createUserDocument(user, hardwareId, cleanName)
+            Result.success(user)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun sendPasswordReset(email: String): Result<Unit> {
+        val firebaseAuth = auth ?: return Result.failure(IllegalStateException(missingFirebaseMessage))
+        val cleanEmail = email.trim()
+        if (cleanEmail.isBlank()) {
+            return Result.failure(IllegalArgumentException("Enter your account email first."))
+        }
+        return try {
+            firebaseAuth.sendPasswordResetEmail(cleanEmail).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun verifyActiveDeviceLock(): Result<Unit> {
+        val firebaseAuth = auth ?: return Result.failure(IllegalStateException(missingFirebaseMessage))
+        val integrity = DeviceSecurityHelper.verifyAppIntegrity(context)
+        if (!integrity.isSafe) {
+            firebaseAuth.signOut()
+            return Result.failure(IllegalStateException(integrity.reason ?: "Cloned app detected."))
+        }
+        val user = firebaseAuth.currentUser ?: return Result.failure(IllegalStateException("Not signed in."))
+        return try {
+            val hardwareId = DeviceSecurityHelper.getHardwareDeviceId(context)
+            verifyAndBindDevice(user, hardwareId)
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // If offline or temporary Firestore error, allow user to proceed instead of kicking them out
+            Result.success(Unit)
+        }
+    }
+
+    private suspend fun verifyAndBindDevice(user: FirebaseUser, hardwareId: String) {
+        val firestore = db ?: throw IllegalStateException(missingFirebaseMessage)
+        val docRef = firestore.collection("users").document(user.uid)
+        val snap = try {
+            docRef.get(Source.SERVER).await()
+        } catch (_: Exception) {
+            try {
+                docRef.get().await()
+            } catch (e: Exception) {
+                handleFirestoreError(e, OperationType.GET, docRef.path)
+                throw e
+            }
+        }
+
+        if (!snap.exists()) {
+            createUserDocument(user, hardwareId)
+            return
+        }
+
+        val boundDeviceId = snap.getString("boundDeviceId").orEmpty()
+        if (boundDeviceId.isNotBlank() && boundDeviceId != hardwareId) {
+            auth?.signOut()
+            throw IllegalStateException(
+                "Device Lock Active: This account is permanently bound to another phone."
+            )
+        }
+
+        val newToken = "sess_${UUID.randomUUID().toString().replace("-", "").take(20)}"
+        try {
+            docRef.update(
+                mapOf(
+                    "activeSessionToken" to newToken,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, docRef.path)
+            throw e
+        }
+    }
+
+    private suspend fun createUserDocument(
+        user: FirebaseUser,
+        hardwareId: String,
+        displayName: String? = null
+    ) {
+        val firestore = db ?: throw IllegalStateException(missingFirebaseMessage)
+        val docRef = firestore.collection("users").document(user.uid)
+        val token = "sess_${UUID.randomUUID().toString().replace("-", "").take(20)}"
+        val resolvedName = (displayName ?: user.displayName)?.trim()?.takeIf { it.isNotEmpty() }
+        val payload = buildMap<String, Any> {
+            put("uid", user.uid)
+            if (resolvedName != null) {
+                put("displayName", resolvedName)
+            }
+            put("email", user.email ?: "")
+            put("boundDeviceId", hardwareId)
+            put("activeSessionToken", token)
+            put("hasUsedTrial", false)
+            put("planStatus", "free")
+            put("createdAt", FieldValue.serverTimestamp())
+            put("updatedAt", FieldValue.serverTimestamp())
+        }
+        try {
+            docRef.set(payload).await()
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.CREATE, docRef.path)
+            throw e
+        }
+    }
+
+    fun signOut() {
+        try {
+            auth?.signOut()
+        } catch (_: Exception) {}
+    }
+}

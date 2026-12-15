@@ -1,0 +1,847 @@
+package com.example.automation
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.graphics.Color
+import android.net.Uri
+import android.os.Build
+import android.os.Message
+import android.os.SystemClock
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewGroup
+import android.webkit.CookieManager
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.FrameLayout
+import androidx.webkit.WebSettingsCompat
+import androidx.webkit.WebViewFeature
+import com.example.config.AppConfig
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONTokener
+import kotlin.coroutines.resume
+
+class WebViewManager(private val context: Context) {
+
+    companion object {
+        const val MOBILE_UA =
+            "Mozilla/5.0 (Linux; Android 14; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+
+        private const val VISIBILITY_KEEP_ALIVE_JS = """
+            (function() {
+                try {
+                    if (!window.__prStealthPatched) {
+                        window.__prStealthPatched = true;
+                        try {
+                            Object.defineProperty(navigator, 'webdriver', { configurable: true, get: function() { return undefined; } });
+                        } catch (e) {}
+                        try {
+                            Object.defineProperty(navigator, 'maxTouchPoints', { configurable: true, get: function() { return 5; } });
+                        } catch (e) {}
+                        try {
+                            Object.defineProperty(navigator, 'languages', { configurable: true, get: function() { return ['en-US', 'en']; } });
+                        } catch (e) {}
+                        try {
+                            if (!window.chrome) {
+                                window.chrome = { runtime: {}, app: { isInstalled: false }, webstore: {} };
+                            } else {
+                                window.chrome.runtime = window.chrome.runtime || {};
+                                window.chrome.app = window.chrome.app || { isInstalled: false };
+                                window.chrome.webstore = window.chrome.webstore || {};
+                            }
+                        } catch (e) {}
+                        try {
+                            if (!navigator.hardwareConcurrency || navigator.hardwareConcurrency < 4) {
+                                Object.defineProperty(navigator, 'hardwareConcurrency', { configurable: true, get: function() { return 8; } });
+                            }
+                        } catch (e) {}
+                        try {
+                            if (!navigator.deviceMemory || navigator.deviceMemory < 4) {
+                                Object.defineProperty(navigator, 'deviceMemory', { configurable: true, get: function() { return 4; } });
+                            }
+                        } catch (e) {}
+                        try {
+                            if (navigator.permissions && typeof navigator.permissions.query === 'function') {
+                                var origQuery = navigator.permissions.query.bind(navigator.permissions);
+                                navigator.permissions.query = function(desc) {
+                                    if (desc && desc.name === 'notifications') {
+                                        var perm = (typeof Notification !== 'undefined' && Notification.permission) ? Notification.permission : 'prompt';
+                                        return Promise.resolve({ state: perm, onchange: null });
+                                    }
+                                    return origQuery(desc);
+                                };
+                            }
+                        } catch (e) {}
+                    }
+                    if (!window.__prVisibilityPatched) {
+                        window.__prVisibilityPatched = true;
+                        Object.defineProperty(document, 'hidden', { configurable: true, get: function() { return false; } });
+                        Object.defineProperty(document, 'webkitHidden', { configurable: true, get: function() { return false; } });
+                        Object.defineProperty(document, 'visibilityState', { configurable: true, get: function() { return 'visible'; } });
+                        document.hasFocus = function() { return true; };
+                        document.addEventListener('visibilitychange', function(e) {
+                            e.stopImmediatePropagation();
+                        }, true);
+                        document.addEventListener('webkitvisibilitychange', function(e) {
+                            e.stopImmediatePropagation();
+                        }, true);
+                        window.addEventListener('pagehide', function(e) {
+                            e.stopImmediatePropagation();
+                        }, true);
+                    }
+                } catch (e) {}
+            })();
+        """
+
+        private fun resolveMatchedChromeUserAgent(context: Context): String {
+            return try {
+                val rawUa = WebSettings.getDefaultUserAgent(context)
+                if (rawUa.isBlank()) {
+                    MOBILE_UA
+                } else {
+                    rawUa
+                        .replace("; wv)", ")")
+                        .replace("; wv;", ";")
+                        .replace(Regex("""\bVersion/\d+(?:\.\d+)*\s*"""), "")
+                        .replace(Regex("""\s{2,}"""), " ")
+                        .trim()
+                }
+            } catch (_: Exception) {
+                MOBILE_UA
+            }
+        }
+    }
+
+    val activeLiveWebTab = MutableStateFlow(0) // 0 = Tab 1 (PR Social), 1 = Tab 2 (Instagram)
+
+    private val _viewerVersion = MutableStateFlow(0)
+    val viewerVersion: StateFlow<Int> = _viewerVersion.asStateFlow()
+
+    private val _mainPageUrl = MutableStateFlow(AppConfig.TARGET_URL)
+    val mainPageUrl: StateFlow<String> = _mainPageUrl.asStateFlow()
+
+    private val _viewerPageUrl = MutableStateFlow(AppConfig.INSTAGRAM_LOGIN_URL)
+    val viewerPageUrl: StateFlow<String> = _viewerPageUrl.asStateFlow()
+
+    var mainWebView: WebView = createConfiguredWebView(isMainTab = true)
+        private set
+    var viewerWebView: WebView = createConfiguredWebView(isMainTab = false)
+        private set
+
+    init {
+        mainWebView.loadUrl(AppConfig.TARGET_URL)
+        viewerWebView.loadUrl(AppConfig.INSTAGRAM_LOGIN_URL)
+    }
+
+    private inner class KeepAliveWebView(ctx: Context) : WebView(ctx) {
+        override fun onWindowVisibilityChanged(visibility: Int) {
+            val keepAwake = com.example.service.AutomationForegroundService.isServiceRunning
+            super.onWindowVisibilityChanged(if (keepAwake) View.VISIBLE else visibility)
+        }
+
+        override fun onVisibilityChanged(changedView: View, visibility: Int) {
+            val keepAwake = com.example.service.AutomationForegroundService.isServiceRunning
+            if (keepAwake && changedView === this) {
+                super.onVisibilityChanged(changedView, View.VISIBLE)
+            } else {
+                super.onVisibilityChanged(changedView, visibility)
+            }
+        }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun createConfiguredWebView(isMainTab: Boolean): WebView {
+        return KeepAliveWebView(context).apply {
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            setBackgroundColor(Color.WHITE)
+            isClickable = true
+            isFocusable = true
+            isFocusableInTouchMode = true
+
+            settings.apply {
+                javaScriptEnabled = true
+                domStorageEnabled = true
+                databaseEnabled = true
+                userAgentString = resolveMatchedChromeUserAgent(context)
+                useWideViewPort = true
+                loadWithOverviewMode = true
+                setSupportZoom(true)
+                builtInZoomControls = true
+                displayZoomControls = false
+                setSupportMultipleWindows(true)
+                javaScriptCanOpenWindowsAutomatically = true
+                mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                mediaPlaybackRequiresUserGesture = false
+
+                if (WebViewFeature.isFeatureSupported(WebViewFeature.REQUESTED_WITH_HEADER_ALLOW_LIST)) {
+                    WebSettingsCompat.setRequestedWithHeaderOriginAllowList(this, emptySet())
+                }
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    isAlgorithmicDarkeningAllowed = false
+                } else if (WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)) {
+                    WebSettingsCompat.setAlgorithmicDarkeningAllowed(this, false)
+                }
+                @Suppress("DEPRECATION")
+                if (Build.VERSION.SDK_INT in Build.VERSION_CODES.Q until Build.VERSION_CODES.TIRAMISU) {
+                    forceDark = WebSettings.FORCE_DARK_OFF
+                }
+            }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+            }
+
+            val wv = this
+            CookieManager.getInstance().apply {
+                setAcceptCookie(true)
+                setAcceptThirdPartyCookies(wv, true)
+            }
+
+            webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(
+                    view: WebView?,
+                    request: WebResourceRequest?
+                ): Boolean {
+                    val rawUrl = request?.url?.toString() ?: return false
+                    return handleUrlIntercept(view, rawUrl, isMainTab)
+                }
+
+                @Deprecated("Deprecated in Java")
+                override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
+                    val rawUrl = url ?: return false
+                    return handleUrlIntercept(view, rawUrl, isMainTab)
+                }
+
+                override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                    super.onPageStarted(view, url, favicon)
+                    if (isMainTab) {
+                        _mainPageUrl.value = url.orEmpty()
+                    } else if (!url.isNullOrBlank()) {
+                        _viewerPageUrl.value = url
+                    }
+                    if (!url.isNullOrBlank() && url != "about:blank") {
+                        view?.evaluateJavascript(VISIBILITY_KEEP_ALIVE_JS, null)
+                    }
+                }
+
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    super.onPageFinished(view, url)
+                    if (isMainTab) {
+                        _mainPageUrl.value = url.orEmpty()
+                    } else {
+                        _viewerPageUrl.value = url.orEmpty()
+                    }
+                    if (!url.isNullOrBlank() && url != "about:blank") {
+                        view?.evaluateJavascript(VISIBILITY_KEEP_ALIVE_JS, null)
+                    }
+                    CookieManager.getInstance().flush()
+                }
+
+                override fun onRenderProcessGone(
+                    view: WebView?,
+                    detail: RenderProcessGoneDetail?
+                ): Boolean {
+                    if (isMainTab) {
+                        recreateMainWebViewAfterCrash()
+                    } else {
+                        recreateViewerWebView(switchToMainTab = true)
+                    }
+                    return true
+                }
+            }
+
+            webChromeClient = object : WebChromeClient() {
+                override fun onCreateWindow(
+                    view: WebView?,
+                    isDialog: Boolean,
+                    isUserGesture: Boolean,
+                    resultMsg: Message?
+                ): Boolean {
+                    if (!isMainTab || resultMsg == null) return false
+                    val freshViewer = createConfiguredWebView(isMainTab = false).apply {
+                        setBackgroundColor(Color.WHITE)
+                    }
+                    val oldViewer = viewerWebView
+                    val parentContainer = oldViewer.parent as? ViewGroup
+                    val preservedLp = oldViewer.layoutParams ?: FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
+
+                    viewerWebView = freshViewer
+                    activeLiveWebTab.value = 1
+
+                    if (parentContainer != null) {
+                        try {
+                            parentContainer.removeView(oldViewer)
+                            parentContainer.addView(freshViewer, preservedLp)
+                            syncActiveTabPresentation(parentContainer)
+                        } catch (_: Exception) {
+                        }
+                    }
+                    _viewerVersion.value += 1
+
+                    val transport = resultMsg.obj as? WebView.WebViewTransport
+                    if (transport != null) {
+                        transport.webView = freshViewer
+                        resultMsg.sendToTarget()
+                    }
+                    if (oldViewer !== freshViewer) {
+                        oldViewer.post {
+                            try {
+                                (oldViewer.parent as? ViewGroup)?.removeView(oldViewer)
+                                oldViewer.destroy()
+                            } catch (_: Exception) {
+                            }
+                        }
+                    }
+                    return true
+                }
+            }
+        }
+    }
+
+    private fun handleUrlIntercept(view: WebView?, rawUrl: String, isMainTab: Boolean): Boolean {
+        val lower = rawUrl.lowercase()
+
+        // CRITICAL: Never allow Android to launch external Instagram app via intent:// or instagram://
+        if (lower.startsWith("intent://") || lower.startsWith("instagram://")) {
+            val converted = convertDeepLinkToInstagramHttps(rawUrl) ?: "https://www.instagram.com/"
+            if (isMainTab) {
+                loadInViewerTab(converted)
+            } else {
+                val targetView = view ?: viewerWebView
+                targetView.setBackgroundColor(Color.WHITE)
+                targetView.loadUrl(converted)
+                _viewerPageUrl.value = converted
+            }
+            return true
+        }
+
+        // If main tab tries navigating directly to instagram.com, route it to Tab 2 viewerWebView
+        if (isMainTab && (lower.contains("instagram.com") || lower.contains("instagr.am"))) {
+            loadInViewerTab(rawUrl)
+            return true
+        }
+
+        // Block other external app schemes (e.g. fb://, market://) so WebView never goes blank
+        val isAllowedScheme = lower.startsWith("http://") ||
+            lower.startsWith("https://") ||
+            lower.startsWith("about:") ||
+            lower.startsWith("javascript:") ||
+            lower.startsWith("data:") ||
+            lower.startsWith("blob:")
+        if (!isAllowedScheme) {
+            return true
+        }
+
+        return false
+    }
+
+    fun convertDeepLinkToInstagramHttps(rawUrl: String): String? {
+        return try {
+            val lower = rawUrl.lowercase()
+            if (lower.startsWith("intent://")) {
+                // Extract S.browser_fallback_url if present
+                val fallbackMatch = Regex("S\\.browser_fallback_url=([^;]+)").find(rawUrl)
+                if (fallbackMatch != null) {
+                    val decoded = Uri.decode(fallbackMatch.groupValues[1])
+                    if (decoded.startsWith("http://", true) || decoded.startsWith("https://", true)) {
+                        return decoded
+                    }
+                }
+                val pathPart = rawUrl
+                    .removePrefix("intent://")
+                    .substringBefore("#Intent")
+                    .trimStart('/')
+                return if (pathPart.contains("instagram.com", ignoreCase = true) || pathPart.contains("instagr.am", ignoreCase = true)) {
+                    "https://$pathPart"
+                } else if (pathPart.isNotBlank()) {
+                    "https://www.instagram.com/$pathPart"
+                } else {
+                    "https://www.instagram.com/"
+                }
+            }
+            if (lower.startsWith("instagram://user")) {
+                val uri = Uri.parse(rawUrl)
+                val username = uri.getQueryParameter("username")
+                return if (!username.isNullOrBlank()) {
+                    "https://www.instagram.com/$username/"
+                } else {
+                    "https://www.instagram.com/"
+                }
+            }
+            if (lower.startsWith("instagram://")) {
+                val path = rawUrl.removePrefix("instagram://").substringBefore("#Intent").trimStart('/')
+                return if (path.contains("instagram.com", ignoreCase = true)) {
+                    "https://$path"
+                } else {
+                    "https://www.instagram.com/$path"
+                }
+            }
+            null
+        } catch (_: Exception) {
+            "https://www.instagram.com/"
+        }
+    }
+
+    fun recreateViewerWebView(switchToMainTab: Boolean = true) {
+        val oldViewer = viewerWebView
+        val parentContainer = oldViewer.parent as? ViewGroup
+        val preservedLp = oldViewer.layoutParams ?: FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT
+        )
+        val freshViewer = createConfiguredWebView(isMainTab = false).apply {
+            setBackgroundColor(Color.WHITE)
+        }
+        viewerWebView = freshViewer
+        _viewerPageUrl.value = "about:blank"
+        if (switchToMainTab) {
+            activeLiveWebTab.value = 0
+        }
+        if (parentContainer != null) {
+            try {
+                parentContainer.removeView(oldViewer)
+                parentContainer.addView(freshViewer, preservedLp)
+                syncActiveTabPresentation(parentContainer)
+            } catch (_: Exception) {
+            }
+        }
+        _viewerVersion.value += 1
+        oldViewer.post {
+            try {
+                (oldViewer.parent as? ViewGroup)?.removeView(oldViewer)
+                oldViewer.destroy()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun recreateMainWebViewAfterCrash() {
+        val oldMain = mainWebView
+        val parentContainer = oldMain.parent as? ViewGroup
+        val preservedLp = oldMain.layoutParams ?: FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT
+        )
+        val freshMain = createConfiguredWebView(isMainTab = true).apply {
+            setBackgroundColor(Color.WHITE)
+        }
+        mainWebView = freshMain
+        _mainPageUrl.value = AppConfig.TASKS_URL
+        if (parentContainer != null) {
+            try {
+                parentContainer.removeView(oldMain)
+                parentContainer.addView(freshMain, preservedLp)
+                syncActiveTabPresentation(parentContainer)
+            } catch (_: Exception) {
+            }
+        }
+        _viewerVersion.value += 1
+        freshMain.loadUrl(AppConfig.TASKS_URL)
+        oldMain.post {
+            try {
+                (oldMain.parent as? ViewGroup)?.removeView(oldMain)
+                oldMain.destroy()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    fun loadInMainTab(url: String) {
+        mainWebView.post {
+            mainWebView.setBackgroundColor(Color.WHITE)
+            mainWebView.onResume()
+            mainWebView.resumeTimers()
+            mainWebView.loadUrl(url)
+        }
+    }
+
+    fun reloadMainTab() {
+        mainWebView.post {
+            mainWebView.setBackgroundColor(Color.WHITE)
+            mainWebView.onResume()
+            mainWebView.resumeTimers()
+            mainWebView.reload()
+        }
+    }
+
+    fun loadInViewerTab(url: String) {
+        viewerWebView.post {
+            viewerWebView.setBackgroundColor(Color.WHITE)
+            viewerWebView.onResume()
+            viewerWebView.resumeTimers()
+            viewerWebView.loadUrl(url)
+            _viewerPageUrl.value = url
+        }
+    }
+
+    fun clearViewerTab() {
+        viewerWebView.post {
+            viewerWebView.setBackgroundColor(Color.WHITE)
+            viewerWebView.loadUrl("about:blank")
+            _viewerPageUrl.value = "about:blank"
+        }
+    }
+
+    suspend fun getViewerCurrentUrl(): String = withContext(Dispatchers.Main) {
+        viewerWebView.url ?: _viewerPageUrl.value
+    }
+
+    suspend fun evaluateJs(webView: WebView, script: String): String? =
+        withTimeoutOrNull(8_000L) {
+            withContext(Dispatchers.Main) {
+                suspendCancellableCoroutine { cont ->
+                    try {
+                        webView.evaluateJavascript(script) { raw ->
+                            if (!cont.isActive) return@evaluateJavascript
+                            cont.resume(decodeJsResult(raw))
+                        }
+                    } catch (_: Exception) {
+                        if (cont.isActive) cont.resume(null)
+                    }
+                }
+            }
+        }
+
+    suspend fun performHumanSwipe(webView: WebView, deltaY: Float) {
+        val events = mutableListOf<MotionEvent>()
+        try {
+            val geom = withContext(Dispatchers.Main) {
+                val w = webView.width.toFloat()
+                val h = webView.height.toFloat()
+                if (w < 20f || h < 20f) return@withContext null
+                val startX = w * (0.42f + kotlin.random.Random.nextFloat() * 0.20f)
+                val scrollDown = deltaY >= 0f
+                val absDelta = kotlin.math.abs(deltaY).coerceIn(60f, h * 0.55f)
+                val startY = if (scrollDown) {
+                    h * (0.64f + kotlin.random.Random.nextFloat() * 0.14f)
+                } else {
+                    h * (0.28f + kotlin.random.Random.nextFloat() * 0.12f)
+                }
+                val endY = if (scrollDown) {
+                    (startY - absDelta).coerceAtLeast(h * 0.12f)
+                } else {
+                    (startY + absDelta).coerceAtMost(h * 0.88f)
+                }
+                val arcDir = if (kotlin.random.Random.nextBoolean()) 1f else -1f
+                val arcAmp = arcDir * (3f + kotlin.random.Random.nextFloat() * 5f)
+                val downTime = SystemClock.uptimeMillis()
+                val downEvt = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, startX, startY, 0)
+                events.add(downEvt)
+                webView.dispatchTouchEvent(downEvt)
+                listOf(startX, startY, endY, arcAmp, w, h, downTime.toFloat())
+            } ?: return
+
+            val startX = geom[0]
+            val startY = geom[1]
+            val endY = geom[2]
+            val arcAmp = geom[3]
+            val maxW = (geom[4] - 2f).coerceAtLeast(1f)
+            val maxH = (geom[5] - 2f).coerceAtLeast(1f)
+            val downTime = events.firstOrNull()?.downTime ?: SystemClock.uptimeMillis()
+
+            val steps = kotlin.random.Random.nextInt(7, 12) // 7 to 11 eased steps
+            val totalDurationMs = kotlin.random.Random.nextLong(180L, 321L)
+            val stepDelay = (totalDurationMs / steps).coerceAtLeast(14L)
+
+            var curX = startX
+            var curY = startY
+            for (step in 1..steps) {
+                kotlinx.coroutines.delay(stepDelay)
+                val t = step.toFloat() / steps.toFloat()
+                val eased = t * t * (3f - 2f * t)
+                val arcOffset = arcAmp * kotlin.math.sin(Math.PI * t).toFloat()
+                curX = (startX + arcOffset).coerceIn(1f, maxW)
+                curY = (startY + (endY - startY) * eased).coerceIn(1f, maxH)
+                withContext(Dispatchers.Main) {
+                    val eventTime = SystemClock.uptimeMillis().coerceAtLeast(downTime + step * stepDelay)
+                    val moveEvt = MotionEvent.obtain(downTime, eventTime, MotionEvent.ACTION_MOVE, curX, curY, 0)
+                    events.add(moveEvt)
+                    webView.dispatchTouchEvent(moveEvt)
+                }
+            }
+
+            kotlinx.coroutines.delay(kotlin.random.Random.nextLong(16L, 35L))
+            withContext(Dispatchers.Main) {
+                val eventTime = SystemClock.uptimeMillis().coerceAtLeast(downTime + totalDurationMs)
+                val upEvt = MotionEvent.obtain(downTime, eventTime, MotionEvent.ACTION_UP, curX, curY, 0)
+                events.add(upEvt)
+                webView.dispatchTouchEvent(upEvt)
+            }
+        } catch (_: Exception) {
+        } finally {
+            events.forEach { evt ->
+                try { evt.recycle() } catch (_: Exception) {}
+            }
+        }
+    }
+
+    suspend fun dispatchNativeTap(
+        webView: WebView,
+        cssX: Float,
+        cssY: Float,
+        innerWidth: Float = 0f,
+        innerHeight: Float = 0f,
+        elementWidth: Float = 0f,
+        elementHeight: Float = 0f
+    ) {
+        val humanTouch = AutomationPreferences.getInstance(context).settings.value.humanTouchEnabled
+        val events = mutableListOf<MotionEvent>()
+        try {
+            val (px, py, maxW, maxH) = withContext(Dispatchers.Main) {
+                val mw = (webView.width - 2).coerceAtLeast(1).toFloat()
+                val mh = (webView.height - 2).coerceAtLeast(1).toFloat()
+                val densityScale = webView.scale.takeIf { it > 0f } ?: context.resources.displayMetrics.density
+                val rawX = if (innerWidth > 0f && webView.width > 0) {
+                    (cssX / innerWidth) * webView.width.toFloat()
+                } else {
+                    cssX * densityScale
+                }
+                val rawY = if (innerHeight > 0f && webView.height > 0) {
+                    (cssY / innerHeight) * webView.height.toFloat()
+                } else {
+                    cssY * densityScale
+                }
+
+                val (tapX, tapY) = if (humanTouch) {
+                    val elWpx = if (elementWidth > 0f && innerWidth > 0f && webView.width > 0) {
+                        (elementWidth / innerWidth) * webView.width.toFloat()
+                    } else if (elementWidth > 0f) {
+                        elementWidth * densityScale
+                    } else {
+                        52f * densityScale
+                    }
+                    val elHpx = if (elementHeight > 0f && innerHeight > 0f && webView.height > 0) {
+                        (elementHeight / innerHeight) * webView.height.toFloat()
+                    } else if (elementHeight > 0f) {
+                        elementHeight * densityScale
+                    } else {
+                        44f * densityScale
+                    }
+                    // Center-biased bell-curve variance: +-8% width, +-12% height inside element bounds
+                    val bellX = kotlin.random.Random.nextFloat() + kotlin.random.Random.nextFloat() - 1f
+                    val bellY = kotlin.random.Random.nextFloat() + kotlin.random.Random.nextFloat() - 1f
+                    val maxOffsetX = (elWpx * 0.08f).coerceIn(1.5f, (elWpx * 0.42f).coerceAtLeast(2f))
+                    val maxOffsetY = (elHpx * 0.12f).coerceIn(1.5f, (elHpx * 0.42f).coerceAtLeast(2f))
+                    (rawX + bellX * maxOffsetX).coerceIn(1f, mw) to (rawY + bellY * maxOffsetY).coerceIn(1f, mh)
+                } else {
+                    rawX.coerceIn(1f, mw) to rawY.coerceIn(1f, mh)
+                }
+
+                val downTime = SystemClock.uptimeMillis()
+                val downEvt = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, tapX, tapY, 0)
+                events.add(downEvt)
+                webView.dispatchTouchEvent(downEvt)
+                listOf(tapX, tapY, mw, mh)
+            }
+
+            if (humanTouch) {
+                val holdMs = kotlin.random.Random.nextLong(55L, 131L)
+                val jitterCount = kotlin.random.Random.nextInt(3, 6) // 3 to 5 micro ACTION_MOVE jitter points
+                val sliceMs = (holdMs / (jitterCount + 1)).coerceAtLeast(10L)
+
+                var curX = px
+                var curY = py
+                for (step in 1..jitterCount) {
+                    kotlinx.coroutines.delay(sliceMs)
+                    val ampX = (if (kotlin.random.Random.nextBoolean()) 1f else -1f) * (0.5f + kotlin.random.Random.nextFloat())
+                    val ampY = (if (kotlin.random.Random.nextBoolean()) 1f else -1f) * (0.5f + kotlin.random.Random.nextFloat())
+                    curX = (px + ampX).coerceIn(1f, maxW)
+                    curY = (py + ampY).coerceIn(1f, maxH)
+                    withContext(Dispatchers.Main) {
+                        val downTime = events.firstOrNull()?.downTime ?: SystemClock.uptimeMillis()
+                        val moveTime = SystemClock.uptimeMillis().coerceAtLeast(downTime + step * sliceMs)
+                        val moveEvt = MotionEvent.obtain(downTime, moveTime, MotionEvent.ACTION_MOVE, curX, curY, 0)
+                        events.add(moveEvt)
+                        webView.dispatchTouchEvent(moveEvt)
+                    }
+                }
+
+                val remaining = (holdMs - sliceMs * jitterCount).coerceAtLeast(12L)
+                kotlinx.coroutines.delay(remaining)
+                withContext(Dispatchers.Main) {
+                    val downTime = events.firstOrNull()?.downTime ?: SystemClock.uptimeMillis()
+                    val eventTime = SystemClock.uptimeMillis().coerceAtLeast(downTime + holdMs)
+                    val upEvt = MotionEvent.obtain(downTime, eventTime, MotionEvent.ACTION_UP, curX, curY, 0)
+                    events.add(upEvt)
+                    webView.dispatchTouchEvent(upEvt)
+                }
+            } else {
+                kotlinx.coroutines.delay(50L)
+                withContext(Dispatchers.Main) {
+                    val downTime = events.firstOrNull()?.downTime ?: SystemClock.uptimeMillis()
+                    val eventTime = SystemClock.uptimeMillis().coerceAtLeast(downTime + 50L)
+                    val upEvt = MotionEvent.obtain(downTime, eventTime, MotionEvent.ACTION_UP, px, py, 0)
+                    events.add(upEvt)
+                    webView.dispatchTouchEvent(upEvt)
+                }
+            }
+        } catch (_: Exception) {
+        } finally {
+            events.forEach { evt ->
+                try { evt.recycle() } catch (_: Exception) {}
+            }
+        }
+    }
+
+    private fun decodeJsResult(raw: String?): String? {
+        if (raw == null || raw == "null" || raw == "undefined") return null
+        return try {
+            val parsed = JSONTokener(raw).nextValue()
+            when (parsed) {
+                is String -> parsed
+                else -> raw
+            }
+        } catch (_: Exception) {
+            raw.removeSurrounding("\"")
+        }
+    }
+
+    fun attachToOverlayViewport(container: FrameLayout, widthPx: Int, heightPx: Int) {
+        try {
+            (mainWebView.parent as? ViewGroup)?.removeView(mainWebView)
+        } catch (_: Exception) {
+        }
+        try {
+            (viewerWebView.parent as? ViewGroup)?.removeView(viewerWebView)
+        } catch (_: Exception) {
+        }
+        try {
+            container.removeAllViews()
+            container.addView(mainWebView, FrameLayout.LayoutParams(widthPx, heightPx))
+            container.addView(viewerWebView, FrameLayout.LayoutParams(widthPx, heightPx))
+            syncActiveTabPresentation(container)
+            ensureSized(mainWebView, widthPx, heightPx)
+            ensureSized(viewerWebView, widthPx, heightPx)
+            keepWebViewsAwake()
+        } catch (_: Exception) {
+        }
+    }
+
+    fun detachFromOverlayViewport() {
+        try {
+            (mainWebView.parent as? ViewGroup)?.removeView(mainWebView)
+            mainWebView.layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        } catch (_: Exception) {
+        }
+        try {
+            (viewerWebView.parent as? ViewGroup)?.removeView(viewerWebView)
+            viewerWebView.layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        } catch (_: Exception) {
+        }
+        if (com.example.service.AutomationForegroundService.isServiceRunning) {
+            ensureSizedIfDetached()
+            keepWebViewsAwake()
+        }
+    }
+
+    fun ensureSizedIfDetached() {
+        val dm = context.resources.displayMetrics
+        val w = dm.widthPixels.coerceAtLeast(720)
+        val h = dm.heightPixels.coerceAtLeast(1280)
+        if (mainWebView.width <= 0 || mainWebView.height <= 0) {
+            ensureSized(mainWebView, w, h)
+        }
+        if (viewerWebView.width <= 0 || viewerWebView.height <= 0) {
+            ensureSized(viewerWebView, w, h)
+        }
+    }
+
+    private fun ensureSized(webView: WebView, widthPx: Int, heightPx: Int) {
+        try {
+            if (webView.width != widthPx || webView.height != heightPx) {
+                webView.measure(
+                    View.MeasureSpec.makeMeasureSpec(widthPx, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(heightPx, View.MeasureSpec.EXACTLY)
+                )
+                webView.layout(0, 0, widthPx, heightPx)
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    fun syncActiveTabPresentation(container: ViewGroup? = mainWebView.parent as? ViewGroup) {
+        val activeTab = activeLiveWebTab.value
+        val activeView = if (activeTab == 0) mainWebView else viewerWebView
+        val inactiveView = if (activeTab == 0) viewerWebView else mainWebView
+
+        inactiveView.setBackgroundColor(Color.WHITE)
+        inactiveView.visibility = View.VISIBLE
+        inactiveView.alpha = 0f
+        inactiveView.translationX = 10000f
+        inactiveView.isClickable = false
+        inactiveView.isFocusable = false
+        inactiveView.isFocusableInTouchMode = false
+
+        activeView.setBackgroundColor(Color.WHITE)
+        activeView.visibility = View.VISIBLE
+        activeView.alpha = 1f
+        activeView.translationX = 0f
+        activeView.isClickable = true
+        activeView.isFocusable = true
+        activeView.isFocusableInTouchMode = true
+
+        if (container != null && activeView.parent === container &&
+            container.getChildAt(container.childCount - 1) !== activeView
+        ) {
+            container.bringChildToFront(activeView)
+        }
+    }
+
+    fun keepWebViewsAwake() {
+        ensureSizedIfDetached()
+        try {
+            mainWebView.visibility = View.VISIBLE
+            if (mainWebView.windowVisibility != View.VISIBLE) {
+                mainWebView.dispatchWindowVisibilityChanged(View.VISIBLE)
+            }
+            mainWebView.onResume()
+            mainWebView.resumeTimers()
+            val url = mainWebView.url
+            if (!url.isNullOrBlank() && url != "about:blank") {
+                mainWebView.evaluateJavascript(VISIBILITY_KEEP_ALIVE_JS, null)
+            }
+        } catch (_: Exception) {
+        }
+        try {
+            viewerWebView.visibility = View.VISIBLE
+            if (viewerWebView.windowVisibility != View.VISIBLE) {
+                viewerWebView.dispatchWindowVisibilityChanged(View.VISIBLE)
+            }
+            viewerWebView.onResume()
+            viewerWebView.resumeTimers()
+            val url = viewerWebView.url
+            if (!url.isNullOrBlank() && url != "about:blank") {
+                viewerWebView.evaluateJavascript(VISIBILITY_KEEP_ALIVE_JS, null)
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    fun destroy() {
+        try { mainWebView.destroy() } catch (_: Exception) {}
+        try { viewerWebView.destroy() } catch (_: Exception) {}
+    }
+}

@@ -1,0 +1,445 @@
+package com.example.ui.screens
+
+import android.view.View
+import android.view.ViewGroup
+import android.widget.FrameLayout
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Dashboard
+import androidx.compose.material.icons.filled.Fullscreen
+import androidx.compose.material.icons.filled.FullscreenExit
+import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.automation.EngineStatus
+import com.example.automation.WebViewManager
+import com.example.config.AppConfig
+import com.example.service.AutomationForegroundService
+import com.example.stats.StatsRepository
+import com.example.subscription.SubscriptionViewModel
+import com.example.ui.components.InstagramLogoBadge
+import com.example.ui.components.ObsidianCard
+import com.example.ui.components.PrBrandBadge
+import com.example.ui.components.PulsingStatusDot
+import com.example.ui.components.ShimmerGradientButton
+import com.example.ui.theme.AmberWarning
+import com.example.ui.theme.CrimsonError
+import com.example.ui.theme.EmeraldActive
+import com.example.ui.theme.ObsidianBackground
+import com.example.ui.theme.ObsidianCardSolid
+import com.example.ui.theme.SunsetBorderBrush
+import com.example.ui.theme.SunsetGold
+import com.example.ui.theme.TabularNumericStyle
+import com.example.ui.theme.TextPrimary
+import com.example.ui.theme.TextSecondary
+import java.util.Locale
+
+@Composable
+fun AutomationScreen(
+    service: AutomationForegroundService?,
+    subViewModel: SubscriptionViewModel,
+    statsRepo: StatsRepository,
+    onStartRequested: (Int) -> Unit,
+    onStopRequested: () -> Unit,
+    onRequirePlan: () -> Unit
+) {
+    val subState by subViewModel.state.collectAsStateWithLifecycle()
+    val stats by statsRepo.stats.collectAsStateWithLifecycle()
+
+    if (!subState.isPlanActive) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(ObsidianBackground)
+                .padding(20.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            ObsidianCard(
+                modifier = Modifier.widthIn(max = 460.dp),
+                contentPadding = PaddingValues(22.dp)
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(56.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(ObsidianCardSolid)
+                            .border(1.dp, SunsetBorderBrush, RoundedCornerShape(16.dp)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Lock,
+                            contentDescription = "Plan Required",
+                            tint = SunsetGold,
+                            modifier = Modifier.size(28.dp)
+                        )
+                    }
+                    Text(
+                        text = "🔒 Plan Required",
+                        style = MaterialTheme.typography.headlineSmall,
+                        textAlign = TextAlign.Center
+                    )
+                    Text(
+                        text = "Activate your 4-Hour Free Trial or a Package on Dashboard to use Automation",
+                        style = MaterialTheme.typography.bodyMedium.copy(color = TextSecondary),
+                        textAlign = TextAlign.Center
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    ShimmerGradientButton(
+                        text = "Go to Dashboard",
+                        icon = Icons.Filled.Dashboard,
+                        onClick = onRequirePlan,
+                        modifier = Modifier.fillMaxWidth(),
+                        testTag = "locked_go_to_dashboard_button"
+                    )
+                }
+            }
+        }
+        return
+    }
+
+    if (service == null) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(ObsidianBackground),
+            contentAlignment = Alignment.Center
+        ) {
+            Text("Connecting to 24/7 Engine Service...", style = MaterialTheme.typography.titleMedium)
+        }
+        return
+    }
+
+    val engineState by service.engine.state.collectAsStateWithLifecycle()
+    val isAlarmRinging by service.alarmManager.isRinging.collectAsStateWithLifecycle()
+    val activeTab by service.webViewManager.activeLiveWebTab.collectAsStateWithLifecycle()
+    val viewerVersion by service.webViewManager.viewerVersion.collectAsStateWithLifecycle()
+    val overlayActive by service.overlayActive.collectAsStateWithLifecycle()
+
+    var isFullscreen by remember { mutableStateOf(false) }
+
+    BackHandler(enabled = isFullscreen) {
+        isFullscreen = false
+    }
+
+    val isRunningOrPaused = engineState.status != EngineStatus.IDLE
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(ObsidianBackground)
+            .padding(if (isFullscreen) 4.dp else 10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        if (!isFullscreen) {
+            // Compact Status Pill (controls live on Dashboard)
+            ObsidianCard(
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                animateSize = false
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        val dotColor = when (engineState.status) {
+                            EngineStatus.RUNNING -> EmeraldActive
+                            EngineStatus.PAUSED_LOGIN, EngineStatus.PAUSED_CAPTCHA -> CrimsonError
+                            EngineStatus.IDLE -> AmberWarning
+                        }
+                        PulsingStatusDot(
+                            color = dotColor,
+                            active = engineState.status == EngineStatus.RUNNING
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        PrBrandBadge(size = 20.dp)
+                        Spacer(Modifier.width(8.dp))
+                        Column {
+                            Text(
+                                text = engineState.status.label,
+                                style = MaterialTheme.typography.labelLarge.copy(color = TextPrimary),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = engineState.stepText,
+                                style = MaterialTheme.typography.bodyMedium.copy(color = TextSecondary),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Column(horizontalAlignment = Alignment.End) {
+                        Text(
+                            text = stats.siteBalanceText,
+                            style = MaterialTheme.typography.labelLarge.copy(
+                                color = SunsetGold,
+                                fontFeatureSettings = TabularNumericStyle.fontFeatureSettings
+                            )
+                        )
+                        val timerLabel = when {
+                            !isRunningOrPaused -> if (stats.selectedHours < 0) "Non-Stop ∞" else "${stats.selectedHours}H Timer"
+                            engineState.isNonStop -> "24/7 ∞"
+                            else -> formatCountdown(engineState.remainingTimerMs)
+                        }
+                        Text(
+                            text = timerLabel,
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFeatureSettings = TabularNumericStyle.fontFeatureSettings
+                            )
+                        )
+                    }
+                }
+            }
+        }
+
+        // Live Web Controls Bar (Tab 1: PR Social | Tab 2: Instagram | Home | Reload | Fullscreen)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            ShimmerGradientButton(
+                text = if (activeTab == 0) "• PR Social" else "PR Social",
+                leadingBadge = { PrBrandBadge(size = 16.dp) },
+                onClick = { service.webViewManager.activeLiveWebTab.value = 0 },
+                modifier = Modifier.weight(1f),
+                minHeight = 42.dp,
+                testTag = "live_web_tab_1"
+            )
+            ShimmerGradientButton(
+                text = if (activeTab == 1) "• Instagram" else "Instagram",
+                leadingBadge = { InstagramLogoBadge(size = 16.dp) },
+                onClick = {
+                    val prevTab = service.webViewManager.activeLiveWebTab.value
+                    service.webViewManager.activeLiveWebTab.value = 1
+                    val currentUrl = service.webViewManager.viewerWebView.url
+                    val isBlank = currentUrl.isNullOrBlank() || currentUrl == "about:blank"
+                    if (isBlank || (prevTab != 1 && !service.engine.isRunning())) {
+                        service.webViewManager.loadInViewerTab(AppConfig.INSTAGRAM_LOGIN_URL)
+                    }
+                },
+                modifier = Modifier.weight(1f),
+                minHeight = 42.dp,
+                testTag = "live_web_tab_2"
+            )
+            ShimmerGradientButton(
+                text = "",
+                icon = Icons.Filled.Home,
+                onClick = {
+                    if (activeTab == 0) service.webViewManager.loadInMainTab(AppConfig.TARGET_URL)
+                    else service.webViewManager.loadInViewerTab(AppConfig.INSTAGRAM_LOGIN_URL)
+                },
+                minHeight = 42.dp,
+                testTag = "live_web_home"
+            )
+            ShimmerGradientButton(
+                text = "",
+                icon = Icons.Filled.Refresh,
+                onClick = {
+                    if (activeTab == 0) service.webViewManager.mainWebView.reload()
+                    else service.webViewManager.viewerWebView.reload()
+                },
+                minHeight = 42.dp,
+                testTag = "live_web_reload"
+            )
+            ShimmerGradientButton(
+                text = "",
+                icon = if (isFullscreen) Icons.Filled.FullscreenExit else Icons.Filled.Fullscreen,
+                onClick = { isFullscreen = !isFullscreen },
+                minHeight = 42.dp,
+                testTag = "live_web_fullscreen"
+            )
+        }
+
+        // Strictly isolated Zero-Blink PersistentWebViewHost
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+                .clip(RoundedCornerShape(14.dp))
+                .border(1.dp, SunsetBorderBrush, RoundedCornerShape(14.dp))
+        ) {
+            PersistentWebViewHost(
+                webViewManager = service.webViewManager,
+                activeTab = activeTab,
+                viewerVersion = viewerVersion,
+                overlayActive = overlayActive,
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+    }
+
+    if (isAlarmRinging) {
+        AlertDialog(
+            onDismissRequest = {},
+            containerColor = ObsidianCardSolid,
+            icon = { Icon(Icons.Filled.Warning, contentDescription = null, tint = CrimsonError) },
+            title = { Text("Action Required / Captcha Alert", color = TextPrimary) },
+            text = {
+                Text(
+                    engineState.stepText,
+                    style = MaterialTheme.typography.bodyMedium.copy(color = TextPrimary)
+                )
+            },
+            confirmButton = {
+                ShimmerGradientButton(
+                    text = "Stop Alarm & Resume",
+                    onClick = { service.engine.resumeAfterUserAction() }
+                )
+            }
+        )
+    }
+}
+
+/**
+ * Isolated Zero-Blink WebView Host.
+ * Receives ONLY activeTab & viewerVersion so 1-second timer updates NEVER trigger recomposition.
+ * Uses alpha + bringChildToFront (NEVER View.GONE or removeAllViews).
+ */
+@Composable
+fun PersistentWebViewHost(
+    webViewManager: WebViewManager,
+    activeTab: Int,
+    viewerVersion: Int,
+    overlayActive: Boolean,
+    modifier: Modifier = Modifier
+) {
+    AndroidView(
+        modifier = modifier,
+        factory = { ctx ->
+            FrameLayout(ctx).apply {
+                val main = webViewManager.mainWebView
+                val viewer = webViewManager.viewerWebView
+                (main.parent as? ViewGroup)?.removeView(main)
+                (viewer.parent as? ViewGroup)?.removeView(viewer)
+                addView(
+                    main,
+                    FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
+                )
+                addView(
+                    viewer,
+                    FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
+                )
+            }
+        },
+        update = { container ->
+            val main = webViewManager.mainWebView
+            val viewer = webViewManager.viewerWebView
+
+            // Re-attach viewer only if onCreateWindow replaced it (viewerVersion bumped)
+            if (viewer.parent !== container) {
+                (viewer.parent as? ViewGroup)?.removeView(viewer)
+                // Remove stale previous viewer views while keeping mainWebView untouched
+                for (i in container.childCount - 1 downTo 0) {
+                    val child = container.getChildAt(i)
+                    if (child !== main) container.removeViewAt(i)
+                }
+                container.addView(
+                    viewer,
+                    FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
+                )
+            }
+            if (main.parent !== container) {
+                (main.parent as? ViewGroup)?.removeView(main)
+                container.addView(
+                    main,
+                    FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
+                )
+            }
+
+            val activeView = if (activeTab == 0) main else viewer
+            val inactiveView = if (activeTab == 0) viewer else main
+
+            inactiveView.alpha = 0f
+            inactiveView.translationX = 10000f
+            inactiveView.isClickable = false
+            inactiveView.isFocusable = false
+            inactiveView.isFocusableInTouchMode = false
+
+            activeView.visibility = View.VISIBLE
+            activeView.alpha = 1f
+            activeView.translationX = 0f
+            activeView.isClickable = true
+            activeView.isFocusable = true
+            activeView.isFocusableInTouchMode = true
+
+            val prevTab = container.tag as? Int
+            if (prevTab != activeTab || container.getChildAt(container.childCount - 1) !== activeView) {
+                container.bringChildToFront(activeView)
+                container.tag = activeTab
+                activeView.requestFocus()
+            }
+
+            // Read viewerVersion and overlayActive so Compose re-attaches cleanly after backgrounding
+            @Suppress("UNUSED_EXPRESSION")
+            viewerVersion
+            @Suppress("UNUSED_EXPRESSION")
+            overlayActive
+        }
+    )
+}
+
+private fun formatCountdown(ms: Long): String {
+    val totalSec = (ms / 1000L).coerceAtLeast(0L)
+    val h = totalSec / 3600L
+    val m = (totalSec % 3600L) / 60L
+    val s = totalSec % 60L
+    return String.format(Locale.US, "%02d:%02d:%02d", h, m, s)
+}

@@ -1,0 +1,141 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated user account, 1-device hardware lock, trial status, and subscription expiry.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "displayName": { "type": "string" },
+        "email": { "type": "string" },
+        "boundDeviceId": { "type": "string" },
+        "activeSessionToken": { "type": "string" },
+        "hasUsedTrial": { "type": "boolean" },
+        "planStatus": { "type": "string", "enum": ["free", "trial", "active", "expired"] },
+        "activePackageName": { "type": "string" },
+        "planExpiresAt": { "type": "string", "format": "date-time" },
+        "redeemedCode": { "type": "string" },
+        "approvedRequestId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "boundDeviceId", "activeSessionToken", "hasUsedTrial", "planStatus", "createdAt", "updatedAt"]
+    },
+    "SubscriptionPackage": {
+      "title": "SubscriptionPackage",
+      "description": "Admin-managed subscription plan with BDT price and validity days.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" },
+        "description": { "type": "string" },
+        "price": { "type": "number" },
+        "durationDays": { "type": "integer" },
+        "active": { "type": "boolean" }
+      },
+      "required": ["name", "price", "durationDays"]
+    },
+    "TrialDevice": {
+      "title": "TrialDevice",
+      "description": "Hardware-bound 4-hour trial claim record preventing repeat device trials.",
+      "type": "object",
+      "properties": {
+        "deviceId": { "type": "string" },
+        "uid": { "type": "string" },
+        "claimedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["deviceId", "uid", "claimedAt"]
+    },
+    "UsedTransactionId": {
+      "title": "UsedTransactionId",
+      "description": "Unique payment transaction ID lock to prevent duplicate TrxID submissions.",
+      "type": "object",
+      "properties": {
+        "trxId": { "type": "string" },
+        "uid": { "type": "string" },
+        "method": { "type": "string", "enum": ["nagad", "bkash", "binance"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["trxId", "uid", "method", "createdAt"]
+    },
+    "PaymentRequest": {
+      "title": "PaymentRequest",
+      "description": "User payment submission via Nagad, bKash, or Binance Pay with optional compressed JPEG Base64 proof.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "userId": { "type": "string" },
+        "userEmail": { "type": "string" },
+        "packageId": { "type": "string" },
+        "packageName": { "type": "string" },
+        "amountBdt": { "type": "number" },
+        "durationDays": { "type": "integer" },
+        "method": { "type": "string", "enum": ["nagad", "bkash", "binance"] },
+        "senderNumber": { "type": "string" },
+        "trxId": { "type": "string" },
+        "screenshotBase64": { "type": "string" },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "deviceId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "userId", "userEmail", "packageId", "packageName", "amountBdt", "durationDays", "method", "senderNumber", "trxId", "status", "deviceId", "createdAt", "updatedAt"]
+    },
+    "ActivationCode": {
+      "title": "ActivationCode",
+      "description": "Admin-issued single-use or package-scoped activation code.",
+      "type": "object",
+      "properties": {
+        "code": { "type": "string" },
+        "targetPackage": { "type": "string" },
+        "durationDays": { "type": "integer" },
+        "isActive": { "type": "boolean" },
+        "isUsed": { "type": "boolean" },
+        "usedByUid": { "type": "string" },
+        "usedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["isActive", "isUsed"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Per-user profile, device lock, and subscription record."
+    },
+    "/packages/{packageId}": {
+      "schema": { "$ref": "#/entities/SubscriptionPackage" },
+      "description": "Primary admin-managed subscription packages."
+    },
+    "/plans/{packageId}": {
+      "schema": { "$ref": "#/entities/SubscriptionPackage" },
+      "description": "Fallback subscription plans collection."
+    },
+    "/subscription_packages/{packageId}": {
+      "schema": { "$ref": "#/entities/SubscriptionPackage" },
+      "description": "Fallback subscription packages collection."
+    },
+    "/app_packages/{packageId}": {
+      "schema": { "$ref": "#/entities/SubscriptionPackage" },
+      "description": "Fallback app packages collection."
+    },
+    "/app_config/{docId}": {
+      "schema": { "$ref": "#/entities/SubscriptionPackage" },
+      "description": "App configuration fallback document."
+    },
+    "/trial_devices/{deviceId}": {
+      "schema": { "$ref": "#/entities/TrialDevice" },
+      "description": "1-device-1-trial-ever ledger."
+    },
+    "/used_trx_ids/{trxId}": {
+      "schema": { "$ref": "#/entities/UsedTransactionId" },
+      "description": "Immutable TrxID uniqueness registry."
+    },
+    "/payment_requests/{requestId}": {
+      "schema": { "$ref": "#/entities/PaymentRequest" },
+      "description": "User payment requests for admin approval."
+    },
+    "/activation_codes/{code}": {
+      "schema": { "$ref": "#/entities/ActivationCode" },
+      "description": "Secret activation codes (single-doc get only; list disabled)."
+    }
+  }
+}

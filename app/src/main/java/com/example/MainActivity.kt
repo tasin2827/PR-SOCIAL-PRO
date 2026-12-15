@@ -1,0 +1,701 @@
+package com.example
+
+import android.Manifest
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.ServiceConnection
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Bundle
+import android.os.IBinder
+import android.os.PowerManager
+import android.view.View
+import android.view.ViewGroup
+import android.widget.FrameLayout
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.BarChart
+import androidx.compose.material.icons.filled.Dashboard
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.PlayCircle
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.SupportAgent
+import androidx.compose.material.icons.filled.TouchApp
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
+import kotlinx.coroutines.delay
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.auth.AuthRepository
+import com.example.auth.AuthViewModel
+import com.example.automation.AutomationPreferences
+import com.example.service.AutomationForegroundService
+import com.example.stats.StatsRepository
+import com.example.subscription.SubscriptionViewModel
+import com.example.ui.components.DeveloperSupportDialog
+import com.example.ui.components.HumanTouchSpeedDialog
+import com.example.ui.components.PrBrandBadge
+import com.example.ui.components.ShimmerGradientButton
+import com.example.ui.screens.AuthScreen
+import com.example.ui.screens.AutomationScreen
+import com.example.ui.screens.DailyStatsScreen
+import com.example.ui.screens.DashboardScreen
+import com.example.ui.screens.ProxySettingsScreen
+import com.example.ui.theme.ButtonBlueGlow
+import com.example.ui.theme.ButtonBlueLight
+import com.example.ui.theme.EmeraldActive
+import com.example.ui.theme.ObsidianBackground
+import com.example.ui.theme.ObsidianCard
+import com.example.ui.theme.ObsidianCardElevated
+import com.example.ui.theme.ObsidianCardSolid
+import com.example.ui.theme.PRSocialProTheme
+import com.example.ui.theme.SunsetOrange
+import com.example.ui.theme.TextMuted
+import com.example.ui.theme.TextPrimary
+import com.example.ui.theme.TextSecondary
+
+class MainActivity : ComponentActivity() {
+
+    private var boundServiceState by mutableStateOf<AutomationForegroundService?>(null)
+    private var isBound = false
+
+    private val connection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+            val binder = service as? AutomationForegroundService.LocalBinder
+            boundServiceState = binder?.getService()
+            isBound = true
+            val inFg = lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) && isScreenInteractive()
+            boundServiceState?.setAppForegroundState(inFg)
+        }
+
+        override fun onServiceDisconnected(name: ComponentName?) {
+            boundServiceState = null
+            isBound = false
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+
+        val svcIntent = Intent(this, AutomationForegroundService::class.java)
+        bindService(svcIntent, connection, Context.BIND_AUTO_CREATE)
+
+        setContent {
+            PRSocialProTheme {
+                PRSocialAppRoot(
+                    service = boundServiceState,
+                    onStartAutomation = { hours ->
+                        val intent = Intent(this, AutomationForegroundService::class.java).apply {
+                            action = AutomationForegroundService.ACTION_START
+                            putExtra(AutomationForegroundService.EXTRA_HOURS, hours)
+                        }
+                        try {
+                            ContextCompat.startForegroundService(this, intent)
+                        } catch (_: Exception) {
+                        }
+                    },
+                    onStopAutomation = {
+                        boundServiceState?.stopAutomationAndService()
+                    },
+                    onMoveToBack = {
+                        moveTaskToBack(true)
+                    }
+                )
+            }
+        }
+    }
+
+    private fun isScreenInteractive(): Boolean {
+        return try {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            pm.isInteractive
+        } catch (_: Exception) {
+            true
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        boundServiceState?.setAppForegroundState(isScreenInteractive())
+    }
+
+    override fun onResume() {
+        super.onResume()
+        boundServiceState?.setAppForegroundState(isScreenInteractive())
+    }
+
+    override fun onPause() {
+        super.onPause()
+        if (!isScreenInteractive()) {
+            boundServiceState?.setAppForegroundState(false)
+        }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        boundServiceState?.setAppForegroundState(false)
+    }
+
+    override fun onDestroy() {
+        if (AutomationForegroundService.isServiceRunning || boundServiceState?.engine?.isRunning() == true) {
+            boundServiceState?.setAppForegroundState(false)
+        }
+        super.onDestroy()
+        if (isBound) {
+            try {
+                unbindService(connection)
+            } catch (_: Exception) {
+            }
+            isBound = false
+        }
+    }
+}
+
+@Composable
+private fun PRSocialAppRoot(
+    service: AutomationForegroundService?,
+    onStartAutomation: (Int) -> Unit,
+    onStopAutomation: () -> Unit,
+    onMoveToBack: () -> Unit
+) {
+    val context = LocalContext.current
+    val authRepo = remember { AuthRepository(context.applicationContext) }
+    val currentUser by authRepo.observeAuthState().collectAsStateWithLifecycle(initialValue = authRepo.currentUser())
+    var deviceGateError by remember { mutableStateOf<String?>(null) }
+
+    // Request POST_NOTIFICATIONS on Android 13+
+    val notifLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { }
+    LaunchedEffect(Unit) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
+
+    // Verify anti-clone and boundDeviceId whenever user session becomes active
+    LaunchedEffect(currentUser?.uid) {
+        if (currentUser != null) {
+            val check = authRepo.verifyActiveDeviceLock()
+            if (check.isFailure) {
+                deviceGateError = check.exceptionOrNull()?.localizedMessage
+            } else {
+                deviceGateError = null
+            }
+        }
+    }
+
+    val user = currentUser
+    if (user == null) {
+        val authVm: AuthViewModel = viewModel()
+        AuthScreen(viewModel = authVm, initialDeviceError = deviceGateError)
+    } else {
+        key(user.uid) {
+            MainAuthenticatedShell(
+                uid = user.uid,
+                email = user.email ?: "user@prsocial.app",
+                displayName = user.displayName.orEmpty(),
+                service = service,
+                onStartAutomation = onStartAutomation,
+                onStopAutomation = onStopAutomation,
+                onMoveToBack = onMoveToBack,
+                onSignOut = {
+                    onStopAutomation()
+                    authRepo.signOut()
+                }
+            )
+        }
+    }
+}
+
+@Composable
+private fun MainAuthenticatedShell(
+    uid: String,
+    email: String,
+    displayName: String,
+    service: AutomationForegroundService?,
+    onStartAutomation: (Int) -> Unit,
+    onStopAutomation: () -> Unit,
+    onMoveToBack: () -> Unit,
+    onSignOut: () -> Unit
+) {
+    val context = LocalContext.current
+    val subViewModel: SubscriptionViewModel = viewModel(key = uid)
+    val subState by subViewModel.state.collectAsStateWithLifecycle()
+    val isSyncBusy by subViewModel.isBusy.collectAsStateWithLifecycle()
+    val statsRepo = remember { StatsRepository.getInstance(context.applicationContext) }
+    val automationPrefs = remember { AutomationPreferences.getInstance(context.applicationContext) }
+    val humanTouchSettings by automationPrefs.settings.collectAsStateWithLifecycle()
+
+    var showMoreMenu by remember { mutableStateOf(false) }
+    var showHumanTouchDialog by remember { mutableStateOf(false) }
+    var showDeveloperDialog by remember { mutableStateOf(false) }
+
+    LaunchedEffect(uid) {
+        subViewModel.bindUser(uid)
+    }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                subViewModel.onAppResumedCheckTrial()
+                subViewModel.refreshPackagesOnResume()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    var selectedTab by remember { mutableIntStateOf(0) }
+    val fallbackBoolFlow = remember { kotlinx.coroutines.flow.MutableStateFlow(false) }
+    val fallbackIntFlow = remember { kotlinx.coroutines.flow.MutableStateFlow(0) }
+    val overlayActive by (service?.overlayActive ?: fallbackBoolFlow).collectAsStateWithLifecycle()
+    val activeLiveTab by (service?.webViewManager?.activeLiveWebTab ?: fallbackIntFlow).collectAsStateWithLifecycle()
+    val viewerVersion by (service?.webViewManager?.viewerVersion ?: fallbackIntFlow).collectAsStateWithLifecycle()
+
+    var allowHiddenHost by remember { mutableStateOf(false) }
+    LaunchedEffect(selectedTab, overlayActive) {
+        if (selectedTab != 1 && !overlayActive) {
+            delay(240L)
+            allowHiddenHost = true
+        } else {
+            allowHiddenHost = false
+        }
+    }
+
+    // Keep 24/7 engine alive in background if user presses Back while running
+    BackHandler {
+        if (AutomationForegroundService.isServiceRunning || service?.engine?.isRunning() == true) {
+            onMoveToBack()
+        } else if (selectedTab != 0) {
+            selectedTab = 0
+        } else {
+            onMoveToBack()
+        }
+    }
+
+    val navItems = listOf(
+        Triple("Dashboard", Icons.Filled.Dashboard, "nav_dashboard"),
+        Triple(
+            "Automation",
+            if (subState.isPlanActive) Icons.Filled.PlayCircle else Icons.Filled.Lock,
+            "nav_automation"
+        ),
+        Triple("Daily Stats", Icons.Filled.BarChart, "nav_stats"),
+        Triple("Settings", Icons.Filled.Settings, "nav_settings")
+    )
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        if (allowHiddenHost && selectedTab != 1 && service != null && !overlayActive) {
+            HiddenBackgroundWebViewHost(
+                service = service,
+                activeTab = activeLiveTab,
+                viewerVersion = viewerVersion,
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+
+        Scaffold(
+        containerColor = ObsidianBackground,
+        contentWindowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal),
+        topBar = {
+            Surface(color = ObsidianCardSolid) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .windowInsetsPadding(WindowInsets.statusBars)
+                            .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
+                            .heightIn(min = 56.dp)
+                            .padding(horizontal = 14.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            PrBrandBadge(size = 34.dp)
+                            Spacer(Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "PR Social Pro",
+                                    style = MaterialTheme.typography.titleMedium.copy(
+                                        color = TextPrimary,
+                                        fontWeight = FontWeight.Bold
+                                    ),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                val planLabel = when {
+                                    subState.isPlanActive && subState.planStatus == "trial" -> "4H TRIAL"
+                                    subState.isPlanActive -> "PRO ACTIVE"
+                                    else -> "FREE TIER"
+                                }
+                                val badgeText = if (humanTouchSettings.humanTouchEnabled) {
+                                    "$planLabel • HT ON"
+                                } else {
+                                    planLabel
+                                }
+                                val badgeColor = when {
+                                    subState.isPlanActive -> EmeraldActive
+                                    humanTouchSettings.humanTouchEnabled -> ButtonBlueGlow
+                                    else -> TextMuted
+                                }
+                                Text(
+                                    text = badgeText,
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        color = badgeColor,
+                                        fontWeight = FontWeight.Bold
+                                    ),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            ShimmerGradientButton(
+                                text = "Sync",
+                                icon = Icons.Filled.Refresh,
+                                onClick = { subViewModel.refreshNow() },
+                                isLoading = isSyncBusy,
+                                minHeight = 38.dp,
+                                testTag = "dashboard_sync_button"
+                            )
+
+                            Box {
+                                IconButton(
+                                    onClick = { showMoreMenu = true },
+                                    modifier = Modifier
+                                        .size(48.dp)
+                                        .testTag("top_bar_more_menu")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.MoreVert,
+                                        contentDescription = "More options",
+                                        tint = TextPrimary
+                                    )
+                                }
+
+                                DropdownMenu(
+                                    expanded = showMoreMenu,
+                                    onDismissRequest = { showMoreMenu = false },
+                                    containerColor = ObsidianCardElevated
+                                ) {
+                                    DropdownMenuItem(
+                                        text = {
+                                            val quotaText = if (humanTouchSettings.hourlyFollowLimit < 0) {
+                                                "∞"
+                                            } else {
+                                                "${humanTouchSettings.hourlyFollowLimit}/hr"
+                                            }
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                            ) {
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Text(
+                                                        text = "Human Touch & Speed",
+                                                        style = MaterialTheme.typography.labelLarge.copy(color = TextPrimary)
+                                                    )
+                                                    Text(
+                                                        text = "$quotaText • ${humanTouchSettings.speed.label}",
+                                                        style = MaterialTheme.typography.bodySmall.copy(color = TextMuted),
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                }
+                                                Box(
+                                                    modifier = Modifier
+                                                        .clip(RoundedCornerShape(999.dp))
+                                                        .background(
+                                                            if (humanTouchSettings.humanTouchEnabled) {
+                                                                ButtonBlueLight.copy(alpha = 0.22f)
+                                                            } else {
+                                                                ObsidianCardSolid
+                                                            }
+                                                        )
+                                                        .border(
+                                                            1.dp,
+                                                            if (humanTouchSettings.humanTouchEnabled) {
+                                                                ButtonBlueGlow
+                                                            } else {
+                                                                TextMuted.copy(alpha = 0.35f)
+                                                            },
+                                                            RoundedCornerShape(999.dp)
+                                                        )
+                                                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                                                ) {
+                                                    Text(
+                                                        text = if (humanTouchSettings.humanTouchEnabled) "ON" else "OFF",
+                                                        style = MaterialTheme.typography.labelSmall.copy(
+                                                            color = if (humanTouchSettings.humanTouchEnabled) {
+                                                                ButtonBlueGlow
+                                                            } else {
+                                                                TextMuted
+                                                            },
+                                                            fontWeight = FontWeight.Bold
+                                                        )
+                                                    )
+                                                }
+                                            }
+                                        },
+                                        leadingIcon = {
+                                            Icon(
+                                                imageVector = Icons.Filled.TouchApp,
+                                                contentDescription = null,
+                                                tint = if (humanTouchSettings.humanTouchEnabled) {
+                                                    ButtonBlueGlow
+                                                } else {
+                                                    TextSecondary
+                                                }
+                                            )
+                                        },
+                                        onClick = {
+                                            showMoreMenu = false
+                                            automationPrefs.refreshPrunedCount()
+                                            showHumanTouchDialog = true
+                                        },
+                                        modifier = Modifier.testTag("menu_item_human_touch")
+                                    )
+                                    HorizontalDivider(color = ButtonBlueLight.copy(alpha = 0.25f))
+                                    DropdownMenuItem(
+                                        text = {
+                                            Column {
+                                                Text(
+                                                    text = "Developer",
+                                                    style = MaterialTheme.typography.labelLarge.copy(color = TextPrimary)
+                                                )
+                                                Text(
+                                                    text = "Telegram, WhatsApp & Guide",
+                                                    style = MaterialTheme.typography.bodySmall.copy(color = TextMuted)
+                                                )
+                                            }
+                                        },
+                                        leadingIcon = {
+                                            Icon(
+                                                imageVector = Icons.Filled.SupportAgent,
+                                                contentDescription = null,
+                                                tint = ButtonBlueGlow
+                                            )
+                                        },
+                                        onClick = {
+                                            showMoreMenu = false
+                                            showDeveloperDialog = true
+                                        },
+                                        modifier = Modifier.testTag("menu_item_developer")
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    HorizontalDivider(color = ButtonBlueLight.copy(alpha = 0.22f))
+                }
+            }
+        },
+        bottomBar = {
+            NavigationBar(containerColor = ObsidianCard) {
+                navItems.forEachIndexed { index, (label, icon, tag) ->
+                    NavigationBarItem(
+                        selected = selectedTab == index,
+                        onClick = { selectedTab = index },
+                        icon = { Icon(icon, contentDescription = label) },
+                        label = { Text(label, maxLines = 1) },
+                        colors = NavigationBarItemDefaults.colors(
+                            selectedIconColor = SunsetOrange,
+                            selectedTextColor = TextSecondary,
+                            indicatorColor = SunsetOrange.copy(alpha = 0.18f),
+                            unselectedIconColor = TextMuted,
+                            unselectedTextColor = TextMuted
+                        ),
+                        modifier = Modifier.testTag(tag)
+                    )
+                }
+            }
+        }
+    ) { innerPadding ->
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+        ) {
+            AnimatedContent(
+                targetState = selectedTab,
+                transitionSpec = {
+                    fadeIn(animationSpec = tween(180)) togetherWith fadeOut(animationSpec = tween(140))
+                },
+                label = "main_tab_anim"
+            ) { tab ->
+                when (tab) {
+                    0 -> DashboardScreen(
+                        subViewModel = subViewModel,
+                        userEmail = email,
+                        userName = displayName,
+                        service = service,
+                        onStartRequested = { hours ->
+                            if (subState.isPlanActive) onStartAutomation(hours)
+                        },
+                        onStopRequested = onStopAutomation,
+                        onGoToAutomation = {
+                            if (subState.isPlanActive) selectedTab = 1
+                        }
+                    )
+                    1 -> AutomationScreen(
+                        service = service,
+                        subViewModel = subViewModel,
+                        statsRepo = statsRepo,
+                        onStartRequested = onStartAutomation,
+                        onStopRequested = onStopAutomation,
+                        onRequirePlan = { selectedTab = 0 }
+                    )
+                    2 -> DailyStatsScreen(statsRepo = statsRepo)
+                    3 -> ProxySettingsScreen(
+                        service = service,
+                        statsRepo = statsRepo,
+                        onSignOut = onSignOut
+                    )
+                }
+            }
+        }
+    }
+    }
+
+    if (showHumanTouchDialog) {
+        HumanTouchSpeedDialog(
+            prefs = automationPrefs,
+            onDismiss = { showHumanTouchDialog = false }
+        )
+    }
+
+    if (showDeveloperDialog) {
+        DeveloperSupportDialog(onDismiss = { showDeveloperDialog = false })
+    }
+}
+
+@Composable
+private fun HiddenBackgroundWebViewHost(
+    service: AutomationForegroundService,
+    activeTab: Int,
+    viewerVersion: Int,
+    modifier: Modifier = Modifier
+) {
+    val webViewManager = service.webViewManager
+    AndroidView(
+        modifier = modifier,
+        factory = { ctx ->
+            FrameLayout(ctx).apply {
+                isClickable = false
+                isFocusable = false
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+            }
+        },
+        update = { container ->
+            if (service.overlayActive.value) return@AndroidView
+            val main = webViewManager.mainWebView
+            val viewer = webViewManager.viewerWebView
+            if (main.parent !== container) {
+                (main.parent as? ViewGroup)?.removeView(main)
+                container.addView(
+                    main,
+                    FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
+                )
+            }
+            if (viewer.parent !== container) {
+                (viewer.parent as? ViewGroup)?.removeView(viewer)
+                container.addView(
+                    viewer,
+                    FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
+                )
+            }
+            webViewManager.syncActiveTabPresentation(container)
+            @Suppress("UNUSED_EXPRESSION")
+            activeTab
+            @Suppress("UNUSED_EXPRESSION")
+            viewerVersion
+        }
+    )
+}

@@ -1,0 +1,670 @@
+package com.example.subscription
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
+import android.util.Base64
+import com.example.config.AppConfig
+import com.example.config.FirebaseBootstrap
+import com.example.data.OperationType
+import com.example.data.handleFirestoreError
+import com.example.security.DeviceSecurityHelper
+import com.google.firebase.Timestamp
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.firestore.DocumentSnapshot
+import com.google.firebase.firestore.FieldValue
+import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.MetadataChanges
+import com.google.firebase.firestore.SetOptions
+import com.google.firebase.firestore.Source
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.tasks.await
+import java.io.ByteArrayOutputStream
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
+import java.util.UUID
+
+class SubscriptionRepository(
+    private val context: Context,
+    private val db: FirebaseFirestore? = FirebaseBootstrap.firestore(context),
+    private val auth: FirebaseAuth? = FirebaseBootstrap.auth(context)
+) {
+    companion object {
+        private val APPROVED_STATUSES = setOf(
+            "approved", "accepted", "active", "verified", "completed", "success"
+        )
+        private val PACKAGE_COLLECTIONS = listOf(
+            "packages", "plans", "subscription_packages", "app_packages", "app_config", "settings"
+        )
+    }
+
+    private fun requireUid(): String =
+        auth?.currentUser?.uid ?: throw IllegalStateException("User must be signed in.")
+
+    fun hardwareDeviceId(): String = DeviceSecurityHelper.getHardwareDeviceId(context)
+
+    suspend fun checkDeviceTrialClaimed(deviceId: String): Boolean {
+        val firestore = db ?: return false
+        return try {
+            val doc = firestore.collection("trial_devices").document(deviceId).get(Source.SERVER).await()
+            doc.exists()
+        } catch (_: Exception) {
+            try {
+                firestore.collection("trial_devices").document(deviceId).get().await().exists()
+            } catch (_: Exception) {
+                false
+            }
+        }
+    }
+
+    suspend fun measureServerTimeOffsetMs(uid: String): Long {
+        val firestore = db ?: return 0L
+        return try {
+            val pingRef = firestore.collection("users")
+                .document(uid)
+                .collection("meta")
+                .document("time")
+            val before = System.currentTimeMillis()
+            pingRef.set(
+                mapOf("serverPing" to FieldValue.serverTimestamp()),
+                SetOptions.merge()
+            ).await()
+            val snap = pingRef.get(Source.SERVER).await()
+            val after = System.currentTimeMillis()
+            val serverMs = snap.getTimestamp("serverPing")?.toDate()?.time ?: return 0L
+            val localMid = (before + after) / 2L
+            serverMs - localMid
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            0L
+        }
+    }
+
+    fun observeUserDocument(uid: String): Flow<DocumentSnapshot?> = callbackFlow {
+        val firestore = db
+        if (firestore == null) {
+            trySend(null)
+            awaitClose { }
+            return@callbackFlow
+        }
+        val ref = firestore.collection("users").document(uid)
+        val reg = ref.addSnapshotListener(MetadataChanges.INCLUDE) { snap, err ->
+            if (err != null) {
+                handleFirestoreError(err, OperationType.GET, ref.path)
+                return@addSnapshotListener
+            }
+            trySend(snap)
+        }
+        awaitClose { reg.remove() }
+    }
+
+    fun observePackages(): Flow<Pair<List<SubscriptionPackage>, String>> = callbackFlow {
+        val firestore = db
+        if (firestore == null) {
+            trySend(SubscriptionPackage.FALLBACK_PACKAGES to "Default plans active (offline)")
+            awaitClose { }
+            return@callbackFlow
+        }
+        val reg = firestore.collection("packages")
+            .addSnapshotListener(MetadataChanges.INCLUDE) { snapshot, err ->
+                if (err != null) {
+                    handleFirestoreError(err, OperationType.LIST, "packages")
+                    trySend(
+                        SubscriptionPackage.FALLBACK_PACKAGES to
+                            "Default plans active (${err.code.name})"
+                    )
+                    return@addSnapshotListener
+                }
+                val parsed = parsePackageDocs(snapshot?.documents.orEmpty())
+                val sourceTag = if (snapshot?.metadata?.isFromCache == true) "cache" else "server"
+                trySend(parsed to "packages ($sourceTag): ${parsed.size} active")
+            }
+        awaitClose { reg.remove() }
+    }
+
+    suspend fun fetchPackagesFromServerWithFallbacks(): Pair<List<SubscriptionPackage>, String> {
+        val firestore = db ?: return SubscriptionPackage.FALLBACK_PACKAGES to "Default plans active (offline)"
+        var lastErrorCode: String? = null
+        for (colName in PACKAGE_COLLECTIONS) {
+            try {
+                val snap = firestore.collection(colName).get(Source.SERVER).await()
+                val direct = parsePackageDocs(snap.documents)
+                if (direct.isNotEmpty()) {
+                    return direct to "$colName (server): ${direct.size} active"
+                }
+                if (colName == "app_config" || colName == "settings") {
+                    for (doc in snap.documents) {
+                        val nested = parseNestedPackages(doc)
+                        if (nested.isNotEmpty()) {
+                            return nested to "$colName/${doc.id} (server): ${nested.size} active"
+                        }
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                lastErrorCode = e.localizedMessage
+            }
+        }
+        val diag = if (lastErrorCode != null) {
+            "Default plans active (Firestore fallback)"
+        } else {
+            "Default plans active (ready)"
+        }
+        return SubscriptionPackage.FALLBACK_PACKAGES to diag
+    }
+
+    fun observePaymentRequests(uid: String): Flow<List<PaymentRequestRecord>> = callbackFlow {
+        val firestore = db
+        if (firestore == null) {
+            trySend(emptyList())
+            awaitClose { }
+            return@callbackFlow
+        }
+        val reg = firestore.collection("payment_requests")
+            .whereEqualTo("uid", uid)
+            .addSnapshotListener(MetadataChanges.INCLUDE) { snap, err ->
+                if (err != null) {
+                    handleFirestoreError(err, OperationType.LIST, "payment_requests")
+                    return@addSnapshotListener
+                }
+                val list = snap?.documents.orEmpty().mapNotNull { parsePaymentRequest(it) }
+                    .sortedByDescending { it.createdAtMs }
+                trySend(list)
+            }
+        awaitClose { reg.remove() }
+    }
+
+    suspend fun fetchFallbackPaymentRequests(uid: String, email: String?): List<PaymentRequestRecord> {
+        val firestore = db ?: return emptyList()
+        val combined = linkedMapOf<String, PaymentRequestRecord>()
+        val queries = buildList {
+            add(firestore.collection("payment_requests").whereEqualTo("uid", uid))
+            add(firestore.collection("payment_requests").whereEqualTo("userId", uid))
+            if (!email.isNullOrBlank()) {
+                add(firestore.collection("payment_requests").whereEqualTo("userEmail", email))
+            }
+        }
+        for (q in queries) {
+            try {
+                val snap = q.get(Source.SERVER).await()
+                for (doc in snap.documents) {
+                    parsePaymentRequest(doc)?.let { combined[it.id] = it }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+            }
+        }
+        return combined.values.sortedByDescending { it.createdAtMs }
+    }
+
+    suspend fun selfHealApprovedPlan(
+        uid: String,
+        request: PaymentRequestRecord,
+        currentExpiresAtMs: Long
+    ): Result<Unit> {
+        if (request.status.lowercase() !in APPROVED_STATUSES) return Result.success(Unit)
+        val baseTime = maxOf(request.updatedAtMs, request.createdAtMs, System.currentTimeMillis())
+        val computedExpiry = request.explicitExpiresAtMs
+            ?: (baseTime + request.durationDays.coerceAtLeast(1) * 86_400_000L)
+        if (computedExpiry <= currentExpiresAtMs) return Result.success(Unit)
+
+        val firestore = db ?: return Result.failure(IllegalStateException("Firebase not initialized."))
+        val userRef = firestore.collection("users").document(uid)
+        val expiryTimestamp = Timestamp(Date(computedExpiry))
+        return try {
+            userRef.update(
+                mapOf(
+                    "planStatus" to "active",
+                    "planType" to "active",
+                    "activePackageName" to request.packageName.take(100),
+                    "planExpiresAt" to expiryTimestamp,
+                    "expiresAt" to expiryTimestamp,
+                    "approvedRequestId" to request.id,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, userRef.path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun activateFourHourTrial(serverOffsetMs: Long = 0L): Result<Long> {
+        val firestore = db ?: return Result.failure(IllegalStateException("Firebase not initialized."))
+        val uid = try {
+            requireUid()
+        } catch (e: Exception) {
+            return Result.failure(e)
+        }
+        val effectiveOffset = if (serverOffsetMs != 0L) serverOffsetMs else measureServerTimeOffsetMs(uid)
+        val deviceId = hardwareDeviceId()
+        val trialRef = firestore.collection("trial_devices").document(deviceId)
+        val userRef = firestore.collection("users").document(uid)
+        val email = auth?.currentUser?.email ?: ""
+        val displayName = auth?.currentUser?.displayName?.trim().orEmpty()
+
+        return try {
+            val expiresAtMs = firestore.runTransaction { tx ->
+                val existingTrial = tx.get(trialRef)
+                if (existingTrial.exists()) {
+                    throw IllegalStateException("This device has already used its 1-time free trial.")
+                }
+                val userSnap = tx.get(userRef)
+                if (userSnap.exists() && userSnap.getBoolean("hasUsedTrial") == true) {
+                    throw IllegalStateException("This account has already claimed its free trial.")
+                }
+
+                val computedExpiryMs = System.currentTimeMillis() + effectiveOffset + AppConfig.TRIAL_DURATION_MS
+                val expiryTs = Timestamp(Date(computedExpiryMs))
+
+                tx.set(
+                    trialRef,
+                    mapOf(
+                        "deviceId" to deviceId,
+                        "uid" to uid,
+                        "claimedAt" to FieldValue.serverTimestamp()
+                    )
+                )
+                if (userSnap.exists()) {
+                    tx.update(
+                        userRef,
+                        mapOf(
+                            "hasUsedTrial" to true,
+                            "planStatus" to "trial",
+                            "planType" to "trial",
+                            "activePackageName" to "4-Hour Free Trial",
+                            "planExpiresAt" to expiryTs,
+                            "expiresAt" to expiryTs,
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    )
+                } else {
+                    val token = "sess_${UUID.randomUUID().toString().replace("-", "").take(20)}"
+                    val createMap = buildMap<String, Any> {
+                        put("uid", uid)
+                        if (displayName.isNotEmpty()) put("displayName", displayName.take(100))
+                        put("email", email)
+                        put("boundDeviceId", deviceId)
+                        put("activeSessionToken", token)
+                        put("hasUsedTrial", true)
+                        put("planStatus", "trial")
+                        put("planType", "trial")
+                        put("activePackageName", "4-Hour Free Trial")
+                        put("planExpiresAt", expiryTs)
+                        put("expiresAt", expiryTs)
+                        put("createdAt", FieldValue.serverTimestamp())
+                        put("updatedAt", FieldValue.serverTimestamp())
+                    }
+                    tx.set(userRef, createMap)
+                }
+                computedExpiryMs
+            }.await()
+            Result.success(expiresAtMs)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, trialRef.path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun submitPaymentRequest(
+        pkg: SubscriptionPackage,
+        method: PaymentMethod,
+        senderInput: String,
+        trxIdInput: String,
+        screenshotUri: Uri?
+    ): Result<String> {
+        val firestore = db ?: return Result.failure(IllegalStateException("Firebase not initialized."))
+        val uid = try {
+            requireUid()
+        } catch (e: Exception) {
+            return Result.failure(e)
+        }
+        val email = auth?.currentUser?.email ?: "user@prsocial.app"
+        val cleanSender = senderInput.trim()
+        val rawTrx = trxIdInput.trim()
+        val sanitizedTrxId = rawTrx.replace(Regex("[^a-zA-Z0-9_\\-]"), "_")
+
+        if (cleanSender.length < 3) {
+            return Result.failure(IllegalArgumentException("Enter a valid sender number or Binance ID."))
+        }
+        if (sanitizedTrxId.length < 3) {
+            return Result.failure(IllegalArgumentException("Enter a valid Transaction / Order ID."))
+        }
+
+        val screenshotBase64: String? = if (method == PaymentMethod.BINANCE) {
+            if (screenshotUri == null) {
+                return Result.failure(IllegalArgumentException("Binance Pay requires a payment screenshot."))
+            }
+            compressUriToJpegBase64(screenshotUri)
+                ?: return Result.failure(IllegalStateException("Unable to compress payment screenshot under 150KB."))
+        } else {
+            screenshotUri?.let { compressUriToJpegBase64(it) }
+        }
+
+        val trxDocRef = firestore.collection("used_trx_ids").document(sanitizedTrxId)
+        val requestId = "pay_${UUID.randomUUID().toString().replace("-", "").take(18)}"
+        val reqRef = firestore.collection("payment_requests").document(requestId)
+        val deviceId = hardwareDeviceId()
+
+        return try {
+            val existingTrx = trxDocRef.get(Source.SERVER).await()
+            if (existingTrx.exists()) {
+                return Result.failure(IllegalStateException("This Transaction ID has already been submitted."))
+            }
+
+            val reqPayload = buildMap<String, Any> {
+                put("uid", uid)
+                put("userId", uid)
+                put("userEmail", email)
+                put("packageId", pkg.id)
+                put("packageName", pkg.name.take(100))
+                put("amountBdt", pkg.priceBdt)
+                put("durationDays", pkg.durationDays.coerceAtLeast(1))
+                put("method", method.id)
+                put("senderNumber", cleanSender.take(80))
+                if (method == PaymentMethod.BINANCE) {
+                    put("senderBinanceId", cleanSender.take(80))
+                }
+                put("trxId", rawTrx.take(80))
+                if (!screenshotBase64.isNullOrBlank()) {
+                    put("screenshotBase64", screenshotBase64)
+                }
+                put("status", "pending")
+                put("deviceId", deviceId)
+                put("createdAt", FieldValue.serverTimestamp())
+                put("updatedAt", FieldValue.serverTimestamp())
+            }
+
+            val batch = firestore.batch()
+            batch.set(
+                trxDocRef,
+                mapOf(
+                    "trxId" to sanitizedTrxId,
+                    "uid" to uid,
+                    "method" to method.id,
+                    "createdAt" to FieldValue.serverTimestamp()
+                )
+            )
+            batch.set(reqRef, reqPayload)
+            batch.commit().await()
+            Result.success(requestId)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, reqRef.path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun redeemActivationCode(
+        rawCode: String,
+        targetPackage: SubscriptionPackage,
+        serverOffsetMs: Long = 0L
+    ): Result<String> {
+        val firestore = db ?: return Result.failure(IllegalStateException("Firebase not initialized."))
+        val uid = try {
+            requireUid()
+        } catch (e: Exception) {
+            return Result.failure(e)
+        }
+        val cleanCode = rawCode.trim().replace(Regex("[^a-zA-Z0-9_\\-]"), "")
+        if (cleanCode.isBlank()) {
+            return Result.failure(IllegalArgumentException("Enter an activation code first."))
+        }
+
+        val effectiveOffset = if (serverOffsetMs != 0L) serverOffsetMs else measureServerTimeOffsetMs(uid)
+        val codeRef = firestore.collection("activation_codes").document(cleanCode)
+        val userRef = firestore.collection("users").document(uid)
+
+        return try {
+            val finalDays = firestore.runTransaction { tx ->
+                val codeSnap = tx.get(codeRef)
+                if (!codeSnap.exists()) {
+                    throw IllegalArgumentException("Invalid or unknown activation code.")
+                }
+
+                val isActive = codeSnap.getBoolean("active")
+                    ?: codeSnap.getBoolean("isActive")
+                    ?: false
+                val isUsed = codeSnap.getBoolean("isUsed") ?: false
+                val maxUses = (codeSnap.get("maxUses") as? Number)?.toLong()
+                val usedCount = (codeSnap.get("usedCount") as? Number)?.toLong() ?: 0L
+
+                if (!isActive || isUsed || (maxUses != null && maxUses > 0L && usedCount >= maxUses)) {
+                    throw IllegalStateException("This activation code is expired or already used.")
+                }
+
+                val targetScope = codeSnap.getString("targetPackage")?.trim().orEmpty()
+                if (targetScope.isNotEmpty() &&
+                    !targetScope.equals("any", ignoreCase = true) &&
+                    !targetScope.equals(targetPackage.id, ignoreCase = true) &&
+                    !targetScope.equals(targetPackage.packageType, ignoreCase = true) &&
+                    !targetScope.equals(targetPackage.name, ignoreCase = true)
+                ) {
+                    throw IllegalArgumentException("This code is not valid for ${targetPackage.name}.")
+                }
+
+                val codeDays = (codeSnap.get("durationDays") as? Number)?.toInt()
+                val days = if (targetScope.equals("any", ignoreCase = true)) {
+                    targetPackage.durationDays.coerceAtLeast(1)
+                } else {
+                    (codeDays ?: targetPackage.durationDays).coerceAtLeast(1)
+                }
+                val expiresAtMs = System.currentTimeMillis() + effectiveOffset + days * 86_400_000L
+                val expiryTs = Timestamp(Date(expiresAtMs))
+
+                val nextUsedCount = usedCount + 1L
+                val remainsActive = maxUses != null && maxUses > 0L && nextUsedCount < maxUses
+                val nowUsed = !remainsActive
+
+                tx.update(
+                    codeRef,
+                    mapOf(
+                        "usedCount" to nextUsedCount,
+                        "active" to remainsActive,
+                        "isActive" to remainsActive,
+                        "isUsed" to nowUsed,
+                        "usedByUid" to uid,
+                        "usedAt" to FieldValue.serverTimestamp()
+                    )
+                )
+                tx.update(
+                    userRef,
+                    mapOf(
+                        "planStatus" to "active",
+                        "planType" to "active",
+                        "activePackageName" to targetPackage.name.take(100),
+                        "planExpiresAt" to expiryTs,
+                        "expiresAt" to expiryTs,
+                        "redeemedCode" to cleanCode,
+                        "activatedByCode" to cleanCode,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                )
+                days
+            }.await()
+            Result.success("${targetPackage.name} activated for $finalDays days!")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, codeRef.path)
+            Result.failure(e)
+        }
+    }
+
+    private fun compressUriToJpegBase64(uri: Uri): String? {
+        return try {
+            val input = context.contentResolver.openInputStream(uri) ?: return null
+            val original = input.use { BitmapFactory.decodeStream(it) } ?: return null
+            val maxDim = 800
+            val scale = minOf(1.0f, maxDim.toFloat() / maxOf(original.width, original.height).coerceAtLeast(1))
+            val scaled = if (scale < 1.0f) {
+                Bitmap.createScaledBitmap(
+                    original,
+                    (original.width * scale).toInt().coerceAtLeast(1),
+                    (original.height * scale).toInt().coerceAtLeast(1),
+                    true
+                )
+            } else {
+                original
+            }
+
+            var quality = 65
+            var bytes: ByteArray
+            do {
+                val out = ByteArrayOutputStream()
+                scaled.compress(Bitmap.CompressFormat.JPEG, quality, out)
+                bytes = out.toByteArray()
+                quality -= 10
+            } while (bytes.size > AppConfig.MAX_SCREENSHOT_BYTES && quality >= 25)
+
+            if (scaled !== original) scaled.recycle()
+            original.recycle()
+
+            if (bytes.size > AppConfig.MAX_SCREENSHOT_BYTES) null
+            else Base64.encodeToString(bytes, Base64.NO_WRAP)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun parsePackageDocs(docs: List<DocumentSnapshot>): List<SubscriptionPackage> {
+        return docs.mapNotNull { doc ->
+            val data = doc.data ?: return@mapNotNull null
+            val activeFlag = (data["active"] as? Boolean)
+                ?: (data["isActive"] as? Boolean)
+                ?: (data["enabled"] as? Boolean)
+                ?: true
+            if (!activeFlag) return@mapNotNull null
+
+            val name = (data["name"] as? String)
+                ?: (data["title"] as? String)
+                ?: (data["packageName"] as? String)
+                ?: return@mapNotNull null
+            val desc = (data["description"] as? String)
+                ?: (data["details"] as? String)
+                ?: (data["subtitle"] as? String)
+                ?: "Full 24/7 PR Social Automation Access"
+            val price = ((data["price"] as? Number)
+                ?: (data["amount"] as? Number)
+                ?: (data["priceBdt"] as? Number)
+                ?: (data["bdt"] as? Number))?.toDouble() ?: return@mapNotNull null
+            val days = ((data["durationDays"] as? Number)
+                ?: (data["days"] as? Number)
+                ?: (data["validityDays"] as? Number))?.toInt() ?: 30
+            val pkgType = (data["packageType"] as? String) ?: ""
+
+            SubscriptionPackage(
+                id = doc.id,
+                packageType = pkgType,
+                name = name,
+                description = desc,
+                priceBdt = price,
+                durationDays = days.coerceAtLeast(1),
+                isActive = activeFlag
+            )
+        }.sortedBy { it.priceBdt }
+    }
+
+    private fun parseNestedPackages(doc: DocumentSnapshot): List<SubscriptionPackage> {
+        val rawList = doc.get("packages") as? List<*> ?: return emptyList()
+        return rawList.mapIndexedNotNull { idx, item ->
+            val map = item as? Map<*, *> ?: return@mapIndexedNotNull null
+            val activeFlag = (map["active"] as? Boolean)
+                ?: (map["isActive"] as? Boolean)
+                ?: true
+            if (!activeFlag) return@mapIndexedNotNull null
+            val name = (map["name"] as? String) ?: (map["title"] as? String) ?: return@mapIndexedNotNull null
+            val desc = (map["description"] as? String) ?: (map["details"] as? String) ?: "PR Social Plan"
+            val price = ((map["price"] as? Number)
+                ?: (map["amount"] as? Number)
+                ?: (map["priceBdt"] as? Number))?.toDouble() ?: return@mapIndexedNotNull null
+            val days = ((map["durationDays"] as? Number) ?: (map["days"] as? Number))?.toInt() ?: 30
+            val pkgType = (map["packageType"] as? String) ?: ""
+            SubscriptionPackage(
+                id = (map["id"] as? String) ?: "pkg_$idx",
+                packageType = pkgType,
+                name = name,
+                description = desc,
+                priceBdt = price,
+                durationDays = days.coerceAtLeast(1),
+                isActive = activeFlag
+            )
+        }.sortedBy { it.priceBdt }
+    }
+
+    private fun parsePaymentRequest(doc: DocumentSnapshot): PaymentRequestRecord? {
+        val data = doc.data ?: return null
+        val status = (data["status"] as? String)?.trim()?.lowercase() ?: "pending"
+        val pkgName = (data["packageName"] as? String) ?: "Subscription"
+        val amount = (data["amountBdt"] as? Number)?.toDouble()
+            ?: (data["amount"] as? Number)?.toDouble() ?: 0.0
+        val days = (data["durationDays"] as? Number)?.toInt() ?: 30
+        val method = (data["method"] as? String) ?: "bkash"
+        val trxId = (data["trxId"] as? String) ?: ""
+        val createdAtMs = parseFlexibleTimeMs(data["createdAt"]) ?: 0L
+        val updatedAtMs = parseFlexibleTimeMs(data["updatedAt"]) ?: createdAtMs
+        val explicitExpires = parseFlexibleTimeMs(data["planExpiresAt"])
+            ?: parseFlexibleTimeMs(data["expiresAt"])
+
+        return PaymentRequestRecord(
+            id = doc.id,
+            packageName = pkgName,
+            amountBdt = amount,
+            durationDays = days,
+            method = method,
+            trxId = trxId,
+            status = status,
+            createdAtMs = createdAtMs,
+            updatedAtMs = updatedAtMs,
+            explicitExpiresAtMs = explicitExpires
+        )
+    }
+
+    fun parseFlexibleTimeMs(raw: Any?): Long? {
+        return when (raw) {
+            is Timestamp -> raw.toDate().time
+            is Number -> {
+                val v = raw.toLong()
+                if (v in 1L..9_999_999_999L) v * 1000L else v
+            }
+            is String -> {
+                val trimmed = raw.trim()
+                trimmed.toLongOrNull()?.let { v ->
+                    return if (v in 1L..9_999_999_999L) v * 1000L else v
+                }
+                val patterns = listOf(
+                    "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",
+                    "yyyy-MM-dd'T'HH:mm:ss'Z'",
+                    "yyyy-MM-dd HH:mm:ss",
+                    "yyyy-MM-dd"
+                )
+                for (p in patterns) {
+                    try {
+                        val sdf = SimpleDateFormat(p, Locale.US).apply {
+                            timeZone = TimeZone.getTimeZone("UTC")
+                        }
+                        sdf.parse(trimmed)?.let { return it.time }
+                    } catch (_: Exception) {
+                    }
+                }
+                null
+            }
+            else -> null
+        }
+    }
+}
