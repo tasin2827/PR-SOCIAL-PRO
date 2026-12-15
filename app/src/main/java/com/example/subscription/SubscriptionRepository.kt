@@ -105,6 +105,92 @@ class SubscriptionRepository(
         awaitClose { reg.remove() }
     }
 
+    suspend fun fetchUserDocumentFromServer(uid: String): DocumentSnapshot? {
+        val firestore = db ?: return null
+        return try {
+            firestore.collection("users").document(uid).get(Source.SERVER).await()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun observePaymentSettings(): Flow<DynamicPaymentSettings> = callbackFlow {
+        val firestore = db
+        if (firestore == null) {
+            trySend(DynamicPaymentSettings())
+            awaitClose { }
+            return@callbackFlow
+        }
+        var primarySnap: DocumentSnapshot? = null
+        var fallbackSnap: DocumentSnapshot? = null
+
+        fun emitMerged() {
+            trySend(mergePaymentSettings(primarySnap, fallbackSnap))
+        }
+
+        val regPrimary = firestore.collection("app_config").document("payment_settings")
+            .addSnapshotListener(MetadataChanges.INCLUDE) { snap, _ ->
+                if (snap != null) {
+                    primarySnap = snap
+                    emitMerged()
+                }
+            }
+        val regFallback = firestore.collection("settings").document("payment")
+            .addSnapshotListener(MetadataChanges.INCLUDE) { snap, _ ->
+                if (snap != null) {
+                    fallbackSnap = snap
+                    emitMerged()
+                }
+            }
+        awaitClose {
+            regPrimary.remove()
+            regFallback.remove()
+        }
+    }
+
+    suspend fun fetchPaymentSettingsFromServer(): DynamicPaymentSettings {
+        val firestore = db ?: return DynamicPaymentSettings()
+        val primary = try {
+            firestore.collection("app_config").document("payment_settings").get(Source.SERVER).await()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+        val fallback = try {
+            firestore.collection("settings").document("payment").get(Source.SERVER).await()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+        return mergePaymentSettings(primary, fallback)
+    }
+
+    private fun mergePaymentSettings(
+        primary: DocumentSnapshot?,
+        fallback: DocumentSnapshot?
+    ): DynamicPaymentSettings {
+        fun pickString(vararg keys: String): String {
+            for (snap in listOfNotNull(primary, fallback)) {
+                if (!snap.exists()) continue
+                for (k in keys) {
+                    val v = snap.getString(k)?.trim()
+                    if (!v.isNullOrEmpty()) return v
+                }
+            }
+            return ""
+        }
+        return DynamicPaymentSettings(
+            nagadNumber = pickString("nagadNumber", "nagad", "nagadPersonal").ifBlank { AppConfig.NAGAD_NUMBER },
+            bkashNumber = pickString("bkashNumber", "bkash", "bkashPersonal").ifBlank { AppConfig.BKASH_NUMBER },
+            binanceId = pickString("binanceId", "binancePayId", "binance").ifBlank { AppConfig.BINANCE_PAY_ID },
+            paymentNote = pickString("paymentNote", "note", "instructions")
+        )
+    }
+
     fun observePackages(): Flow<Pair<List<SubscriptionPackage>, String>> = callbackFlow {
         val firestore = db
         if (firestore == null) {
@@ -616,6 +702,9 @@ class SubscriptionRepository(
         val days = (data["durationDays"] as? Number)?.toInt() ?: 30
         val method = (data["method"] as? String) ?: "bkash"
         val trxId = (data["trxId"] as? String) ?: ""
+        val rejectReason = ((data["rejectReason"] as? String)
+            ?: (data["rejectionReason"] as? String)
+            ?: (data["reason"] as? String))?.trim().orEmpty()
         val createdAtMs = parseFlexibleTimeMs(data["createdAt"]) ?: 0L
         val updatedAtMs = parseFlexibleTimeMs(data["updatedAt"]) ?: createdAtMs
         val explicitExpires = parseFlexibleTimeMs(data["planExpiresAt"])
@@ -629,6 +718,7 @@ class SubscriptionRepository(
             method = method,
             trxId = trxId,
             status = status,
+            rejectReason = rejectReason,
             createdAtMs = createdAtMs,
             updatedAtMs = updatedAtMs,
             explicitExpiresAtMs = explicitExpires

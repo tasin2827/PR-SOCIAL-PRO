@@ -509,8 +509,8 @@ class PrSocialEngine(
             if (current.modalState == "start_ready") {
                 if (justCompletedTask) {
                     if (isFastMode()) {
-                        val preStartWaitMs = Random.nextLong(1950L, 2151L)
-                        updateStep("Fast Mode: Next Start in 2s (${current.modalUsername})...")
+                        val preStartWaitMs = Random.nextLong(1850L, 2251L)
+                        updateStep("Fast Mode: Next Start in ~2s (${current.modalUsername})...")
                         lastActivityMs = System.currentTimeMillis()
                         delay(preStartWaitMs)
                     } else {
@@ -710,7 +710,7 @@ class PrSocialEngine(
                 }
 
                 val postFollowWaitMs = if (isFastMode()) {
-                    Random.nextLong(3900L, 4201L)
+                    Random.nextLong(3900L, 4301L)
                 } else {
                     val baseFollowDwellMs = Random.nextLong(4800L, 6801L)
                     val speedFollowMs = prefsRepo.settings.value.speed.nextFollowDelayMs()
@@ -724,15 +724,14 @@ class PrSocialEngine(
                     statsRepo.appendLog("Follow tap sent for $handle -> dwelling ${postFollowWaitMs}ms")
                 }
 
-                // Natural Instagram profile glance (~50% of tasks) during dwell window (skipped in Fast mode)
-                if (!isFastMode() && Random.nextBoolean()) {
-                    delay(Random.nextLong(900L, 1500L))
+                // ~40% of tasks: small natural thumb swipe down (110-190px) INSIDE the 4s wait (0 extra seconds!)
+                if (Random.nextFloat() < 0.40f) {
+                    delay(Random.nextLong(700L, 1250L))
                     if (scope.isActive && _state.value.status == EngineStatus.RUNNING) {
                         webViewManager.performHumanSwipe(
                             webViewManager.viewerWebView,
-                            Random.nextInt(120, 241).toFloat()
+                            Random.nextInt(110, 191).toFloat()
                         )
-                        delay(Random.nextLong(1200L, 2201L))
                     }
                 }
 
@@ -796,7 +795,7 @@ class PrSocialEngine(
         }
 
         // Pre-Check my follow transition pause after returning to Tab 1
-        delay(if (isFastMode()) Random.nextLong(850L, 1101L) else Random.nextLong(1500L, 2601L))
+        delay(if (isFastMode()) Random.nextLong(850L, 1251L) else Random.nextLong(1500L, 2601L))
 
         // STATE 5: Tap Check my follow ONCE -> wait -> tap Next task
         updateStep("State 5: Tapping Check my follow...")
@@ -841,18 +840,16 @@ class PrSocialEngine(
             return
         }
 
-        if (!isFastMode()) {
-            if (sessionFollowsForCoffeeBreak >= 20) {
-                completedBurstCount = 0
-                performExtendedSafeBreak()
-                if (_state.value.status != EngineStatus.RUNNING) return
-            } else if (completedBurstCount >= 5) {
-                performHumanBurstRest()
-                if (_state.value.status != EngineStatus.RUNNING) return
-            }
-        } else {
-            if (sessionFollowsForCoffeeBreak >= 20) sessionFollowsForCoffeeBreak = 0
-            if (completedBurstCount >= 5) completedBurstCount = 0
+        if (!isFastMode() && sessionFollowsForCoffeeBreak >= 20) {
+            completedBurstCount = 0
+            performExtendedSafeBreak()
+            if (_state.value.status != EngineStatus.RUNNING) return
+        } else if (completedBurstCount >= 5) {
+            performHumanBurstRest()
+            if (_state.value.status != EngineStatus.RUNNING) return
+        }
+        if (isFastMode() && sessionFollowsForCoffeeBreak >= 20) {
+            sessionFollowsForCoffeeBreak = 0
         }
 
         if (reviewInfo?.modalState == "on_review") {
@@ -886,10 +883,12 @@ class PrSocialEngine(
             PrSocialJsScripts.FIND_INSTAGRAM_CATEGORY_COORDS
         )
         val json = raw?.let { runCatching { JSONObject(it) }.getOrNull() }
-        val matchedIndex = json?.optInt("matchedIndex", -1) ?: -1
-        val totalPills = json?.optInt("totalPills", 0) ?: 0
-
-        if (json?.optBoolean("found", false) == true) {
+        if (json?.optBoolean("alreadySelected", false) == true) {
+            revealTasksIfNeeded()
+            return
+        }
+        val score = json?.optInt("score", -1) ?: -1
+        if (json?.optBoolean("found", false) == true && score >= 35) {
             val cx = json.optDouble("x", 0.0).toFloat()
             val cy = json.optDouble("y", 0.0).toFloat()
             val w = json.optDouble("width", 0.0).toFloat()
@@ -913,32 +912,17 @@ class PrSocialEngine(
             }
             if (selectedPrimary) {
                 revealTasksIfNeeded()
-                return
             }
+            return
         }
 
-        // Verification fallback: cycle remaining category pills until "Instagram" header appears
-        if (totalPills > 0) {
-            for (idx in 0 until totalPills) {
-                if (idx == matchedIndex) continue
-                if (!scope.isActive || _state.value.status != EngineStatus.RUNNING) return
-                updateStep("State 1: Verifying Instagram filter (${idx + 1}/$totalPills)...")
-                val tapped = tapElementViaJsCoords(
-                    webViewManager.mainWebView,
-                    PrSocialJsScripts.findCategoryPillAtScript(idx)
-                )
-                if (!tapped) continue
-                delay(postClickDelayMs())
-                val matched = pollUntil(1600L, 200L) {
-                    inspectMain()?.isInstagramSelected == true
-                }
-                if (matched) {
-                    statsRepo.appendLog("Verified Instagram category pill at slot ${idx + 1}")
-                    revealTasksIfNeeded()
-                    return
-                }
-            }
-        }
+        // Strict rule: NEVER blind-cycle fallback pills if score < 35; scroll/wait cleanly and log
+        statsRepo.appendLog("[PR WARN] Instagram pill not matched yet (score=$score)")
+        webViewManager.performHumanSwipe(
+            webViewManager.mainWebView,
+            -Random.nextInt(120, 180).toFloat()
+        )
+        delay(Random.nextLong(850L, 1251L))
     }
 
     private suspend fun revealTasksIfNeeded() {
@@ -1071,9 +1055,9 @@ class PrSocialEngine(
 
     private suspend fun performHumanBurstRest() {
         completedBurstCount = 0
-        val restSec = Random.nextInt(18, 27)
+        val restSec = Random.nextInt(13, 18) // 13s–17s varied human rest every 5 tasks
         statsRepo.appendLog("5 tasks completed -> taking ${restSec}s Human Rest")
-        val swipeAtSec = Random.nextInt(5, (restSec - 3).coerceAtLeast(6))
+        val swipeAtSec = Random.nextInt(4, (restSec - 2).coerceAtLeast(5))
         for (sec in restSec downTo 1) {
             if (!scope.isActive || _state.value.status != EngineStatus.RUNNING) return
             lastActivityMs = System.currentTimeMillis()
@@ -1081,7 +1065,7 @@ class PrSocialEngine(
             if (sec == swipeAtSec) {
                 webViewManager.performHumanSwipe(
                     webViewManager.mainWebView,
-                    Random.nextInt(90, 180).toFloat()
+                    Random.nextInt(90, 175).toFloat()
                 )
             }
             delay(1000L)
@@ -1121,15 +1105,55 @@ class PrSocialEngine(
     }
 
     private suspend fun tryAdvancePaginationNext(): Boolean {
-        val tapped = tapElementViaJsCoords(
+        val raw = webViewManager.evaluateJs(
             webViewManager.mainWebView,
             PrSocialJsScripts.FIND_PAGINATION_NEXT_COORDS
-        )
-        if (!tapped) return false
+        ) ?: return false
+        val json = runCatching { JSONObject(raw) }.getOrNull() ?: return false
+        if (!json.optBoolean("found", false)) return false
+        if (json.optBoolean("scrolled", false) && prefsRepo.settings.value.humanTouchEnabled) {
+            webViewManager.performHumanSwipe(
+                webViewManager.mainWebView,
+                Random.nextInt(110, 180).toFloat()
+            )
+            val reRaw = webViewManager.evaluateJs(
+                webViewManager.mainWebView,
+                PrSocialJsScripts.FIND_PAGINATION_NEXT_COORDS
+            ) ?: raw
+            val reJson = runCatching { JSONObject(reRaw) }.getOrNull() ?: json
+            val rx = reJson.optDouble("x", 0.0).toFloat()
+            val ry = reJson.optDouble("y", 0.0).toFloat()
+            if (reJson.optBoolean("found", false) && rx > 0f && ry > 0f) {
+                webViewManager.dispatchNativeTap(
+                    webView = webViewManager.mainWebView,
+                    cssX = rx,
+                    cssY = ry,
+                    innerWidth = reJson.optDouble("innerWidth", 0.0).toFloat(),
+                    innerHeight = reJson.optDouble("innerHeight", 0.0).toFloat(),
+                    elementWidth = reJson.optDouble("width", 0.0).toFloat(),
+                    elementHeight = reJson.optDouble("height", 0.0).toFloat()
+                )
+            } else {
+                return false
+            }
+        } else {
+            val x = json.optDouble("x", 0.0).toFloat()
+            val y = json.optDouble("y", 0.0).toFloat()
+            if (x <= 0f || y <= 0f) return false
+            webViewManager.dispatchNativeTap(
+                webView = webViewManager.mainWebView,
+                cssX = x,
+                cssY = y,
+                innerWidth = json.optDouble("innerWidth", 0.0).toFloat(),
+                innerHeight = json.optDouble("innerHeight", 0.0).toFloat(),
+                elementWidth = json.optDouble("width", 0.0).toFloat(),
+                elementHeight = json.optDouble("height", 0.0).toFloat()
+            )
+        }
         updateStep("Loading next page of tasks (>)...")
         statsRepo.appendLog("Tapped pagination '>' -> loading next page")
         lastActivityMs = System.currentTimeMillis()
-        delay(if (isFastMode()) Random.nextLong(850L, 1101L) else Random.nextLong(900L, 1201L))
+        delay(postClickDelayMs())
         return true
     }
 
@@ -1311,10 +1335,10 @@ class PrSocialEngine(
 
     private fun postClickDelayMs(): Long {
         if (isFastMode()) {
-            return Random.nextLong(850L, 1101L)
+            return Random.nextLong(850L, 1251L)
         }
         val base = when (prefsRepo.settings.value.speed) {
-            AutomationSpeed.FAST -> Random.nextLong(850L, 1101L)
+            AutomationSpeed.FAST -> Random.nextLong(850L, 1251L)
             AutomationSpeed.NORMAL -> Random.nextLong(1800L, 3201L)
             AutomationSpeed.SAFE -> Random.nextLong(2200L, 3801L)
         }
@@ -1324,7 +1348,7 @@ class PrSocialEngine(
 
     private fun allTakenRetryDelayMs(): Long {
         return if (isFastMode()) {
-            Random.nextLong(850L, 1101L)
+            Random.nextLong(850L, 1251L)
         } else {
             Random.nextLong(2200L, 3401L)
         }

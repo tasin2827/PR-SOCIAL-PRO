@@ -8,8 +8,10 @@ import com.example.security.DeviceSecurityHelper
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.auth.UserProfileChangeRequest
+import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.MetadataChanges
 import com.google.firebase.firestore.Source
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.awaitClose
@@ -17,6 +19,18 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.tasks.await
 import java.util.UUID
+
+data class UserSecurityStatus(
+    val isBlocked: Boolean = false,
+    val banReason: String = "",
+    val isPlanRevoked: Boolean = false,
+    val boundDeviceId: String = "",
+    val fromServer: Boolean = false
+)
+
+class AccountBlockedException(message: String) : IllegalStateException(message)
+
+class DeviceMismatchException(message: String) : IllegalStateException(message)
 
 class AuthRepository(
     private val context: Context,
@@ -41,6 +55,52 @@ class AuthRepository(
     }
 
     fun currentUser(): FirebaseUser? = auth?.currentUser
+
+    fun observeUserSecurityStatus(uid: String): Flow<UserSecurityStatus> = callbackFlow {
+        val firestore = db
+        if (firestore == null || uid.isBlank()) {
+            trySend(UserSecurityStatus())
+            awaitClose { }
+            return@callbackFlow
+        }
+        val ref = firestore.collection("users").document(uid)
+        val reg = ref.addSnapshotListener(MetadataChanges.INCLUDE) { snap, err ->
+            if (err != null || snap == null || !snap.exists()) {
+                return@addSnapshotListener
+            }
+            trySend(parseSecurityStatus(snap))
+        }
+        awaitClose { reg.remove() }
+    }
+
+    suspend fun fetchServerSecurityStatus(uid: String): UserSecurityStatus? {
+        val firestore = db ?: return null
+        if (uid.isBlank()) return null
+        return try {
+            val snap = firestore.collection("users").document(uid).get(Source.SERVER).await()
+            if (!snap.exists()) null else parseSecurityStatus(snap)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun parseSecurityStatus(snap: DocumentSnapshot): UserSecurityStatus {
+        val isBlocked = (snap.getBoolean("isBlocked") == true) || (snap.getBoolean("banned") == true)
+        val banReason = snap.getString("banReason")?.trim().orEmpty()
+        val status = (snap.getString("planStatus") ?: snap.getString("planType"))?.lowercase().orEmpty()
+        val hasExpiry = snap.get("planExpiresAt") != null || snap.get("expiresAt") != null
+        val isPlanRevoked = !snap.metadata.isFromCache && !hasExpiry && status in setOf("none", "revoked", "free")
+        val boundDeviceId = snap.getString("boundDeviceId").orEmpty()
+        return UserSecurityStatus(
+            isBlocked = isBlocked,
+            banReason = banReason,
+            isPlanRevoked = isPlanRevoked,
+            boundDeviceId = boundDeviceId,
+            fromServer = !snap.metadata.isFromCache
+        )
+    }
 
     suspend fun login(email: String, password: String): Result<FirebaseUser> {
         val firebaseAuth = auth ?: return Result.failure(IllegalStateException(missingFirebaseMessage))
@@ -144,7 +204,11 @@ class AuthRepository(
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
-        } catch (e: Exception) {
+        } catch (e: AccountBlockedException) {
+            Result.failure(e)
+        } catch (e: DeviceMismatchException) {
+            Result.failure(e)
+        } catch (_: Exception) {
             // If offline or temporary Firestore error, allow user to proceed instead of kicking them out
             Result.success(Unit)
         }
@@ -169,22 +233,34 @@ class AuthRepository(
             return
         }
 
+        val isBlocked = (snap.getBoolean("isBlocked") == true) || (snap.getBoolean("banned") == true)
+        if (isBlocked) {
+            val reason = snap.getString("banReason")?.trim().orEmpty()
+            auth?.signOut()
+            throw AccountBlockedException(
+                if (reason.isNotBlank()) "Account Suspended by Admin: $reason"
+                else "Account Suspended by Admin. Contact Developer Support."
+            )
+        }
+
         val boundDeviceId = snap.getString("boundDeviceId").orEmpty()
         if (boundDeviceId.isNotBlank() && boundDeviceId != hardwareId) {
             auth?.signOut()
-            throw IllegalStateException(
+            throw DeviceMismatchException(
                 "Device Lock Active: This account is permanently bound to another phone."
             )
         }
 
         val newToken = "sess_${UUID.randomUUID().toString().replace("-", "").take(20)}"
+        val updates = buildMap<String, Any> {
+            if (boundDeviceId.isBlank()) {
+                put("boundDeviceId", hardwareId)
+            }
+            put("activeSessionToken", newToken)
+            put("updatedAt", FieldValue.serverTimestamp())
+        }
         try {
-            docRef.update(
-                mapOf(
-                    "activeSessionToken" to newToken,
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
+            docRef.update(updates).await()
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.UPDATE, docRef.path)
             throw e

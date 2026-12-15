@@ -61,6 +61,19 @@ enum class PaymentMethod(val id: String, val displayName: String, val accountLab
     BINANCE("binance", "Binance Pay", "Binance Pay ID", AppConfig.BINANCE_PAY_ID)
 }
 
+data class DynamicPaymentSettings(
+    val nagadNumber: String = AppConfig.NAGAD_NUMBER,
+    val bkashNumber: String = AppConfig.BKASH_NUMBER,
+    val binanceId: String = AppConfig.BINANCE_PAY_ID,
+    val paymentNote: String = ""
+) {
+    fun numberFor(method: PaymentMethod): String = when (method) {
+        PaymentMethod.NAGAD -> nagadNumber.ifBlank { AppConfig.NAGAD_NUMBER }
+        PaymentMethod.BKASH -> bkashNumber.ifBlank { AppConfig.BKASH_NUMBER }
+        PaymentMethod.BINANCE -> binanceId.ifBlank { AppConfig.BINANCE_PAY_ID }
+    }
+}
+
 data class PaymentRequestRecord(
     val id: String,
     val packageName: String,
@@ -69,6 +82,7 @@ data class PaymentRequestRecord(
     val method: String,
     val trxId: String,
     val status: String,
+    val rejectReason: String = "",
     val createdAtMs: Long,
     val updatedAtMs: Long,
     val explicitExpiresAtMs: Long? = null
@@ -85,6 +99,7 @@ data class SubscriptionState(
     val serverTimeOffsetMs: Long = 0L,
     val packages: List<SubscriptionPackage> = SubscriptionPackage.FALLBACK_PACKAGES,
     val paymentRequests: List<PaymentRequestRecord> = emptyList(),
+    val paymentSettings: DynamicPaymentSettings = DynamicPaymentSettings(),
     val syncDiagnostic: String = "Default plans active • Syncing...",
     val isLoadingPackages: Boolean = false
 )

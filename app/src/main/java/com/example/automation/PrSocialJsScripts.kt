@@ -392,6 +392,30 @@ object PrSocialJsScripts {
     """.trimIndent()
 
     private const val CATEGORY_STRIP_HELPER_JS = """
+        function isInstagramHeaderCurrentlyActive() {
+            var bodyText = (document.body && document.body.innerText) ? document.body.innerText : '';
+            if (/Instagram[\s\r\n]+\d+\s+tasks?\s*•\s*@/i.test(bodyText)) {
+                return true;
+            }
+            var hasIg = false;
+            var hasOther = false;
+            var headings = document.querySelectorAll('h1, h2, h3, div, span, p');
+            for (var h = 0; h < headings.length; h++) {
+                var hEl = headings[h];
+                if (!isElVisible(hEl)) continue;
+                var hr = hEl.getBoundingClientRect();
+                if (hr.top < 110 || hr.top > 760) continue;
+                var ht = (hEl.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                if (ht === 'instagram' || /^instagram\s+\d+\s+tasks?/.test(ht)) {
+                    hasIg = true;
+                } else if (/^(tiktok|youtube|telegram|twitter|x|facebook|vk|threads)(\s+\d+\s+tasks?)?$/.test(ht) ||
+                           /^(tiktok|youtube|telegram|twitter|facebook|vk|threads)\s+\d+\s+tasks?\s*•/.test(ht)) {
+                    hasOther = true;
+                }
+            }
+            return hasIg && !hasOther;
+        }
+
         function collectCategoryNetworkPills() {
             var candidates = document.querySelectorAll('button, a, [role="button"], div, span');
             var allPill = null;
@@ -415,7 +439,8 @@ object PrSocialJsScripts {
             if (allPill) {
                 var allRect = allPill.getBoundingClientRect();
                 var rowParent = allPill.parentElement;
-                if (rowParent && rowParent.children.length < 2 && rowParent.parentElement) {
+                for (var up = 0; up < 3 && rowParent && rowParent !== document.body; up++) {
+                    if (rowParent.children.length >= 3) break;
                     rowParent = rowParent.parentElement;
                 }
                 if (rowParent) {
@@ -423,9 +448,12 @@ object PrSocialJsScripts {
                         var sib = rowParent.children[s];
                         if (!isElVisible(sib)) continue;
                         var sr = sib.getBoundingClientRect();
-                        if (sr.width < 30 || sr.height < 28 || sr.left <= allRect.right - 8 || Math.abs(sr.top - allRect.top) >= 48) continue;
+                        if (sr.width < 30 || sr.height < 28 || sr.left <= allRect.right - 4 || Math.abs(sr.top - allRect.top) >= 56) continue;
                         var stxt = (sib.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
-                        if (/^all\b/.test(stxt) || /^\+\s*\d+/.test(stxt) || stxt === '...' || stxt === '•••') continue;
+                        if (/^all\b/.test(stxt) || stxt.indexOf('+') === 0 || /^\+\s*\d+/.test(stxt) ||
+                            stxt.indexOf('...') !== -1 || stxt.indexOf('•••') !== -1) {
+                            continue;
+                        }
                         pills.push({ el: sib, rect: sr });
                     }
                     pills.sort(function(a, b) { return a.rect.left - b.rect.left; });
@@ -435,8 +463,13 @@ object PrSocialJsScripts {
         }
 
         function scoreInstagramPill(el) {
-            if (!el) return -999;
-            var score = 0;
+            if (!el) return -100;
+            var txtLower = (el.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
+            if (/^all\b/.test(txtLower) || txtLower.indexOf('+') === 0 || /^\+\s*\d+/.test(txtLower) ||
+                txtLower.indexOf('...') !== -1 || txtLower.indexOf('•••') !== -1) {
+                return -100;
+            }
+
             var attrChunks = [];
             var nodes = [el];
             var desc = el.querySelectorAll('*');
@@ -450,8 +483,8 @@ object PrSocialJsScripts {
                     for (var a = 0; a < attrs.length; a++) {
                         var aname = (attrs[a].name || '').toLowerCase();
                         var aval = (attrs[a].value || '').toLowerCase();
-                        if (aname === 'aria-label' || aname === 'title' || aname === 'href' || aname === 'alt' ||
-                            aname === 'src' || aname === 'id' || aname.indexOf('data-') === 0) {
+                        if (aname === 'aria-label' || aname === 'title' || aname === 'href' ||
+                            aname === 'alt' || aname === 'src' || aname === 'id' || aname.indexOf('data-') === 0) {
                             attrChunks.push(aval);
                         }
                     }
@@ -459,133 +492,141 @@ object PrSocialJsScripts {
             }
             var attrBlob = attrChunks.join(' ');
             var htmlLower = (el.innerHTML || '').toLowerCase();
-            if (attrBlob.indexOf('instagram') !== -1 || htmlLower.indexOf('instagram') !== -1) {
-                score += 120;
+
+            // Strict disqualification of competing networks / blue Telegram / red YouTube / overflow pills
+            if (attrBlob.indexOf('telegram') !== -1 || attrBlob.indexOf('tiktok') !== -1 ||
+                attrBlob.indexOf('youtube') !== -1 || /\bvk\b/.test(attrBlob) ||
+                attrBlob.indexOf('twitter') !== -1 || attrBlob.indexOf('facebook') !== -1 ||
+                attrBlob.indexOf('threads') !== -1) {
+                return -100;
             }
-            if (attrBlob.indexOf('tiktok') !== -1 || attrBlob.indexOf('youtube') !== -1 ||
-                attrBlob.indexOf('telegram') !== -1 || attrBlob.indexOf('twitter') !== -1 ||
-                attrBlob.indexOf('facebook') !== -1 || attrBlob.indexOf('threads') !== -1) {
-                score -= 120;
+            if (txtLower.indexOf('telegram') !== -1 || txtLower.indexOf('tiktok') !== -1 ||
+                txtLower.indexOf('youtube') !== -1 || /\bvk\b/.test(txtLower)) {
+                return -100;
             }
 
-            // Inspect inline <svg> brand palette & camera geometry
-            var igColors = ['f09433', 'e6683c', 'dc2743', 'cc2366', 'bc1888', 'fd5949', 'd6249f', 'e4405f', 'c13584', '833ab4', 'fcaf45', 'f56040', '405de6', '225, 48, 108', '214, 36, 159', '253, 89, 73', '240, 148, 51'];
-            var colorHits = 0;
+            var disqualifiedColors = [
+                '2aabee', '229ed9', '0088cc', '42, 171, 238', '34, 158, 217', '0, 136, 204',
+                'ff0000', '255, 0, 0'
+            ];
+            for (var oc = 0; oc < disqualifiedColors.length; oc++) {
+                if (htmlLower.indexOf(disqualifiedColors[oc]) !== -1) {
+                    return -100;
+                }
+            }
+
+            var score = 0;
+            if (attrBlob.indexOf('instagram') !== -1) {
+                score += 100;
+            }
+
+            // Warm sunset gradient stops or Instagram palette colors
+            var igColors = [
+                'f09433', 'e6683c', 'dc2743', 'cc2366', 'bc1888',
+                'fd5949', 'e1306c', '833ab4', 'd6249f', '225, 48, 108',
+                '240, 148, 51', '214, 36, 159', '253, 89, 73', '131, 58, 180'
+            ];
+            var hasIgColor = false;
             for (var c = 0; c < igColors.length; c++) {
-                if (htmlLower.indexOf(igColors[c]) !== -1) colorHits++;
-            }
-            if (colorHits >= 2) score += 75;
-            else if (colorHits === 1) score += 35;
-
-            var otherColors = ['2aabee', '229ed9', '0088cc', 'ff0000', '25f4ee', 'fe2c55', '1877f2'];
-            for (var oc = 0; oc < otherColors.length; oc++) {
-                if (htmlLower.indexOf(otherColors[oc]) !== -1) {
-                    score -= 45;
+                if (htmlLower.indexOf(igColors[c]) !== -1) {
+                    hasIgColor = true;
+                    break;
                 }
             }
 
             var svgs = el.querySelectorAll('svg');
+            var hasMultiStopWarmGradient = false;
+            var hasIgCameraGeometry = false;
             for (var sv = 0; sv < svgs.length; sv++) {
                 var svg = svgs[sv];
+                var grads = svg.querySelectorAll('linearGradient, radialGradient');
+                var stops = svg.querySelectorAll('stop');
+                if ((grads.length > 0 && stops.length >= 3) || stops.length >= 3) {
+                    hasMultiStopWarmGradient = true;
+                }
                 var rects = svg.querySelectorAll('rect');
                 var circles = svg.querySelectorAll('circle');
-                var stops = svg.querySelectorAll('stop');
-                var polygons = svg.querySelectorAll('polygon');
                 var hasRoundedRect = false;
                 for (var r = 0; r < rects.length; r++) {
                     var rx = parseFloat(rects[r].getAttribute('rx') || '0');
                     var ry = parseFloat(rects[r].getAttribute('ry') || '0');
                     if (rx > 0 || ry > 0 || rects.length > 0) hasRoundedRect = true;
                 }
-                if (hasRoundedRect && circles.length >= 1) score += 65;
-                else if (circles.length >= 2) score += 40;
-                if (stops.length >= 3) score += 45;
-                if (polygons.length > 0 && circles.length === 0) score -= 30;
+                if (hasRoundedRect && circles.length >= 1) {
+                    hasIgCameraGeometry = true;
+                }
             }
+
+            if (hasMultiStopWarmGradient || hasIgColor) {
+                score += 60;
+            }
+            if (hasIgCameraGeometry) {
+                score += 35;
+            }
+
             return score;
         }
     """
 
-    // Target 2: Identify Instagram category pill strictly by logo/SVG/attributes (NEVER slot position)
+    // Target 2: Identify Instagram category pill strictly by logo/SVG/attributes (NEVER slot position, NEVER blind-cycle)
     val FIND_INSTAGRAM_CATEGORY_COORDS = """
         (function() {
             $VISIBILITY_HELPER_JS
             $CATEGORY_STRIP_HELPER_JS
+            if (isInstagramHeaderCurrentlyActive()) {
+                return JSON.stringify({
+                    found: false,
+                    alreadySelected: true,
+                    scrolled: false,
+                    matchedIndex: -1,
+                    totalPills: 0,
+                    score: 100,
+                    x: 0,
+                    y: 0,
+                    width: 0,
+                    height: 0,
+                    innerWidth: window.innerWidth,
+                    innerHeight: window.innerHeight
+                });
+            }
             var pills = collectCategoryNetworkPills();
-            if (pills.length > 0) {
-                var bestIdx = -1;
-                var bestScore = -9999;
-                for (var i = 0; i < pills.length; i++) {
-                    var sc = scoreInstagramPill(pills[i].el);
-                    if (sc > bestScore) {
-                        bestScore = sc;
-                        bestIdx = i;
-                    }
-                }
-                if (bestIdx >= 0) {
-                    var target = pills[bestIdx].rect;
-                    return JSON.stringify({
-                        found: true,
-                        scrolled: false,
-                        matchedIndex: bestIdx,
-                        totalPills: pills.length,
-                        score: bestScore,
-                        x: target.left + target.width / 2,
-                        y: target.top + target.height / 2,
-                        width: target.width,
-                        height: target.height,
-                        innerWidth: window.innerWidth,
-                        innerHeight: window.innerHeight
-                    });
+            var bestIdx = -1;
+            var bestScore = -9999;
+            for (var i = 0; i < pills.length; i++) {
+                var sc = scoreInstagramPill(pills[i].el);
+                if (sc > bestScore) {
+                    bestScore = sc;
+                    bestIdx = i;
                 }
             }
-            var candidates = document.querySelectorAll('button, a, [role="button"], div, span');
-            for (var k = 0; k < candidates.length; k++) {
-                var el = candidates[k];
-                if (!isElVisible(el)) continue;
-                var r = el.getBoundingClientRect();
-                if (r.width < 36 || r.width > 160 || r.height < 36 || r.height > 140) continue;
-                if (r.top < 20 || r.top > 700) continue;
-                var html = (el.innerHTML || '').toLowerCase();
-                var aria = (el.getAttribute('aria-label') || '').toLowerCase();
-                var title = (el.getAttribute('title') || '').toLowerCase();
-                if (aria.indexOf('instagram') !== -1 || title.indexOf('instagram') !== -1 || html.indexOf('instagram') !== -1) {
-                    return JSON.stringify({
-                        found: true,
-                        scrolled: false,
-                        matchedIndex: 0,
-                        totalPills: 1,
-                        score: 120,
-                        x: r.left + r.width / 2,
-                        y: r.top + r.height / 2,
-                        width: r.width,
-                        height: r.height,
-                        innerWidth: window.innerWidth,
-                        innerHeight: window.innerHeight
-                    });
-                }
+            if (bestIdx >= 0 && bestScore >= 35) {
+                var target = pills[bestIdx].rect;
+                return JSON.stringify({
+                    found: true,
+                    alreadySelected: false,
+                    scrolled: false,
+                    matchedIndex: bestIdx,
+                    totalPills: pills.length,
+                    score: bestScore,
+                    x: target.left + target.width / 2,
+                    y: target.top + target.height / 2,
+                    width: target.width,
+                    height: target.height,
+                    innerWidth: window.innerWidth,
+                    innerHeight: window.innerHeight
+                });
             }
-            return JSON.stringify({ found: false, scrolled: false, matchedIndex: -1, totalPills: 0, score: 0, x: 0, y: 0, width: 0, height: 0, innerWidth: window.innerWidth, innerHeight: window.innerHeight });
-        })();
-    """.trimIndent()
-
-    fun findCategoryPillAtScript(index: Int): String = """
-        (function() {
-            $VISIBILITY_HELPER_JS
-            $CATEGORY_STRIP_HELPER_JS
-            var pills = collectCategoryNetworkPills();
-            if ($index < 0 || $index >= pills.length) {
-                return JSON.stringify({ found: false, scrolled: false, totalPills: pills.length, x: 0, y: 0, width: 0, height: 0, innerWidth: window.innerWidth, innerHeight: window.innerHeight });
-            }
-            var target = pills[$index].rect;
             return JSON.stringify({
-                found: true,
+                found: false,
+                alreadySelected: false,
                 scrolled: false,
+                matchedIndex: bestIdx,
                 totalPills: pills.length,
-                x: target.left + target.width / 2,
-                y: target.top + target.height / 2,
-                width: target.width,
-                height: target.height,
+                score: bestScore,
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
                 innerWidth: window.innerWidth,
                 innerHeight: window.innerHeight
             });

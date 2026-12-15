@@ -87,6 +87,12 @@ class SubscriptionViewModel @JvmOverloads constructor(
         }
 
         viewModelScope.launch {
+            repository.observePaymentSettings().collectLatest { paymentCfg ->
+                _state.value = _state.value.copy(paymentSettings = paymentCfg)
+            }
+        }
+
+        viewModelScope.launch {
             repository.observePaymentRequests(uid).collectLatest { list ->
                 lastPayments = if (list.isNotEmpty()) list else {
                     repository.fetchFallbackPaymentRequests(
@@ -108,7 +114,12 @@ class SubscriptionViewModel @JvmOverloads constructor(
         viewModelScope.launch {
             _isBusy.value = true
             val offset = repository.measureServerTimeOffsetMs(uid)
+            val serverUserSnap = repository.fetchUserDocumentFromServer(uid)
+            if (serverUserSnap != null) {
+                lastUserSnap = serverUserSnap
+            }
             val (pkgs, diag) = repository.fetchPackagesFromServerWithFallbacks()
+            val paymentCfg = repository.fetchPaymentSettingsFromServer()
             val payments = repository.fetchFallbackPaymentRequests(
                 uid,
                 safeCurrentUserEmail()
@@ -117,6 +128,7 @@ class SubscriptionViewModel @JvmOverloads constructor(
             _state.value = _state.value.copy(
                 serverTimeOffsetMs = offset,
                 packages = pkgs.ifEmpty { SubscriptionPackage.FALLBACK_PACKAGES },
+                paymentSettings = paymentCfg,
                 syncDiagnostic = diag
             )
             checkAndSelfHeal(uid)
@@ -126,14 +138,28 @@ class SubscriptionViewModel @JvmOverloads constructor(
     }
 
     fun refreshPackagesOnResume() {
-        currentUid ?: return
+        val uid = currentUid ?: return
         viewModelScope.launch {
+            val serverUserSnap = repository.fetchUserDocumentFromServer(uid)
+            if (serverUserSnap != null) {
+                lastUserSnap = serverUserSnap
+            }
             val (pkgs, diag) = repository.fetchPackagesFromServerWithFallbacks()
+            val paymentCfg = repository.fetchPaymentSettingsFromServer()
+            val payments = repository.fetchFallbackPaymentRequests(
+                uid,
+                safeCurrentUserEmail()
+            )
+            if (payments.isNotEmpty()) {
+                lastPayments = payments
+            }
             _state.value = _state.value.copy(
                 packages = pkgs.ifEmpty { SubscriptionPackage.FALLBACK_PACKAGES },
+                paymentSettings = paymentCfg,
                 syncDiagnostic = diag,
                 isLoadingPackages = false
             )
+            recomputePlanState()
         }
     }
 

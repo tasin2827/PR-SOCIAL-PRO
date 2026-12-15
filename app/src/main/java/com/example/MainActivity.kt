@@ -92,14 +92,21 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.compose.foundation.layout.height
+import androidx.compose.material.icons.filled.Block
+import androidx.compose.material.icons.filled.Logout
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.text.style.TextAlign
 import com.example.auth.AuthRepository
 import com.example.auth.AuthViewModel
+import com.example.auth.UserSecurityStatus
 import com.example.automation.AutomationPreferences
 import com.example.service.AutomationForegroundService
 import com.example.stats.StatsRepository
 import com.example.subscription.SubscriptionViewModel
 import com.example.ui.components.DeveloperSupportDialog
 import com.example.ui.components.HumanTouchSpeedDialog
+import com.example.ui.components.ObsidianCard
 import com.example.ui.components.PrBrandBadge
 import com.example.ui.components.ShimmerGradientButton
 import com.example.ui.screens.AuthScreen
@@ -109,6 +116,7 @@ import com.example.ui.screens.DashboardScreen
 import com.example.ui.screens.ProxySettingsScreen
 import com.example.ui.theme.ButtonBlueGlow
 import com.example.ui.theme.ButtonBlueLight
+import com.example.ui.theme.CrimsonError
 import com.example.ui.theme.EmeraldActive
 import com.example.ui.theme.ObsidianBackground
 import com.example.ui.theme.ObsidianCard
@@ -119,6 +127,7 @@ import com.example.ui.theme.SunsetOrange
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
 
@@ -260,6 +269,20 @@ private fun PRSocialAppRoot(
     val authRepo = remember { AuthRepository(context.applicationContext) }
     val currentUser by authRepo.observeAuthState().collectAsStateWithLifecycle(initialValue = authRepo.currentUser())
     var deviceGateError by remember { mutableStateOf<String?>(null) }
+    var serverBanOverride by remember { mutableStateOf<UserSecurityStatus?>(null) }
+    val uiScope = rememberCoroutineScope()
+
+    val securityFlow = remember(currentUser?.uid) {
+        val uid = currentUser?.uid
+        if (uid.isNullOrBlank()) {
+            kotlinx.coroutines.flow.MutableStateFlow(UserSecurityStatus())
+        } else {
+            authRepo.observeUserSecurityStatus(uid)
+        }
+    }
+    val liveSecurityStatus by securityFlow.collectAsStateWithLifecycle(initialValue = UserSecurityStatus())
+    val effectiveBlocked = liveSecurityStatus.isBlocked || (serverBanOverride?.isBlocked == true)
+    val effectiveBanReason = liveSecurityStatus.banReason.ifBlank { serverBanOverride?.banReason.orEmpty() }
 
     // Request POST_NOTIFICATIONS on Android 13+
     val notifLauncher = rememberLauncherForActivityResult(
@@ -277,15 +300,49 @@ private fun PRSocialAppRoot(
         }
     }
 
-    // Verify anti-clone and boundDeviceId whenever user session becomes active
+    // Verify anti-clone, boundDeviceId, and Admin Ban whenever user session becomes active
     LaunchedEffect(currentUser?.uid) {
-        if (currentUser != null) {
+        val uid = currentUser?.uid
+        serverBanOverride = null
+        if (!uid.isNullOrBlank()) {
+            val serverSec = authRepo.fetchServerSecurityStatus(uid)
+            if (serverSec != null) {
+                serverBanOverride = serverSec
+            }
             val check = authRepo.verifyActiveDeviceLock()
             if (check.isFailure) {
                 deviceGateError = check.exceptionOrNull()?.localizedMessage
+                if (AutomationForegroundService.isServiceRunning || service?.engine?.isRunning() == true) {
+                    onStopAutomation(deviceGateError ?: "Session invalidated")
+                }
             } else {
                 deviceGateError = null
             }
+        }
+    }
+
+    // Re-check Admin Ban on app resume so banned users are blocked even if offline earlier
+    val rootLifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(rootLifecycleOwner, currentUser?.uid) {
+        val observer = LifecycleEventObserver { _, event ->
+            val uid = currentUser?.uid
+            if (event == Lifecycle.Event.ON_RESUME && !uid.isNullOrBlank()) {
+                uiScope.launch {
+                    val serverSec = authRepo.fetchServerSecurityStatus(uid)
+                    if (serverSec != null) {
+                        serverBanOverride = serverSec
+                    }
+                }
+            }
+        }
+        rootLifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { rootLifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    // Immediately stop foreground engine if real-time listener detects Admin Ban
+    LaunchedEffect(effectiveBlocked, service) {
+        if (effectiveBlocked && (AutomationForegroundService.isServiceRunning || service?.engine?.isRunning() == true)) {
+            onStopAutomation("Account blocked by Admin")
         }
     }
 
@@ -293,6 +350,14 @@ private fun PRSocialAppRoot(
     if (user == null) {
         val authVm: AuthViewModel = viewModel()
         AuthScreen(viewModel = authVm, initialDeviceError = deviceGateError)
+    } else if (effectiveBlocked) {
+        SuspendedAccountScreen(
+            banReason = effectiveBanReason,
+            onSignOut = {
+                onStopAutomation("Account blocked by Admin")
+                authRepo.signOut()
+            }
+        )
     } else {
         key(user.uid) {
             MainAuthenticatedShell(
@@ -309,6 +374,86 @@ private fun PRSocialAppRoot(
                 }
             )
         }
+    }
+}
+
+@Composable
+private fun SuspendedAccountScreen(
+    banReason: String,
+    onSignOut: () -> Unit
+) {
+    var showSupportDialog by remember { mutableStateOf(false) }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(ObsidianBackground)
+            .windowInsetsPadding(WindowInsets.safeDrawing)
+            .padding(24.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        ObsidianCard(
+            borderColor = CrimsonError.copy(alpha = 0.7f),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(64.dp)
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(CrimsonError.copy(alpha = 0.16f))
+                        .border(1.dp, CrimsonError.copy(alpha = 0.5f), RoundedCornerShape(18.dp)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Block,
+                        contentDescription = "Suspended",
+                        tint = CrimsonError,
+                        modifier = Modifier.size(34.dp)
+                    )
+                }
+                Text(
+                    text = "🚫 Account Suspended by Admin",
+                    style = MaterialTheme.typography.headlineSmall.copy(
+                        color = CrimsonError,
+                        fontWeight = FontWeight.Bold
+                    ),
+                    textAlign = TextAlign.Center
+                )
+                Text(
+                    text = if (banReason.isNotBlank()) {
+                        "Reason: $banReason"
+                    } else {
+                        "Your account access and automation privileges have been suspended by an administrator."
+                    },
+                    style = MaterialTheme.typography.bodyMedium.copy(color = TextSecondary),
+                    textAlign = TextAlign.Center
+                )
+                Spacer(Modifier.height(4.dp))
+                ShimmerGradientButton(
+                    text = "Developer Support",
+                    icon = Icons.Filled.SupportAgent,
+                    onClick = { showSupportDialog = true },
+                    modifier = Modifier.fillMaxWidth(),
+                    testTag = "suspended_support_button"
+                )
+                ShimmerGradientButton(
+                    text = "Logout",
+                    icon = Icons.Filled.Logout,
+                    onClick = onSignOut,
+                    modifier = Modifier.fillMaxWidth(),
+                    testTag = "suspended_logout_button"
+                )
+            }
+        }
+    }
+
+    if (showSupportDialog) {
+        DeveloperSupportDialog(onDismiss = { showSupportDialog = false })
     }
 }
 
@@ -352,6 +497,11 @@ private fun MainAuthenticatedShell(
     }
 
     var selectedTab by remember { mutableIntStateOf(0) }
+    LaunchedEffect(subState.isPlanActive, selectedTab) {
+        if (!subState.isPlanActive && selectedTab == 1) {
+            selectedTab = 0
+        }
+    }
     val fallbackBoolFlow = remember { kotlinx.coroutines.flow.MutableStateFlow(false) }
     val fallbackIntFlow = remember { kotlinx.coroutines.flow.MutableStateFlow(0) }
     val overlayActive by (service?.overlayActive ?: fallbackBoolFlow).collectAsStateWithLifecycle()

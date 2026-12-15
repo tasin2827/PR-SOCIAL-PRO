@@ -830,6 +830,12 @@ fun DashboardScreen(
                                     text = "${req.method.uppercase()} • TrxID: ${req.trxId}",
                                     style = MaterialTheme.typography.bodyMedium
                                 )
+                                if (req.status.lowercase() in listOf("rejected", "declined") && req.rejectReason.isNotBlank()) {
+                                    Text(
+                                        text = "Reason: ${req.rejectReason}",
+                                        style = MaterialTheme.typography.bodySmall.copy(color = CrimsonError)
+                                    )
+                                }
                             }
                             Text(
                                 text = req.status.uppercase(),
@@ -911,12 +917,13 @@ fun DashboardScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier.weight(1f)
                         ) {
+                            val accountNumber = state.paymentSettings.numberFor(method)
                             PaymentMethodBadge(method = method, size = 34.dp)
                             Spacer(Modifier.width(10.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(method.accountLabel, style = MaterialTheme.typography.bodyMedium)
                                 Text(
-                                    text = method.accountNumber,
+                                    text = accountNumber,
                                     style = MaterialTheme.typography.headlineSmall.copy(
                                         color = SunsetGold,
                                         fontFeatureSettings = TabularNumericStyle.fontFeatureSettings
@@ -930,15 +937,22 @@ fun DashboardScreen(
                                     },
                                     style = MaterialTheme.typography.labelSmall.copy(color = EmeraldActive)
                                 )
+                                if (state.paymentSettings.paymentNote.isNotBlank()) {
+                                    Text(
+                                        text = state.paymentSettings.paymentNote,
+                                        style = MaterialTheme.typography.bodySmall.copy(color = TextSecondary)
+                                    )
+                                }
                             }
                         }
+                        val copyNumber = state.paymentSettings.numberFor(method)
                         ShimmerGradientButton(
                             text = "Copy",
                             icon = Icons.Filled.ContentCopy,
                             onClick = {
                                 val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                cm.setPrimaryClip(ClipData.newPlainText(method.displayName, method.accountNumber))
-                                Toast.makeText(context, "Copied ${method.accountNumber}", Toast.LENGTH_SHORT).show()
+                                cm.setPrimaryClip(ClipData.newPlainText(method.displayName, copyNumber))
+                                Toast.makeText(context, "Copied $copyNumber", Toast.LENGTH_SHORT).show()
                             },
                             minHeight = 44.dp
                         )

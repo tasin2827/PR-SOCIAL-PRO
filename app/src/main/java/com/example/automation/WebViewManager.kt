@@ -133,6 +133,11 @@ class WebViewManager(private val context: Context) {
     private val _viewerPageUrl = MutableStateFlow(AppConfig.INSTAGRAM_LOGIN_URL)
     val viewerPageUrl: StateFlow<String> = _viewerPageUrl.asStateFlow()
 
+    @Volatile
+    private var lastTapX: Float = -1f
+    @Volatile
+    private var lastTapY: Float = -1f
+
     var mainWebView: WebView = createConfiguredWebView(isMainTab = true)
         private set
     var viewerWebView: WebView = createConfiguredWebView(isMainTab = false)
@@ -519,9 +524,34 @@ class WebViewManager(private val context: Context) {
             }
         }
 
+    private fun obtainTouchMotionEvent(
+        downTime: Long,
+        eventTime: Long,
+        action: Int,
+        x: Float,
+        y: Float,
+        pressure: Float
+    ): MotionEvent {
+        return MotionEvent.obtain(
+            downTime,
+            eventTime,
+            action,
+            x,
+            y,
+            pressure.coerceIn(0.45f, 0.85f),
+            0.28f,
+            0,
+            1f,
+            1f,
+            0,
+            0
+        )
+    }
+
     suspend fun performHumanSwipe(webView: WebView, deltaY: Float) {
         val events = mutableListOf<MotionEvent>()
         try {
+            val basePressure = 0.48f + kotlin.random.Random.nextFloat() * 0.32f
             val geom = withContext(Dispatchers.Main) {
                 if (webView.width <= 0 || webView.height <= 0) {
                     ensureSizedIfDetached()
@@ -543,9 +573,9 @@ class WebViewManager(private val context: Context) {
                     (startY + absDelta).coerceAtMost(h * 0.88f)
                 }
                 val arcDir = if (kotlin.random.Random.nextBoolean()) 1f else -1f
-                val arcAmp = arcDir * (3f + kotlin.random.Random.nextFloat() * 5f)
+                val arcAmp = arcDir * (3.5f + kotlin.random.Random.nextFloat() * 5.5f)
                 val downTime = SystemClock.uptimeMillis()
-                val downEvt = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, startX, startY, 0)
+                val downEvt = obtainTouchMotionEvent(downTime, downTime, MotionEvent.ACTION_DOWN, startX, startY, basePressure)
                 events.add(downEvt)
                 webView.dispatchTouchEvent(downEvt)
                 listOf(startX, startY, endY, arcAmp, w, h, downTime.toFloat())
@@ -559,8 +589,8 @@ class WebViewManager(private val context: Context) {
             val maxH = (geom[5] - 2f).coerceAtLeast(1f)
             val downTime = events.firstOrNull()?.downTime ?: SystemClock.uptimeMillis()
 
-            val steps = kotlin.random.Random.nextInt(7, 12) // 7 to 11 eased steps
-            val totalDurationMs = kotlin.random.Random.nextLong(180L, 321L)
+            val steps = kotlin.random.Random.nextInt(6, 10) // 6 to 9 eased arc steps
+            val totalDurationMs = kotlin.random.Random.nextLong(150L, 231L) // 150ms–230ms smooth curved swipe
             val stepDelay = (totalDurationMs / steps).coerceAtLeast(14L)
 
             var curX = startX
@@ -572,18 +602,19 @@ class WebViewManager(private val context: Context) {
                 val arcOffset = arcAmp * kotlin.math.sin(Math.PI * t).toFloat()
                 curX = (startX + arcOffset).coerceIn(1f, maxW)
                 curY = (startY + (endY - startY) * eased).coerceIn(1f, maxH)
+                val stepPressure = (basePressure + (kotlin.random.Random.nextFloat() - 0.5f) * 0.12f).coerceIn(0.45f, 0.85f)
                 withContext(Dispatchers.Main) {
                     val eventTime = SystemClock.uptimeMillis().coerceAtLeast(downTime + step * stepDelay)
-                    val moveEvt = MotionEvent.obtain(downTime, eventTime, MotionEvent.ACTION_MOVE, curX, curY, 0)
+                    val moveEvt = obtainTouchMotionEvent(downTime, eventTime, MotionEvent.ACTION_MOVE, curX, curY, stepPressure)
                     events.add(moveEvt)
                     webView.dispatchTouchEvent(moveEvt)
                 }
             }
 
-            kotlinx.coroutines.delay(kotlin.random.Random.nextLong(16L, 35L))
+            kotlinx.coroutines.delay(kotlin.random.Random.nextLong(12L, 26L))
             withContext(Dispatchers.Main) {
                 val eventTime = SystemClock.uptimeMillis().coerceAtLeast(downTime + totalDurationMs)
-                val upEvt = MotionEvent.obtain(downTime, eventTime, MotionEvent.ACTION_UP, curX, curY, 0)
+                val upEvt = obtainTouchMotionEvent(downTime, eventTime, MotionEvent.ACTION_UP, curX, curY, basePressure)
                 events.add(upEvt)
                 webView.dispatchTouchEvent(upEvt)
             }
@@ -607,6 +638,11 @@ class WebViewManager(private val context: Context) {
         val humanTouch = AutomationPreferences.getInstance(context).settings.value.humanTouchEnabled
         val events = mutableListOf<MotionEvent>()
         try {
+            val basePressure = if (humanTouch) {
+                0.45f + kotlin.random.Random.nextFloat() * 0.40f // 0.45f–0.85f
+            } else {
+                0.70f
+            }
             val tapGeom = withContext(Dispatchers.Main) {
                 if (webView.width <= 0 || webView.height <= 0) {
                     ensureSizedIfDetached()
@@ -662,18 +698,28 @@ class WebViewManager(private val context: Context) {
                     } else {
                         44f * densityScale
                     }
-                    // Center-biased bell-curve variance: +-8% width, +-12% height inside element bounds
+                    // Center-biased +-7% variance within button width & height; never repeat exact (x, y)
                     val bellX = kotlin.random.Random.nextFloat() + kotlin.random.Random.nextFloat() - 1f
                     val bellY = kotlin.random.Random.nextFloat() + kotlin.random.Random.nextFloat() - 1f
-                    val maxOffsetX = (elWpx * 0.08f).coerceIn(1.5f, (elWpx * 0.42f).coerceAtLeast(2f))
-                    val maxOffsetY = (elHpx * 0.12f).coerceIn(1.5f, (elHpx * 0.42f).coerceAtLeast(2f))
-                    (rawX + bellX * maxOffsetX).coerceIn(1f, mw) to (rawY + bellY * maxOffsetY).coerceIn(1f, mh)
+                    val maxOffsetX = (elWpx * 0.07f).coerceIn(1.5f, (elWpx * 0.38f).coerceAtLeast(2f))
+                    val maxOffsetY = (elHpx * 0.07f).coerceIn(1.5f, (elHpx * 0.38f).coerceAtLeast(2f))
+                    var cx = (rawX + bellX * maxOffsetX).coerceIn(1f, mw)
+                    var cy = (rawY + bellY * maxOffsetY).coerceIn(1f, mh)
+                    if (kotlin.math.abs(cx - lastTapX) < 1.5f && kotlin.math.abs(cy - lastTapY) < 1.5f) {
+                        val nudgeX = (if (kotlin.random.Random.nextBoolean()) 1f else -1f) * (2.0f + kotlin.random.Random.nextFloat() * 2.5f)
+                        val nudgeY = (if (kotlin.random.Random.nextBoolean()) 1f else -1f) * (2.0f + kotlin.random.Random.nextFloat() * 2.5f)
+                        cx = (cx + nudgeX).coerceIn(1f, mw)
+                        cy = (cy + nudgeY).coerceIn(1f, mh)
+                    }
+                    lastTapX = cx
+                    lastTapY = cy
+                    cx to cy
                 } else {
                     rawX.coerceIn(1f, mw) to rawY.coerceIn(1f, mh)
                 }
 
                 val downTime = SystemClock.uptimeMillis()
-                val downEvt = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, tapX, tapY, 0)
+                val downEvt = obtainTouchMotionEvent(downTime, downTime, MotionEvent.ACTION_DOWN, tapX, tapY, basePressure)
                 events.add(downEvt)
                 webView.dispatchTouchEvent(downEvt)
                 listOf(tapX, tapY, mw, mh)
@@ -684,8 +730,8 @@ class WebViewManager(private val context: Context) {
             val maxH = tapGeom[3]
 
             if (humanTouch) {
-                val holdMs = kotlin.random.Random.nextLong(55L, 131L)
-                val jitterCount = kotlin.random.Random.nextInt(3, 6) // 3 to 5 micro ACTION_MOVE jitter points
+                val holdMs = kotlin.random.Random.nextLong(50L, 111L) // 50ms–110ms
+                val jitterCount = kotlin.random.Random.nextInt(2, 5) // 2 to 4 micro ACTION_MOVE tremors (±0.5–1.5px)
                 val sliceMs = (holdMs / (jitterCount + 1)).coerceAtLeast(10L)
 
                 var curX = px
@@ -696,21 +742,22 @@ class WebViewManager(private val context: Context) {
                     val ampY = (if (kotlin.random.Random.nextBoolean()) 1f else -1f) * (0.5f + kotlin.random.Random.nextFloat())
                     curX = (px + ampX).coerceIn(1f, maxW)
                     curY = (py + ampY).coerceIn(1f, maxH)
+                    val movePressure = (basePressure + (kotlin.random.Random.nextFloat() - 0.5f) * 0.10f).coerceIn(0.45f, 0.85f)
                     withContext(Dispatchers.Main) {
                         val downTime = events.firstOrNull()?.downTime ?: SystemClock.uptimeMillis()
                         val moveTime = SystemClock.uptimeMillis().coerceAtLeast(downTime + step * sliceMs)
-                        val moveEvt = MotionEvent.obtain(downTime, moveTime, MotionEvent.ACTION_MOVE, curX, curY, 0)
+                        val moveEvt = obtainTouchMotionEvent(downTime, moveTime, MotionEvent.ACTION_MOVE, curX, curY, movePressure)
                         events.add(moveEvt)
                         webView.dispatchTouchEvent(moveEvt)
                     }
                 }
 
-                val remaining = (holdMs - sliceMs * jitterCount).coerceAtLeast(12L)
+                val remaining = (holdMs - sliceMs * jitterCount).coerceAtLeast(10L)
                 kotlinx.coroutines.delay(remaining)
                 withContext(Dispatchers.Main) {
                     val downTime = events.firstOrNull()?.downTime ?: SystemClock.uptimeMillis()
                     val eventTime = SystemClock.uptimeMillis().coerceAtLeast(downTime + holdMs)
-                    val upEvt = MotionEvent.obtain(downTime, eventTime, MotionEvent.ACTION_UP, curX, curY, 0)
+                    val upEvt = obtainTouchMotionEvent(downTime, eventTime, MotionEvent.ACTION_UP, curX, curY, basePressure)
                     events.add(upEvt)
                     webView.dispatchTouchEvent(upEvt)
                 }
@@ -719,7 +766,7 @@ class WebViewManager(private val context: Context) {
                 withContext(Dispatchers.Main) {
                     val downTime = events.firstOrNull()?.downTime ?: SystemClock.uptimeMillis()
                     val eventTime = SystemClock.uptimeMillis().coerceAtLeast(downTime + 50L)
-                    val upEvt = MotionEvent.obtain(downTime, eventTime, MotionEvent.ACTION_UP, px, py, 0)
+                    val upEvt = obtainTouchMotionEvent(downTime, eventTime, MotionEvent.ACTION_UP, px, py, basePressure)
                     events.add(upEvt)
                     webView.dispatchTouchEvent(upEvt)
                 }

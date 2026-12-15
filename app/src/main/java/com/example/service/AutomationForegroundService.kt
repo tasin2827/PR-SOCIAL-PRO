@@ -422,17 +422,37 @@ class AutomationForegroundService : Service() {
             // NEVER stop on Firestore offline/timeout errors
             if (err != null) return@addSnapshotListener
             if (snap == null || !snap.exists()) return@addSnapshotListener
+
+            val isBlocked = (snap.getBoolean("isBlocked") == true) || (snap.getBoolean("banned") == true)
+            if (isBlocked) {
+                if (!snap.metadata.isFromCache && (engine.isRunning() || isServiceRunning)) {
+                    mainHandler.post {
+                        StatsRepository.getInstance(this@AutomationForegroundService)
+                            .appendLog("Account blocked by Admin — automation stopped", isError = true)
+                        stopAutomationAndService("Account blocked by Admin")
+                    }
+                    return@addSnapshotListener
+                }
+                if (engine.isRunning() || isServiceRunning) {
+                    serviceScope.launch { verifyWithServerBeforeStopping(uid, docRef) }
+                }
+                return@addSnapshotListener
+            }
+
             // NEVER stop based on stale local cache snapshots
             if (snap.metadata.isFromCache) return@addSnapshotListener
 
             val (status, expMs) = parsePlanFromSnap(snap)
             verifiedStatus = status
-            if (expMs > 0L) verifiedExpiresAtMs = expMs
+            verifiedExpiresAtMs = expMs
 
-            if (!engine.isRunning()) return@addSnapshotListener
+            if (!engine.isRunning() && !isServiceRunning) return@addSnapshotListener
+
+            val isAdminRevoked = status in setOf("none", "revoked", "free") && expMs <= 0L
             val currentServerNow = trueServerNowMs()
-            // HARD BAN on false stops: NEVER stop unless BOTH trueServerNowMs > 0 and expMs > 0 and serverNow >= expMs
-            if (currentServerNow <= 0L || expMs <= 0L || currentServerNow < expMs) {
+            val isServerExpired = currentServerNow > 0L && expMs > 0L && currentServerNow >= expMs
+
+            if (!isAdminRevoked && !isServerExpired) {
                 return@addSnapshotListener
             }
 
@@ -468,25 +488,42 @@ class AutomationForegroundService : Service() {
         docRef: com.google.firebase.firestore.DocumentReference
     ) {
         try {
+            val freshSnap = docRef.get(Source.SERVER).await()
+            if (!freshSnap.exists()) return
+
+            val isBlocked = (freshSnap.getBoolean("isBlocked") == true) || (freshSnap.getBoolean("banned") == true)
+            if (isBlocked) {
+                if (engine.isRunning() || isServiceRunning) {
+                    mainHandler.post {
+                        StatsRepository.getInstance(this@AutomationForegroundService)
+                            .appendLog("Account blocked by Admin — automation stopped", isError = true)
+                        stopAutomationAndService("Account blocked by Admin")
+                    }
+                }
+                return
+            }
+
             if (!hasVerifiedServerTime) {
                 syncVerifiedServerOffset(uid)
             }
             val serverNow = trueServerNowMs()
-            // NEVER stop when trueServerNowMs == 0L
-            if (serverNow <= 0L) return
-
-            val freshSnap = docRef.get(Source.SERVER).await()
-            if (!freshSnap.exists()) return
             val (status, expMs) = parsePlanFromSnap(freshSnap)
             verifiedStatus = status
-            if (expMs > 0L) verifiedExpiresAtMs = expMs
+            verifiedExpiresAtMs = expMs
 
-            // HARD BAN on false stops: ONLY stop if trueServerNowMs > 0 && verifiedExpiresAtMs > 0 && trueServerNowMs >= verifiedExpiresAtMs
-            if (serverNow > 0L && expMs > 0L && serverNow >= expMs && engine.isRunning()) {
-                serviceScope.launch(Dispatchers.Main) {
+            val isAdminRevoked = status in setOf("none", "revoked", "free") && expMs <= 0L
+            val isServerExpired = serverNow > 0L && expMs > 0L && serverNow >= expMs
+
+            if ((isAdminRevoked || isServerExpired) && (engine.isRunning() || isServiceRunning)) {
+                val reason = if (isAdminRevoked) {
+                    "Plan revoked by Admin"
+                } else {
+                    "Subscription expired (server verified)"
+                }
+                mainHandler.post {
                     StatsRepository.getInstance(this@AutomationForegroundService)
-                        .appendLog("Subscription expired — automation stopped", isError = true)
-                    stopAutomationAndService("Subscription expired (server verified)")
+                        .appendLog("$reason — automation stopped", isError = true)
+                    stopAutomationAndService(reason)
                 }
             }
         } catch (e: CancellationException) {
