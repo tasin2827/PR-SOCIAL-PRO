@@ -269,7 +269,9 @@ object PrSocialJsScripts {
                     if (dt.indexOf('all places are taken') !== -1 ||
                         dt.indexOf('someone took the last place') !== -1 ||
                         dt.indexOf('your follows are being checked') !== -1 ||
-                        dt.indexOf('we are checking the follows you have sent') !== -1) {
+                        dt.indexOf('we are checking the follows you have sent') !== -1 ||
+                        dt.indexOf('you have another task in progress') !== -1 ||
+                        dt.indexOf('open that task') !== -1) {
                         var da = dr.width * dr.height;
                         if (da < bestModalArea) {
                             bestModalArea = da;
@@ -284,6 +286,8 @@ object PrSocialJsScripts {
 
             if (modalContainer && (modalLower.indexOf('your follows are being checked') !== -1 || modalLower.indexOf('we are checking the follows you have sent') !== -1)) {
                 modalState = 'follows_checking';
+            } else if (modalContainer && (modalLower.indexOf('you have another task in progress') !== -1 || (modalLower.indexOf('another task in progress') !== -1 && modalLower.indexOf('open that task') !== -1))) {
+                modalState = 'another_in_progress';
             } else if (modalContainer && (modalLower.indexOf('all places are taken') !== -1 || modalLower.indexOf('someone took the last place') !== -1 || (hasNext && modalLower.indexOf('places are taken') !== -1))) {
                 modalState = 'all_taken';
             } else if (hasNext && (modalLower.indexOf('on review') !== -1 || modalLower.indexOf('completed') !== -1 || modalLower.indexOf('verified') !== -1 || !hasCheck)) {
@@ -370,7 +374,7 @@ object PrSocialJsScripts {
                     var cTxt = (cBtn.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
                     if (cTxt !== 'continue') continue;
                     var cRect = cBtn.getBoundingClientRect();
-                    if (cRect.width < 48 || cRect.height < 24 || cRect.top < 20 || cRect.top > window.innerHeight * 0.65) continue;
+                    if (cRect.width < 48 || cRect.height < 24 || cRect.top > window.innerHeight * 0.72) continue;
                     var p = cBtn.parentElement;
                     for (var lv = 0; lv < 5 && p && p !== document.body; lv++) {
                         var pr = p.getBoundingClientRect();
@@ -1123,6 +1127,8 @@ object PrSocialJsScripts {
                     dt.indexOf('someone took the last place') !== -1 ||
                     dt.indexOf('your follows are being checked') !== -1 ||
                     dt.indexOf('we are checking the follows you have sent') !== -1 ||
+                    dt.indexOf('you have another task in progress') !== -1 ||
+                    dt.indexOf('open that task') !== -1 ||
                     dt.indexOf('follow on instagram') !== -1) {
                     var btnsInside = d.querySelectorAll('button, [role="button"]');
                     if (btnsInside.length > 0) {
@@ -1209,7 +1215,7 @@ object PrSocialJsScripts {
                 var tl = (b.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
                 if (tl !== 'continue') continue;
                 var r = b.getBoundingClientRect();
-                if (r.width < 48 || r.height < 24 || r.top < 20 || r.top > window.innerHeight * 0.72) continue;
+                if (r.width < 48 || r.height < 24 || r.top > window.innerHeight * 0.72) continue;
                 var p = b.parentElement;
                 var inBanner = false;
                 for (var lv = 0; lv < 5 && p && p !== document.body; lv++) {
@@ -1223,7 +1229,7 @@ object PrSocialJsScripts {
                 }
                 if (!inBanner) continue;
                 var didScroll = false;
-                if (r.top < 10 || r.bottom > window.innerHeight - 10) {
+                if (r.top < 20 || r.bottom > window.innerHeight - 10) {
                     b.scrollIntoView({ behavior: 'instant', block: 'center' });
                     didScroll = true;
                 }
