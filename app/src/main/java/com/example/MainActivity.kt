@@ -20,6 +20,10 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -79,6 +83,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -755,15 +761,64 @@ private fun MainAuthenticatedShell(
         bottomBar = {
             NavigationBar(containerColor = ObsidianCard) {
                 navItems.forEachIndexed { index, (label, icon, tag) ->
+                    val isSelected = selectedTab == index
+                    val iconScale by animateFloatAsState(
+                        targetValue = if (isSelected) 1.12f else 1.0f,
+                        animationSpec = spring(dampingRatio = 0.65f, stiffness = 500f),
+                        label = "nav_scale_$index"
+                    )
+                    val pillWidth by animateDpAsState(
+                        targetValue = if (isSelected) 56.dp else 24.dp,
+                        animationSpec = tween(220),
+                        label = "nav_pill_w_$index"
+                    )
+                    val pillAlpha by animateFloatAsState(
+                        targetValue = if (isSelected) 1f else 0f,
+                        animationSpec = tween(200),
+                        label = "nav_pill_a_$index"
+                    )
+                    val iconTint by animateColorAsState(
+                        targetValue = if (isSelected) SunsetOrange else TextMuted,
+                        animationSpec = tween(200),
+                        label = "nav_tint_$index"
+                    )
+                    val labelColor by animateColorAsState(
+                        targetValue = if (isSelected) TextSecondary else TextMuted,
+                        animationSpec = tween(200),
+                        label = "nav_lbl_$index"
+                    )
                     NavigationBarItem(
-                        selected = selectedTab == index,
+                        selected = isSelected,
                         onClick = { selectedTab = index },
-                        icon = { Icon(icon, contentDescription = label) },
-                        label = { Text(label, maxLines = 1) },
+                        icon = {
+                            Box(
+                                modifier = Modifier.height(32.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .width(pillWidth)
+                                        .height(30.dp)
+                                        .graphicsLayer { alpha = pillAlpha }
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(SunsetOrange.copy(alpha = 0.18f))
+                                )
+                                Icon(
+                                    imageVector = icon,
+                                    contentDescription = label,
+                                    tint = iconTint,
+                                    modifier = Modifier.graphicsLayer {
+                                        scaleX = iconScale
+                                        scaleY = iconScale
+                                    }
+                                )
+                            }
+                        },
+                        label = { Text(label, color = labelColor, maxLines = 1) },
                         colors = NavigationBarItemDefaults.colors(
                             selectedIconColor = SunsetOrange,
                             selectedTextColor = TextSecondary,
-                            indicatorColor = SunsetOrange.copy(alpha = 0.18f),
+                            indicatorColor = Color.Transparent,
                             unselectedIconColor = TextMuted,
                             unselectedTextColor = TextMuted
                         ),

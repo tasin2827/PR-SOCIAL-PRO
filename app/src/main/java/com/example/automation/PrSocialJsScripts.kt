@@ -417,47 +417,70 @@ object PrSocialJsScripts {
         }
 
         function collectCategoryNetworkPills() {
+            var maxStripBottom = Math.min(window.innerHeight * 0.42, 420);
             var candidates = document.querySelectorAll('button, a, [role="button"], div, span');
-            var allPill = null;
-            var allBestArea = 99999999;
+            var stripContainer = null;
+            var allCardRect = null;
+            var bestContainerChildCount = 999;
+
             for (var j = 0; j < candidates.length; j++) {
                 var c = candidates[j];
                 if (!isElVisible(c)) continue;
-                var cr = c.getBoundingClientRect();
-                if (cr.width < 32 || cr.width > 180 || cr.height < 28 || cr.height > 140) continue;
-                if (cr.top < 20 || cr.top > 700) continue;
                 var txt = (c.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
-                if (/^all\b/.test(txt) && txt.length <= 16) {
-                    var area = cr.width * cr.height;
-                    if (area < allBestArea) {
-                        allBestArea = area;
-                        allPill = c;
+                if (!/^all\b/.test(txt) || txt.length > 16) continue;
+                var cr = c.getBoundingClientRect();
+                if (cr.top < 45 || cr.bottom > maxStripBottom) continue;
+                if (cr.width < 24 || cr.width > 190 || cr.height < 12 || cr.height > 160) continue;
+
+                // Walk up at most 3 ancestors to lock onto the square "All" card whose parent is the horizontal strip
+                var card = c;
+                for (var up = 0; up < 3 && card && card.parentElement && card.parentElement !== document.body; up++) {
+                    var p = card.parentElement;
+                    var cardRect = card.getBoundingClientRect();
+                    if (cardRect.top >= 45 && cardRect.bottom <= maxStripBottom &&
+                        cardRect.width >= 36 && cardRect.width <= 190 &&
+                        cardRect.height >= 40 && cardRect.height <= 165 &&
+                        p.children.length >= 2 && p.children.length <= 6) {
+                        var horizontalMatches = 0;
+                        for (var s = 0; s < p.children.length; s++) {
+                            var sib = p.children[s];
+                            if (!isElVisible(sib)) continue;
+                            var sr = sib.getBoundingClientRect();
+                            if (sr.top >= 45 && sr.bottom <= maxStripBottom &&
+                                sr.width >= 36 && sr.width <= 190 &&
+                                sr.height >= 40 && sr.height <= 165 &&
+                                Math.abs(sr.top - cardRect.top) < 36) {
+                                horizontalMatches++;
+                            }
+                        }
+                        if (horizontalMatches >= 2 && p.children.length < bestContainerChildCount) {
+                            bestContainerChildCount = p.children.length;
+                            stripContainer = p;
+                            allCardRect = cardRect;
+                            break;
+                        }
                     }
+                    card = p;
                 }
             }
+
             var pills = [];
-            if (allPill) {
-                var allRect = allPill.getBoundingClientRect();
-                var rowParent = allPill.parentElement;
-                for (var up = 0; up < 3 && rowParent && rowParent !== document.body; up++) {
-                    if (rowParent.children.length >= 3) break;
-                    rowParent = rowParent.parentElement;
-                }
-                if (rowParent) {
-                    for (var s = 0; s < rowParent.children.length; s++) {
-                        var sib = rowParent.children[s];
-                        if (!isElVisible(sib)) continue;
-                        var sr = sib.getBoundingClientRect();
-                        if (sr.width < 30 || sr.height < 28 || sr.left <= allRect.right - 4 || Math.abs(sr.top - allRect.top) >= 56) continue;
-                        var stxt = (sib.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
-                        if (/^all\b/.test(stxt) || stxt.indexOf('+') === 0 || /^\+\s*\d+/.test(stxt) ||
-                            stxt.indexOf('...') !== -1 || stxt.indexOf('•••') !== -1) {
-                            continue;
-                        }
-                        pills.push({ el: sib, rect: sr });
+            if (stripContainer && allCardRect) {
+                for (var k = 0; k < stripContainer.children.length; k++) {
+                    var child = stripContainer.children[k];
+                    if (!isElVisible(child)) continue;
+                    var r = child.getBoundingClientRect();
+                    if (r.top < 45 || r.bottom > maxStripBottom) continue;
+                    if (r.width < 36 || r.width > 190 || r.height < 40 || r.height > 165) continue;
+                    if (r.left <= allCardRect.right - 6 || Math.abs(r.top - allCardRect.top) >= 36) continue;
+                    var stxt = (child.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                    if (/^all\b/.test(stxt) || stxt.indexOf('+') === 0 || /^\+\s*\d+/.test(stxt) ||
+                        stxt.indexOf('...') !== -1 || stxt.indexOf('•••') !== -1) {
+                        continue;
                     }
-                    pills.sort(function(a, b) { return a.rect.left - b.rect.left; });
+                    pills.push({ el: child, rect: r });
                 }
+                pills.sort(function(a, b) { return a.rect.left - b.rect.left; });
             }
             return pills;
         }

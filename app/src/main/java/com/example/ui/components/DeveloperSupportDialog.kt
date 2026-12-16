@@ -59,14 +59,15 @@ fun DeveloperSupportDialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
-        Surface(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 18.dp),
-            shape = RoundedCornerShape(22.dp),
-            color = ObsidianCardSolid,
-            border = androidx.compose.foundation.BorderStroke(1.dp, SunsetBorderBrush)
-        ) {
+        AnimatedDialogEntrance {
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 18.dp),
+                shape = RoundedCornerShape(22.dp),
+                color = ObsidianCardSolid,
+                border = androidx.compose.foundation.BorderStroke(1.dp, SunsetBorderBrush)
+            ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -172,6 +173,7 @@ fun DeveloperSupportDialog(
                     testTag = "dev_dialog_bottom_close"
                 )
             }
+        }
         }
     }
 }

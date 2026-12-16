@@ -10,9 +10,21 @@ import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -72,6 +84,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -92,6 +105,7 @@ import com.example.stats.StatsRepository
 import com.example.subscription.PaymentMethod
 import com.example.subscription.SubscriptionPackage
 import com.example.subscription.SubscriptionViewModel
+import com.example.ui.components.AnimatedStatCounter
 import com.example.ui.components.BentoStatTile
 import com.example.ui.components.HoldToStopButton
 import com.example.ui.components.InstagramLogoBadge
@@ -100,6 +114,7 @@ import com.example.ui.components.PaymentMethodBadge
 import com.example.ui.components.PrBrandBadge
 import com.example.ui.components.PulsingStatusDot
 import com.example.ui.components.ShimmerGradientButton
+import com.example.ui.components.StaggeredCardReveal
 import com.example.ui.components.UserProfileAvatar
 import com.example.ui.theme.AmberWarning
 import com.example.ui.theme.ButtonBlueGlow
@@ -212,33 +227,35 @@ fun DashboardScreen(
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             item {
-                ObsidianCard(contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
+                StaggeredCardReveal(index = 0) {
+                    ObsidianCard(contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp)) {
                         Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.weight(1f)
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            UserProfileAvatar(
-                                displayNameOrEmail = userName.ifBlank { userEmail },
-                                size = 44.dp
-                            )
-                            Spacer(Modifier.width(12.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = userName.ifBlank { "PR Social Member" },
-                                    style = MaterialTheme.typography.titleMedium.copy(
-                                        color = TextPrimary,
-                                        fontWeight = FontWeight.Bold
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                UserProfileAvatar(
+                                    displayNameOrEmail = userName.ifBlank { userEmail },
+                                    size = 44.dp
+                                )
+                                Spacer(Modifier.width(12.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = userName.ifBlank { "PR Social Member" },
+                                        style = MaterialTheme.typography.titleMedium.copy(
+                                            color = TextPrimary,
+                                            fontWeight = FontWeight.Bold
+                                        )
                                     )
-                                )
-                                Text(
-                                    text = userEmail,
-                                    style = MaterialTheme.typography.bodyMedium.copy(color = TextMuted)
-                                )
+                                    Text(
+                                        text = userEmail,
+                                        style = MaterialTheme.typography.bodyMedium.copy(color = TextMuted)
+                                    )
+                                }
                             }
                         }
                     }
@@ -315,6 +332,7 @@ fun DashboardScreen(
 
             // Hero Status & Earnings Card
             item {
+                StaggeredCardReveal(index = 1) {
                 ObsidianCard {
                     Box(
                         modifier = Modifier
@@ -418,7 +436,7 @@ fun DashboardScreen(
                                     style = MaterialTheme.typography.labelSmall.copy(color = TextMuted)
                                 )
                             }
-                            Text(
+                            AnimatedStatCounter(
                                 text = stats.siteBalanceText,
                                 style = MaterialTheme.typography.headlineLarge.copy(
                                     color = SunsetGold,
@@ -439,6 +457,7 @@ fun DashboardScreen(
                                     valueColor = EmeraldActive,
                                     subtitle = "Earned USD",
                                     tabularValue = true,
+                                    animateValue = true,
                                     modifier = Modifier.weight(1f)
                                 )
                                 BentoStatTile(
@@ -447,6 +466,7 @@ fun DashboardScreen(
                                     valueColor = SunsetGold,
                                     subtitle = "All-time: ${stats.totalTasks}",
                                     tabularValue = true,
+                                    animateValue = true,
                                     leadingBadge = { InstagramLogoBadge(size = 16.dp) },
                                     modifier = Modifier.weight(1f)
                                 )
@@ -527,10 +547,12 @@ fun DashboardScreen(
                         }
                     }
                 }
+                }
             }
 
             if (state.isPlanActive) {
                 item {
+                    StaggeredCardReveal(index = 2) {
                     ObsidianCard {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -541,14 +563,21 @@ fun DashboardScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                                 modifier = Modifier.weight(1f)
                             ) {
-                                val dotColor = when (engineState.status) {
-                                    EngineStatus.RUNNING -> EmeraldActive
-                                    EngineStatus.PAUSED_LOGIN, EngineStatus.PAUSED_CAPTCHA -> CrimsonError
-                                    EngineStatus.IDLE -> AmberWarning
+                                val isRestingOrCooldown = engineState.status == EngineStatus.RUNNING && (
+                                    engineState.stepText.contains("Rest", ignoreCase = true) ||
+                                        engineState.stepText.contains("Cooldown", ignoreCase = true) ||
+                                        engineState.stepText.contains("checked", ignoreCase = true)
+                                    )
+                                val dotColor = when {
+                                    isRestingOrCooldown -> AmberWarning
+                                    engineState.status == EngineStatus.RUNNING -> EmeraldActive
+                                    engineState.status == EngineStatus.PAUSED_LOGIN ||
+                                        engineState.status == EngineStatus.PAUSED_CAPTCHA -> CrimsonError
+                                    else -> ButtonBlueGlow
                                 }
                                 PulsingStatusDot(
                                     color = dotColor,
-                                    active = engineState.status == EngineStatus.RUNNING
+                                    active = true
                                 )
                                 Spacer(Modifier.width(8.dp))
                                 Column {
@@ -596,15 +625,34 @@ fun DashboardScreen(
                                     val selected = stats.selectedHours == hr
                                     val label = if (hr < 0) "Non-Stop" else "${hr}H"
                                     val chipShape = RoundedCornerShape(12.dp)
+                                    val chipBorderColor by animateColorAsState(
+                                        targetValue = if (selected) ButtonBlueLight else ChipSlateBorder,
+                                        animationSpec = tween(200),
+                                        label = "hr_border_$hr"
+                                    )
+                                    val chipTextColor by animateColorAsState(
+                                        targetValue = if (selected) Color.White else TextMuted,
+                                        animationSpec = tween(200),
+                                        label = "hr_text_$hr"
+                                    )
+                                    val chipScale by animateFloatAsState(
+                                        targetValue = if (selected) 1.04f else 1.0f,
+                                        animationSpec = tween(180),
+                                        label = "hr_scale_$hr"
+                                    )
                                     Box(
                                         modifier = Modifier
                                             .testTag("hour_option_$hr")
+                                            .graphicsLayer {
+                                                scaleX = chipScale
+                                                scaleY = chipScale
+                                            }
                                             .heightIn(min = 48.dp)
                                             .clip(chipShape)
                                             .background(Color.Transparent, chipShape)
                                             .border(
                                                 width = if (selected) 2.dp else 1.dp,
-                                                color = if (selected) ButtonBlueLight else ChipSlateBorder,
+                                                color = chipBorderColor,
                                                 shape = chipShape
                                             )
                                             .clickable { statsRepo.setSelectedHours(hr) }
@@ -614,7 +662,7 @@ fun DashboardScreen(
                                         Text(
                                             text = label,
                                             style = MaterialTheme.typography.labelLarge.copy(
-                                                color = if (selected) Color.White else TextMuted,
+                                                color = chipTextColor,
                                                 fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
                                             ),
                                             maxLines = 1
@@ -670,18 +718,43 @@ fun DashboardScreen(
                             testTag = "go_to_automation_button"
                         )
                     }
+                    }
                 }
             }
 
             // 4-Hour Free Trial Card
             item {
+                StaggeredCardReveal(index = 3) {
+                val trialGlowTransition = rememberInfiniteTransition(label = "trial_badge_glow")
+                val trialBadgePulse by trialGlowTransition.animateFloat(
+                    initialValue = 1.0f,
+                    targetValue = if (state.hasUsedTrial) 1.0f else 1.06f,
+                    animationSpec = infiniteRepeatable(
+                        animation = tween(1400, easing = FastOutSlowInEasing),
+                        repeatMode = RepeatMode.Reverse
+                    ),
+                    label = "trial_pulse"
+                )
+                val trialGlowAlpha by trialGlowTransition.animateFloat(
+                    initialValue = 0.14f,
+                    targetValue = if (state.hasUsedTrial) 0.14f else 0.34f,
+                    animationSpec = infiniteRepeatable(
+                        animation = tween(1400, easing = FastOutSlowInEasing),
+                        repeatMode = RepeatMode.Reverse
+                    ),
+                    label = "trial_alpha"
+                )
                 ObsidianCard {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Box(
                             modifier = Modifier
                                 .size(40.dp)
+                                .graphicsLayer {
+                                    scaleX = trialBadgePulse
+                                    scaleY = trialBadgePulse
+                                }
                                 .clip(RoundedCornerShape(12.dp))
-                                .background(SunsetOrange.copy(alpha = 0.16f))
+                                .background(SunsetOrange.copy(alpha = trialGlowAlpha))
                                 .border(1.dp, SunsetBorderBrush, RoundedCornerShape(12.dp)),
                             contentAlignment = Alignment.Center
                         ) {
@@ -718,6 +791,7 @@ fun DashboardScreen(
                         testTag = "claim_trial_button"
                     )
                 }
+                }
             }
 
             // Packages Header
@@ -741,6 +815,7 @@ fun DashboardScreen(
 
             items(state.packages, key = { it.id }) { pkg ->
                 val codeValue = codeInputs[pkg.id] ?: ""
+                StaggeredCardReveal(index = 4) {
                 ObsidianCard {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -805,6 +880,7 @@ fun DashboardScreen(
                         modifier = Modifier.fillMaxWidth(),
                         testTag = "buy_package_button_${pkg.id}"
                     )
+                }
                 }
             }
 
@@ -872,6 +948,7 @@ fun DashboardScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .animateContentSize()
                     .verticalScroll(rememberScrollState())
                     .padding(horizontal = 20.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -899,63 +976,71 @@ fun DashboardScreen(
                     }
                 }
 
-                // Account Number / ID Copy Card
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(ObsidianCardElevated)
-                        .border(1.dp, SunsetBorderBrush, RoundedCornerShape(14.dp))
-                        .padding(14.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                // Account Number / ID Copy Card with smooth crossfade on method change
+                AnimatedContent(
+                    targetState = method,
+                    transitionSpec = {
+                        fadeIn(tween(180)) togetherWith fadeOut(tween(140)) using SizeTransform(clip = false)
+                    },
+                    label = "checkout_method_card"
+                ) { activeMethod ->
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(ObsidianCardElevated)
+                            .border(1.dp, SunsetBorderBrush, RoundedCornerShape(14.dp))
+                            .padding(14.dp)
                     ) {
                         Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.weight(1f)
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            val accountNumber = state.paymentSettings.numberFor(method)
-                            PaymentMethodBadge(method = method, size = 34.dp)
-                            Spacer(Modifier.width(10.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(method.accountLabel, style = MaterialTheme.typography.bodyMedium)
-                                Text(
-                                    text = accountNumber,
-                                    style = MaterialTheme.typography.headlineSmall.copy(
-                                        color = SunsetGold,
-                                        fontFeatureSettings = TabularNumericStyle.fontFeatureSettings
-                                    )
-                                )
-                                Text(
-                                    text = if (method == PaymentMethod.BINANCE) {
-                                        "Send exact ${pkg.formattedUsdOrCents()}"
-                                    } else {
-                                        "Send exact ${pkg.formattedBdt()} (${pkg.formattedUsdOrCents()})"
-                                    },
-                                    style = MaterialTheme.typography.labelSmall.copy(color = EmeraldActive)
-                                )
-                                if (state.paymentSettings.paymentNote.isNotBlank()) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                val accountNumber = state.paymentSettings.numberFor(activeMethod)
+                                PaymentMethodBadge(method = activeMethod, size = 34.dp)
+                                Spacer(Modifier.width(10.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(activeMethod.accountLabel, style = MaterialTheme.typography.bodyMedium)
                                     Text(
-                                        text = state.paymentSettings.paymentNote,
-                                        style = MaterialTheme.typography.bodySmall.copy(color = TextSecondary)
+                                        text = accountNumber,
+                                        style = MaterialTheme.typography.headlineSmall.copy(
+                                            color = SunsetGold,
+                                            fontFeatureSettings = TabularNumericStyle.fontFeatureSettings
+                                        )
                                     )
+                                    Text(
+                                        text = if (activeMethod == PaymentMethod.BINANCE) {
+                                            "Send exact ${pkg.formattedUsdOrCents()}"
+                                        } else {
+                                            "Send exact ${pkg.formattedBdt()} (${pkg.formattedUsdOrCents()})"
+                                        },
+                                        style = MaterialTheme.typography.labelSmall.copy(color = EmeraldActive)
+                                    )
+                                    if (state.paymentSettings.paymentNote.isNotBlank()) {
+                                        Text(
+                                            text = state.paymentSettings.paymentNote,
+                                            style = MaterialTheme.typography.bodySmall.copy(color = TextSecondary)
+                                        )
+                                    }
                                 }
                             }
+                            val copyNumber = state.paymentSettings.numberFor(activeMethod)
+                            ShimmerGradientButton(
+                                text = "Copy",
+                                icon = Icons.Filled.ContentCopy,
+                                onClick = {
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                    cm.setPrimaryClip(ClipData.newPlainText(activeMethod.displayName, copyNumber))
+                                    Toast.makeText(context, "Copied $copyNumber", Toast.LENGTH_SHORT).show()
+                                },
+                                minHeight = 44.dp
+                            )
                         }
-                        val copyNumber = state.paymentSettings.numberFor(method)
-                        ShimmerGradientButton(
-                            text = "Copy",
-                            icon = Icons.Filled.ContentCopy,
-                            onClick = {
-                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                cm.setPrimaryClip(ClipData.newPlainText(method.displayName, copyNumber))
-                                Toast.makeText(context, "Copied $copyNumber", Toast.LENGTH_SHORT).show()
-                            },
-                            minHeight = 44.dp
-                        )
                     }
                 }
 

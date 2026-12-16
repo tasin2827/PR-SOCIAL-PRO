@@ -1,12 +1,25 @@
 package com.example.ui.components
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -51,6 +64,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -66,6 +80,7 @@ import com.example.ui.theme.TabularNumericStyle
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 val SunsetButtonGradient = ButtonBlueGradient
 
@@ -264,33 +279,136 @@ fun PulsingStatusDot(
     modifier: Modifier = Modifier
 ) {
     val infinite = rememberInfiniteTransition(label = "dot_pulse")
-    val alpha by infinite.animateFloat(
-        initialValue = if (active) 0.35f else 0.7f,
+    val coreAlpha by infinite.animateFloat(
+        initialValue = if (active) 0.55f else 0.7f,
         targetValue = 1f,
         animationSpec = infiniteRepeatable(
-            animation = tween(900),
+            animation = tween(900, easing = FastOutSlowInEasing),
             repeatMode = RepeatMode.Reverse
         ),
         label = "dot_alpha"
     )
+    val ringScale by infinite.animateFloat(
+        initialValue = 0.7f,
+        targetValue = 1.65f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(1400, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "dot_ring_scale"
+    )
+    val ringAlpha by infinite.animateFloat(
+        initialValue = 0.65f,
+        targetValue = 0f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(1400, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "dot_ring_alpha"
+    )
     Box(
-        modifier = modifier.size(16.dp),
+        modifier = modifier.size(18.dp),
         contentAlignment = Alignment.Center
     ) {
         if (active) {
             Box(
                 modifier = Modifier
-                    .size(16.dp)
+                    .size(12.dp)
+                    .graphicsLayer {
+                        scaleX = ringScale
+                        scaleY = ringScale
+                        alpha = ringAlpha
+                    }
+                    .border(1.5.dp, color, CircleShape)
+            )
+            Box(
+                modifier = Modifier
+                    .size(14.dp)
                     .clip(CircleShape)
-                    .background(color.copy(alpha = alpha * 0.28f))
+                    .background(color.copy(alpha = coreAlpha * 0.24f))
             )
         }
         Box(
             modifier = Modifier
                 .size(10.dp)
                 .clip(CircleShape)
-                .background(color.copy(alpha = if (active) alpha else 0.65f))
+                .background(color.copy(alpha = if (active) coreAlpha else 0.65f))
         )
+    }
+}
+
+@Composable
+fun AnimatedStatCounter(
+    text: String,
+    style: TextStyle,
+    modifier: Modifier = Modifier,
+    maxLines: Int = 1
+) {
+    AnimatedContent(
+        targetState = text,
+        transitionSpec = {
+            (slideInVertically(tween(220)) { -it / 3 } + fadeIn(tween(220))) togetherWith
+                (slideOutVertically(tween(170)) { it / 3 } + fadeOut(tween(160))) using
+                SizeTransform(clip = false)
+        },
+        label = "stat_counter",
+        modifier = modifier
+    ) { targetText ->
+        Text(
+            text = targetText,
+            style = style,
+            maxLines = maxLines,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+fun StaggeredCardReveal(
+    index: Int = 0,
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit
+) {
+    val alphaAnim = remember { Animatable(0f) }
+    val offsetYAnim = remember { Animatable(18f) }
+
+    LaunchedEffect(Unit) {
+        val delayMs = (index * 42L).coerceAtMost(210L)
+        if (delayMs > 0L) delay(delayMs)
+        launch {
+            alphaAnim.animateTo(1f, animationSpec = tween(240, easing = FastOutSlowInEasing))
+        }
+        launch {
+            offsetYAnim.animateTo(0f, animationSpec = tween(260, easing = FastOutSlowInEasing))
+        }
+    }
+
+    Box(
+        modifier = modifier.graphicsLayer {
+            alpha = alphaAnim.value
+            translationY = offsetYAnim.value
+        }
+    ) {
+        content()
+    }
+}
+
+@Composable
+fun AnimatedDialogEntrance(
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit
+) {
+    val visibleState = remember { MutableTransitionState(false).apply { targetState = true } }
+    AnimatedVisibility(
+        visibleState = visibleState,
+        enter = scaleIn(
+            initialScale = 0.92f,
+            animationSpec = tween(200, easing = FastOutSlowInEasing)
+        ) + fadeIn(tween(180)),
+        exit = scaleOut(targetScale = 0.95f) + fadeOut(tween(140)),
+        modifier = modifier
+    ) {
+        content()
     }
 }
 
@@ -301,6 +419,7 @@ fun BentoStatTile(
     valueColor: Color = TextPrimary,
     subtitle: String? = null,
     tabularValue: Boolean = false,
+    animateValue: Boolean = false,
     leadingBadge: (@Composable () -> Unit)? = null,
     footer: (@Composable () -> Unit)? = null,
     modifier: Modifier = Modifier
@@ -327,16 +446,25 @@ fun BentoStatTile(
                 )
             }
             Spacer(Modifier.height(5.dp))
-            Text(
-                text = value,
-                style = MaterialTheme.typography.titleMedium.copy(
-                    color = valueColor,
-                    fontWeight = FontWeight.Bold,
-                    fontFeatureSettings = if (tabularValue) TabularNumericStyle.fontFeatureSettings else null
-                ),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
+            val valueStyle = MaterialTheme.typography.titleMedium.copy(
+                color = valueColor,
+                fontWeight = FontWeight.Bold,
+                fontFeatureSettings = if (tabularValue) TabularNumericStyle.fontFeatureSettings else null
             )
+            if (animateValue) {
+                AnimatedStatCounter(
+                    text = value,
+                    style = valueStyle,
+                    maxLines = 1
+                )
+            } else {
+                Text(
+                    text = value,
+                    style = valueStyle,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
             if (!subtitle.isNullOrBlank()) {
                 Spacer(Modifier.height(2.dp))
                 Text(

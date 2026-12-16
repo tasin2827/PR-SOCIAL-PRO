@@ -4,6 +4,17 @@ import android.content.Intent
 import android.net.Uri
 import android.os.PowerManager
 import android.provider.Settings
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -32,6 +43,7 @@ import androidx.compose.material.icons.filled.NetworkCheck
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
@@ -57,6 +69,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
@@ -69,9 +82,13 @@ import com.example.proxy.UpstreamProxyType
 import com.example.service.AutomationForegroundService
 import com.example.stats.StatsRepository
 import com.example.ui.components.AlarmSpeakerBadge
+import com.example.ui.components.AnimatedDialogEntrance
 import com.example.ui.components.ObsidianCard
 import com.example.ui.components.ProxyShieldBadge
+import com.example.ui.components.PulsingStatusDot
 import com.example.ui.components.ShimmerGradientButton
+import com.example.ui.components.StaggeredCardReveal
+import com.example.ui.theme.ButtonBlueGlow
 import com.example.ui.theme.CrimsonError
 import com.example.ui.theme.EmeraldActive
 import com.example.ui.theme.JetBrainsMonoFamily
@@ -166,48 +183,84 @@ fun ProxySettingsScreen(
             Text("Proxy & Engine Settings", style = MaterialTheme.typography.headlineLarge)
 
             // Proxy Status + Verify IP Card
-            ObsidianCard {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    ProxyShieldBadge(isError = proxyState.isFailSafeBlocked, size = 34.dp)
-                    Spacer(Modifier.width(10.dp))
+            StaggeredCardReveal(index = 0) {
+                ObsidianCard {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            ProxyShieldBadge(isError = proxyState.isFailSafeBlocked, size = 34.dp)
+                            Spacer(Modifier.width(10.dp))
+                            Text(
+                                text = proxyState.statusText,
+                                style = MaterialTheme.typography.bodyMedium.copy(
+                                    color = if (proxyState.isFailSafeBlocked) CrimsonError else TextPrimary
+                                )
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        if (proxyState.isVerifyingIp) {
+                            val syncTransition = rememberInfiniteTransition(label = "proxy_sync_rot")
+                            val angle by syncTransition.animateFloat(
+                                initialValue = 0f,
+                                targetValue = 360f,
+                                animationSpec = infiniteRepeatable(
+                                    animation = tween(900, easing = LinearEasing),
+                                    repeatMode = RepeatMode.Restart
+                                ),
+                                label = "sync_angle"
+                            )
+                            Icon(
+                                imageVector = Icons.Filled.Sync,
+                                contentDescription = "Verifying IP",
+                                tint = ButtonBlueGlow,
+                                modifier = Modifier.graphicsLayer { rotationZ = angle }
+                            )
+                        } else {
+                            PulsingStatusDot(
+                                color = if (proxyState.isFailSafeBlocked) CrimsonError else EmeraldActive,
+                                active = !proxyState.isFailSafeBlocked
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
                     Text(
-                        text = proxyState.statusText,
-                        style = MaterialTheme.typography.bodyMedium.copy(
-                            color = if (proxyState.isFailSafeBlocked) CrimsonError else TextPrimary
+                        text = proxyState.verifiedIpText,
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            color = TextSecondary,
+                            fontFamily = JetBrainsMonoFamily
                         )
                     )
-                }
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    text = proxyState.verifiedIpText,
-                    style = MaterialTheme.typography.labelSmall.copy(
-                        color = TextSecondary,
-                        fontFamily = JetBrainsMonoFamily
-                    )
-                )
-                Spacer(Modifier.height(10.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    ShimmerGradientButton(
-                        text = "Apply Proxy",
-                        onClick = { scope.launch { service.proxyManager.applyProxy() } },
-                        modifier = Modifier.weight(1f),
-                        testTag = "apply_proxy_button"
-                    )
-                    ShimmerGradientButton(
-                        text = "Verify App IP",
-                        icon = Icons.Filled.NetworkCheck,
-                        isLoading = proxyState.isVerifyingIp,
-                        onClick = { scope.launch { service.proxyManager.verifyCurrentIp() } },
-                        modifier = Modifier.weight(1f),
-                        testTag = "verify_ip_button"
-                    )
+                    Spacer(Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        ShimmerGradientButton(
+                            text = "Apply Proxy",
+                            onClick = { scope.launch { service.proxyManager.applyProxy() } },
+                            modifier = Modifier.weight(1f),
+                            testTag = "apply_proxy_button"
+                        )
+                        ShimmerGradientButton(
+                            text = "Verify App IP",
+                            icon = Icons.Filled.NetworkCheck,
+                            isLoading = proxyState.isVerifyingIp,
+                            onClick = { scope.launch { service.proxyManager.verifyCurrentIp() } },
+                            modifier = Modifier.weight(1f),
+                            testTag = "verify_ip_button"
+                        )
+                    }
                 }
             }
 
             // Mode Selector Card
+            StaggeredCardReveal(index = 1) {
             ObsidianCard {
                 Text("Connection Mode", style = MaterialTheme.typography.titleMedium)
                 Spacer(Modifier.height(10.dp))
@@ -224,7 +277,15 @@ fun ProxySettingsScreen(
                     }
                 }
 
-                when (proxyState.mode) {
+                AnimatedContent(
+                    targetState = proxyState.mode,
+                    transitionSpec = {
+                        fadeIn(tween(180)) togetherWith fadeOut(tween(140)) using SizeTransform(clip = false)
+                    },
+                    label = "proxy_mode_panel"
+                ) { activeMode ->
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        when (activeMode) {
                     ProxyMode.DIRECT -> {
                         Spacer(Modifier.height(12.dp))
                         Text(
@@ -338,6 +399,9 @@ fun ProxySettingsScreen(
                         }
                     }
                 }
+                }
+            }
+            }
             }
 
             if (proxyState.savedProfiles.isNotEmpty()) {
@@ -501,6 +565,7 @@ fun ProxySettingsScreen(
             containerColor = ObsidianCardSolid,
             title = { Text("Select NordVPN Country (${proxyState.nordCountries.size})", color = TextPrimary) },
             text = {
+                AnimatedDialogEntrance {
                 Column(modifier = Modifier.height(360.dp)) {
                     OutlinedTextField(
                         value = countrySearch,
@@ -536,6 +601,7 @@ fun ProxySettingsScreen(
                             }
                         }
                     }
+                }
                 }
             },
             confirmButton = {

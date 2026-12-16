@@ -67,14 +67,15 @@ fun HumanTouchSpeedDialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
-        Surface(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 18.dp),
-            shape = RoundedCornerShape(20.dp),
-            color = DashboardCardColor,
-            border = BorderStroke(1.dp, DashboardCardBorder)
-        ) {
+        AnimatedDialogEntrance {
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 18.dp),
+                shape = RoundedCornerShape(20.dp),
+                color = DashboardCardColor,
+                border = BorderStroke(1.dp, DashboardCardBorder)
+            ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -302,6 +303,7 @@ fun HumanTouchSpeedDialog(
                     testTag = "human_touch_dialog_done"
                 )
             }
+        }
         }
     }
 }
