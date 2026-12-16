@@ -417,7 +417,7 @@ object PrSocialJsScripts {
         }
 
         function collectCategoryNetworkPills() {
-            var maxStripBottom = Math.min(window.innerHeight * 0.42, 420);
+            var maxStripBottom = window.innerHeight * 0.38;
             var candidates = document.querySelectorAll('button, a, [role="button"], div, span');
             var stripContainer = null;
             var allCardRect = null;
@@ -427,9 +427,9 @@ object PrSocialJsScripts {
                 var c = candidates[j];
                 if (!isElVisible(c)) continue;
                 var txt = (c.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
-                if (!/^all\b/.test(txt) || txt.length > 16) continue;
+                if (txt !== 'all') continue;
                 var cr = c.getBoundingClientRect();
-                if (cr.top < 45 || cr.bottom > maxStripBottom) continue;
+                if (cr.top < 50 || cr.bottom > maxStripBottom) continue;
                 if (cr.width < 24 || cr.width > 190 || cr.height < 12 || cr.height > 160) continue;
 
                 // Walk up at most 3 ancestors to lock onto the square "All" card whose parent is the horizontal strip
@@ -437,7 +437,7 @@ object PrSocialJsScripts {
                 for (var up = 0; up < 3 && card && card.parentElement && card.parentElement !== document.body; up++) {
                     var p = card.parentElement;
                     var cardRect = card.getBoundingClientRect();
-                    if (cardRect.top >= 45 && cardRect.bottom <= maxStripBottom &&
+                    if (cardRect.top >= 50 && cardRect.bottom <= maxStripBottom &&
                         cardRect.width >= 36 && cardRect.width <= 190 &&
                         cardRect.height >= 40 && cardRect.height <= 165 &&
                         p.children.length >= 2 && p.children.length <= 6) {
@@ -446,7 +446,7 @@ object PrSocialJsScripts {
                             var sib = p.children[s];
                             if (!isElVisible(sib)) continue;
                             var sr = sib.getBoundingClientRect();
-                            if (sr.top >= 45 && sr.bottom <= maxStripBottom &&
+                            if (sr.top >= 50 && sr.bottom <= maxStripBottom &&
                                 sr.width >= 36 && sr.width <= 190 &&
                                 sr.height >= 40 && sr.height <= 165 &&
                                 Math.abs(sr.top - cardRect.top) < 36) {
@@ -470,7 +470,7 @@ object PrSocialJsScripts {
                     var child = stripContainer.children[k];
                     if (!isElVisible(child)) continue;
                     var r = child.getBoundingClientRect();
-                    if (r.top < 45 || r.bottom > maxStripBottom) continue;
+                    if (r.top < 50 || r.bottom > maxStripBottom) continue;
                     if (r.width < 36 || r.width > 190 || r.height < 40 || r.height > 165) continue;
                     if (r.left <= allCardRect.right - 6 || Math.abs(r.top - allCardRect.top) >= 36) continue;
                     var stxt = (child.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();

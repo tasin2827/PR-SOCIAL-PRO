@@ -16,6 +16,7 @@ import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
@@ -24,7 +25,10 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -51,6 +55,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CardGiftcard
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Image
@@ -59,6 +64,7 @@ import androidx.compose.material.icons.filled.NotificationsOff
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.ShoppingBag
+import androidx.compose.material.icons.filled.TouchApp
 import androidx.compose.material.icons.filled.Verified
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
@@ -82,15 +88,23 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -105,6 +119,7 @@ import com.example.stats.StatsRepository
 import com.example.subscription.PaymentMethod
 import com.example.subscription.SubscriptionPackage
 import com.example.subscription.SubscriptionViewModel
+import com.example.ui.components.AnimatedDialogEntrance
 import com.example.ui.components.AnimatedStatCounter
 import com.example.ui.components.BentoStatTile
 import com.example.ui.components.HoldToStopButton
@@ -136,6 +151,8 @@ import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import kotlinx.coroutines.flow.MutableStateFlow
 import java.util.Locale
+import kotlin.math.PI
+import kotlin.math.sin
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -550,6 +567,15 @@ fun DashboardScreen(
                 }
             }
 
+            // Video-Like Looping Workflow Storyboard Card (~160.dp)
+            item {
+                StaggeredCardReveal(index = 2) {
+                    DashboardWorkflowAnimationCard(
+                        isRunning = engineState.status == EngineStatus.RUNNING
+                    )
+                }
+            }
+
             if (state.isPlanActive) {
                 item {
                     StaggeredCardReveal(index = 2) {
@@ -945,6 +971,7 @@ fun DashboardScreen(
             sheetState = sheetState,
             containerColor = ObsidianCardSolid
         ) {
+            AnimatedDialogEntrance {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1117,6 +1144,7 @@ fun DashboardScreen(
 
                 Spacer(Modifier.height(16.dp))
             }
+            }
         }
     }
 
@@ -1152,5 +1180,635 @@ private fun formatRemainingMs(ms: Long): String {
         String.format(Locale.US, "%dd %02dh %02dm", days, hours, mins)
     } else {
         String.format(Locale.US, "%02d:%02d:%02d", hours, mins, secs)
+    }
+}
+
+@Composable
+private fun DashboardWorkflowAnimationCard(
+    isRunning: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val infinite = rememberInfiniteTransition(label = "dashboard_workflow_loop")
+    val progress by infinite.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 6000, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "workflow_progress"
+    )
+
+    val sceneIndex = when {
+        progress < 0.25f -> 0
+        progress < 0.52f -> 1
+        progress < 0.80f -> 2
+        else -> 3
+    }
+
+    val sceneLabel = when (sceneIndex) {
+        0 -> "01 • CATEGORY SCAN"
+        1 -> "02 • HUMAN TOUCH FOLLOW"
+        2 -> "03 • WALLET TRANSFER"
+        else -> "04 • 24/7 ENGINE PULSE"
+    }
+
+    val cardBg = Color(0xFF0A1120)
+    val borderBlue = Color(0xFF2563EB)
+    val cyanLaser = Color(0xFF38BDF8)
+    val cardShape = RoundedCornerShape(20.dp)
+
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(164.dp)
+            .testTag("dashboard_workflow_animation_card")
+            .clip(cardShape)
+            .background(cardBg)
+            .border(1.dp, borderBlue.copy(alpha = 0.52f), cardShape)
+            .drawBehind {
+                val auroraX = size.width * (0.22f + 0.56f * progress)
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(
+                            borderBlue.copy(alpha = 0.22f),
+                            cyanLaser.copy(alpha = 0.08f),
+                            Color.Transparent
+                        )
+                    ),
+                    radius = size.width * 0.55f,
+                    center = Offset(auroraX, size.height * 0.45f)
+                )
+            }
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.SpaceBetween
+        ) {
+            // Top micro-header
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(7.dp)
+                ) {
+                    PulsingStatusDot(
+                        color = if (isRunning) EmeraldActive else cyanLaser,
+                        active = true
+                    )
+                    Text(
+                        text = sceneLabel,
+                        fontFamily = FontFamily.SansSerif,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = cyanLaser,
+                        letterSpacing = 0.8.sp,
+                        maxLines = 1
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(borderBlue.copy(alpha = 0.18f))
+                        .border(1.dp, borderBlue.copy(alpha = 0.45f), RoundedCornerShape(999.dp))
+                        .padding(horizontal = 9.dp, vertical = 3.dp)
+                ) {
+                    Text(
+                        text = if (isRunning) "LIVE FLOW" else "AUTO DEMO",
+                        fontFamily = FontFamily.SansSerif,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = TextPrimary
+                    )
+                }
+            }
+
+            // Center 4-scene animated stage with smooth crossfade transitions
+            AnimatedContent(
+                targetState = sceneIndex,
+                transitionSpec = {
+                    (fadeIn(tween(220)) + slideInHorizontally(tween(240)) { it / 14 }) togetherWith
+                        (fadeOut(tween(180)) + slideOutHorizontally(tween(180)) { -it / 14 })
+                },
+                label = "workflow_scene_transition",
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+            ) { activeScene ->
+                Box(
+                    modifier = Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.Center
+                ) {
+                    when (activeScene) {
+                    0 -> {
+                        val t = (progress / 0.25f).coerceIn(0f, 1f)
+                        val igLocked = t >= 0.48f
+                        val lockRingScale = if (igLocked) {
+                            1f + ((t - 0.48f) / 0.52f) * 0.45f
+                        } else 1f
+                        val lockRingAlpha = if (igLocked) {
+                            (1f - (t - 0.48f) / 0.52f).coerceIn(0f, 1f)
+                        } else 0f
+
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(58.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    // All chip
+                                    Box(
+                                        modifier = Modifier
+                                            .size(width = 52.dp, height = 46.dp)
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(Color(0xFF131D35))
+                                            .border(1.dp, Color.White.copy(alpha = 0.10f), RoundedCornerShape(12.dp)),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = "All",
+                                            fontFamily = FontFamily.SansSerif,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = TextMuted
+                                        )
+                                    }
+
+                                    // Instagram category tile with pulse lock ring
+                                    Box(contentAlignment = Alignment.Center) {
+                                        if (igLocked) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(54.dp)
+                                                    .graphicsLayer {
+                                                        scaleX = lockRingScale
+                                                        scaleY = lockRingScale
+                                                        alpha = lockRingAlpha
+                                                    }
+                                                    .border(2.dp, cyanLaser, RoundedCornerShape(14.dp))
+                                            )
+                                        }
+                                        Box(
+                                            modifier = Modifier
+                                                .size(width = 62.dp, height = 50.dp)
+                                                .graphicsLayer {
+                                                    val s = if (igLocked) 1.07f else 1f
+                                                    scaleX = s
+                                                    scaleY = s
+                                                }
+                                                .clip(RoundedCornerShape(13.dp))
+                                                .background(if (igLocked) Color(0xFF132447) else Color(0xFF131D35))
+                                                .border(
+                                                    width = if (igLocked) 1.6.dp else 1.dp,
+                                                    color = if (igLocked) cyanLaser else Color.White.copy(alpha = 0.14f),
+                                                    shape = RoundedCornerShape(13.dp)
+                                                ),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            InstagramLogoBadge(size = 28.dp)
+                                        }
+                                    }
+
+                                    // TG chip
+                                    Box(
+                                        modifier = Modifier
+                                            .size(width = 52.dp, height = 46.dp)
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(Color(0xFF131D35))
+                                            .border(1.dp, Color.White.copy(alpha = 0.10f), RoundedCornerShape(12.dp)),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = "TG",
+                                            fontFamily = FontFamily.SansSerif,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = TextMuted
+                                        )
+                                    }
+                                }
+
+                                // Sweeping cyan laser scanner line across tiles
+                                Canvas(modifier = Modifier.fillMaxSize()) {
+                                    val scanX = size.width * (0.14f + 0.72f * (t / 0.56f).coerceIn(0f, 1f))
+                                    val beamAlpha = if (t < 0.65f) 0.9f else (1f - (t - 0.65f) / 0.35f).coerceIn(0f, 1f)
+                                    drawLine(
+                                        brush = Brush.verticalGradient(
+                                            colors = listOf(
+                                                Color.Transparent,
+                                                cyanLaser.copy(alpha = beamAlpha),
+                                                Color.White.copy(alpha = beamAlpha * 0.9f),
+                                                cyanLaser.copy(alpha = beamAlpha),
+                                                Color.Transparent
+                                            )
+                                        ),
+                                        start = Offset(scanX, 0f),
+                                        end = Offset(scanX, size.height),
+                                        strokeWidth = 3.dp.toPx(),
+                                        cap = StrokeCap.Round
+                                    )
+                                }
+                            }
+                            Text(
+                                text = if (igLocked) "Instagram Logo Locked ✓" else "Detecting IG Tasks...",
+                                fontFamily = FontFamily.SansSerif,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = if (igLocked) EmeraldActive else TextSecondary
+                            )
+                        }
+                    }
+
+                    1 -> {
+                        val t = ((progress - 0.25f) / 0.27f).coerceIn(0f, 1f)
+                        val tapped = t >= 0.45f
+                        val rippleProgress = if (tapped) ((t - 0.45f) / 0.55f).coerceIn(0f, 1f) else 0f
+                        val buttonBounce = when {
+                            t in 0.40f..0.48f -> 0.90f
+                            t in 0.48f..0.60f -> 1.06f
+                            else -> 1f
+                        }
+
+                        Box(
+                            modifier = Modifier.fillMaxSize(),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(Color(0xFF111B33))
+                                    .border(1.dp, borderBlue.copy(alpha = 0.35f), RoundedCornerShape(14.dp))
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    InstagramLogoBadge(size = 32.dp)
+                                    Column {
+                                        Text(
+                                            text = "@creator_studio",
+                                            fontFamily = FontFamily.SansSerif,
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = TextPrimary
+                                        )
+                                        Text(
+                                            text = if (tapped) "Human tap verified" else "Opening IG profile...",
+                                            fontFamily = FontFamily.SansSerif,
+                                            fontSize = 11.sp,
+                                            color = if (tapped) EmeraldActive else TextMuted
+                                        )
+                                    }
+                                }
+
+                                Box(contentAlignment = Alignment.Center) {
+                                    // Dual expanding ripple rings on tap
+                                    if (tapped) {
+                                        val s1 = 0.4f + 1.3f * rippleProgress
+                                        val a1 = (1f - rippleProgress).coerceIn(0f, 1f) * 0.7f
+                                        val r2 = (rippleProgress - 0.16f).coerceIn(0f, 1f)
+                                        val s2 = 0.4f + 1.3f * r2
+                                        val a2 = (1f - r2).coerceIn(0f, 1f) * 0.45f
+                                        Box(
+                                            modifier = Modifier
+                                                .size(width = 78.dp, height = 30.dp)
+                                                .graphicsLayer {
+                                                    scaleX = s1
+                                                    scaleY = s1
+                                                    alpha = a1
+                                                }
+                                                .border(1.5.dp, EmeraldActive, RoundedCornerShape(999.dp))
+                                        )
+                                        if (r2 > 0f) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(width = 78.dp, height = 30.dp)
+                                                    .graphicsLayer {
+                                                        scaleX = s2
+                                                        scaleY = s2
+                                                        alpha = a2
+                                                    }
+                                                    .border(1.dp, cyanLaser, RoundedCornerShape(999.dp))
+                                            )
+                                        }
+                                    }
+
+                                    Box(
+                                        modifier = Modifier
+                                            .graphicsLayer {
+                                                scaleX = buttonBounce
+                                                scaleY = buttonBounce
+                                            }
+                                            .clip(RoundedCornerShape(999.dp))
+                                            .background(
+                                                if (tapped) EmeraldActive.copy(alpha = 0.22f)
+                                                else borderBlue
+                                            )
+                                            .border(
+                                                1.dp,
+                                                if (tapped) EmeraldActive else cyanLaser.copy(alpha = 0.6f),
+                                                RoundedCornerShape(999.dp)
+                                            )
+                                            .padding(horizontal = 13.dp, vertical = 6.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = if (tapped) "Following ✓" else "Follow",
+                                            fontFamily = FontFamily.SansSerif,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = if (tapped) EmeraldActive else Color.White
+                                        )
+                                    }
+                                }
+                            }
+
+                            // Animated gliding cursor/finger approaching Follow pill
+                            val cursorApproach = (t / 0.44f).coerceIn(0f, 1f)
+                            val cursorAlpha = if (t < 0.72f) 1f else (1f - (t - 0.72f) / 0.28f).coerceIn(0f, 1f)
+                            Icon(
+                                imageVector = Icons.Filled.TouchApp,
+                                contentDescription = null,
+                                tint = Color.White,
+                                modifier = Modifier
+                                    .align(Alignment.BottomEnd)
+                                    .padding(end = 26.dp, bottom = 4.dp)
+                                    .size(20.dp)
+                                    .graphicsLayer {
+                                        translationX = (1f - cursorApproach) * 28f
+                                        translationY = (1f - cursorApproach) * 18f
+                                        val pressScale = if (t in 0.42f..0.52f) 0.84f else 1f
+                                        scaleX = pressScale
+                                        scaleY = pressScale
+                                        alpha = cursorAlpha
+                                    }
+                            )
+                        }
+                    }
+
+                    2 -> {
+                        val t = ((progress - 0.52f) / 0.28f).coerceIn(0f, 1f)
+                        val sparkT = (t / 0.64f).coerceIn(0f, 1f)
+                        val arrived = t >= 0.60f
+                        val popT = if (arrived) ((t - 0.60f) / 0.40f).coerceIn(0f, 1f) else 0f
+
+                        Box(
+                            modifier = Modifier.fillMaxSize(),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                // Left IG Checked Node
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(44.dp)
+                                            .clip(RoundedCornerShape(13.dp))
+                                            .background(Color(0xFF131D35))
+                                            .border(1.dp, borderBlue.copy(alpha = 0.55f), RoundedCornerShape(13.dp)),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        InstagramLogoBadge(size = 24.dp)
+                                    }
+                                    Text(
+                                        text = "IG ✓",
+                                        fontFamily = FontFamily.SansSerif,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = EmeraldActive
+                                    )
+                                }
+
+                                // Curved blue-to-gold bezier trail + glowing spark
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(68.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Canvas(modifier = Modifier.fillMaxSize()) {
+                                        val p0 = Offset(8.dp.toPx(), size.height * 0.62f)
+                                        val p1 = Offset(size.width * 0.5f, size.height * 0.08f)
+                                        val p2 = Offset(size.width - 8.dp.toPx(), size.height * 0.62f)
+
+                                        val curvePath = Path().apply {
+                                            moveTo(p0.x, p0.y)
+                                            quadraticTo(p1.x, p1.y, p2.x, p2.y)
+                                        }
+                                        drawPath(
+                                            path = curvePath,
+                                            brush = Brush.horizontalGradient(
+                                                colors = listOf(
+                                                    borderBlue.copy(alpha = 0.45f),
+                                                    cyanLaser.copy(alpha = 0.65f),
+                                                    SunsetGold.copy(alpha = 0.85f)
+                                                )
+                                            ),
+                                            style = Stroke(width = 2.5.dp.toPx(), cap = StrokeCap.Round)
+                                        )
+
+                                        // Quadratic Bezier point B(s)
+                                        val u = 1f - sparkT
+                                        val bx = u * u * p0.x + 2f * u * sparkT * p1.x + sparkT * sparkT * p2.x
+                                        val by = u * u * p0.y + 2f * u * sparkT * p1.y + sparkT * sparkT * p2.y
+                                        val sparkCenter = Offset(bx, by)
+
+                                        drawCircle(
+                                            brush = Brush.radialGradient(
+                                                colors = listOf(
+                                                    SunsetGold.copy(alpha = 0.75f),
+                                                    cyanLaser.copy(alpha = 0.25f),
+                                                    Color.Transparent
+                                                ),
+                                                center = sparkCenter,
+                                                radius = 16.dp.toPx()
+                                            ),
+                                            radius = 16.dp.toPx(),
+                                            center = sparkCenter
+                                        )
+                                        drawCircle(
+                                            color = Color.White,
+                                            radius = 4.dp.toPx(),
+                                            center = sparkCenter
+                                        )
+                                    }
+
+                                    // Floating +$0.0024 & On Review pop
+                                    if (arrived) {
+                                        Column(
+                                            horizontalAlignment = Alignment.CenterHorizontally,
+                                            modifier = Modifier.graphicsLayer {
+                                                translationY = -(popT * 14f)
+                                                val s = if (popT < 0.35f) 0.75f + (popT / 0.35f) * 0.30f else 1.05f
+                                                scaleX = s
+                                                scaleY = s
+                                                alpha = if (popT < 0.8f) 1f else ((1f - popT) / 0.2f).coerceIn(0f, 1f)
+                                            }
+                                        ) {
+                                            Text(
+                                                text = "+\$0.0024",
+                                                fontFamily = FontFamily.SansSerif,
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.ExtraBold,
+                                                color = SunsetGold
+                                            )
+                                            Text(
+                                                text = "On Review ✓",
+                                                fontFamily = FontFamily.SansSerif,
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = EmeraldActive
+                                            )
+                                        }
+                                    }
+                                }
+
+                                // Right PR Wallet Node
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(44.dp)
+                                            .graphicsLayer {
+                                                val s = if (arrived) 1.08f else 1f
+                                                scaleX = s
+                                                scaleY = s
+                                            }
+                                            .clip(RoundedCornerShape(13.dp))
+                                            .background(Color(0xFF131D35))
+                                            .border(
+                                                width = if (arrived) 1.5.dp else 1.dp,
+                                                color = if (arrived) SunsetGold else borderBlue.copy(alpha = 0.55f),
+                                                shape = RoundedCornerShape(13.dp)
+                                            ),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        PrBrandBadge(size = 24.dp)
+                                    }
+                                    Text(
+                                        text = "PR Wallet",
+                                        fontFamily = FontFamily.SansSerif,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (arrived) SunsetGold else TextSecondary
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    else -> {
+                        val t = if (progress < 0.25f) 1f else ((progress - 0.80f) / 0.20f).coerceIn(0f, 1f)
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Canvas(
+                                modifier = Modifier
+                                    .fillMaxWidth(0.72f)
+                                    .height(44.dp)
+                            ) {
+                                val barCount = 11
+                                val gap = 6.dp.toPx()
+                                val barW = (size.width - gap * (barCount - 1)) / barCount
+                                for (i in 0 until barCount) {
+                                    val phase = i * 0.55f
+                                    val wave = (0.32f + 0.68f * ((sin(t * 2f * PI.toFloat() + phase) + 1f) * 0.5f))
+                                    val barH = size.height * wave
+                                    val left = i * (barW + gap)
+                                    val top = (size.height - barH) * 0.5f
+                                    drawRoundRect(
+                                        brush = Brush.verticalGradient(
+                                            colors = listOf(
+                                                cyanLaser,
+                                                borderBlue,
+                                                EmeraldActive.copy(alpha = 0.85f)
+                                            )
+                                        ),
+                                        topLeft = Offset(left, top),
+                                        size = Size(barW, barH),
+                                        cornerRadius = CornerRadius(barW / 2f, barW / 2f)
+                                    )
+                                }
+                            }
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                if (isRunning) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Check,
+                                        contentDescription = null,
+                                        tint = EmeraldActive,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                }
+                                Text(
+                                    text = if (isRunning) {
+                                        "⚡ Engine Active • Human-Touch Flow"
+                                    } else {
+                                        "✨ 24/7 Smart Automation Ready"
+                                    },
+                                    fontFamily = FontFamily.SansSerif,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (isRunning) EmeraldActive else TextPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
+                }
+            }
+
+            // Clean Footer Micro-Bar (6-second loop progress hairline)
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(2.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(Color.White.copy(alpha = 0.08f))
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth(progress.coerceIn(0.02f, 1f))
+                        .fillMaxHeight()
+                        .background(
+                            Brush.horizontalGradient(
+                                colors = listOf(borderBlue, cyanLaser, SunsetGold)
+                            )
+                        )
+                )
+            }
+        }
     }
 }
