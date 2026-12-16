@@ -24,6 +24,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import android.provider.Settings
 import android.view.Gravity
 import android.view.WindowManager
@@ -58,6 +59,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
 import java.text.SimpleDateFormat
@@ -93,6 +95,7 @@ class AutomationForegroundService : Service() {
     private var overlayScreenH: Int = 0
     private var overlayWindowManager: WindowManager? = null
     private var mediaSession: MediaSession? = null
+    private var mediaSessionStartMs: Long = 0L
     private var silentAudioTrack: AudioTrack? = null
     private var audioKeepAliveJob: Job? = null
     private var screenStateReceiver: BroadcastReceiver? = null
@@ -582,19 +585,30 @@ class AutomationForegroundService : Service() {
                     if (engine.isRunning() || isServiceRunning) {
                         acquireWakeLocks()
                         startSilentMediaKeepAlive()
-                        if ((!isAppInForeground || !isScreenInteractive()) && overlayRoot == null) {
-                            attachFullViewport1PxOverlayHost()
+                        if (!isAppInForeground || !isScreenInteractive()) {
+                            val vp = overlayViewport
+                            if (overlayRoot == null || vp == null) {
+                                attachFullViewport1PxOverlayHost()
+                            } else if (webViewManager.mainWebView.parent !== vp ||
+                                webViewManager.viewerWebView.parent !== vp
+                            ) {
+                                webViewManager.attachToOverlayViewport(vp, overlayScreenW, overlayScreenH)
+                            }
                         }
                         webViewManager.keepWebViewsAwake()
                     }
                 } catch (_: Exception) {
                 }
-                delay(2_000L)
+                delay(1_500L)
             }
         }
     }
 
     private fun startSilentMediaKeepAlive() {
+        if (mediaSessionStartMs <= 0L) {
+            mediaSessionStartMs = SystemClock.elapsedRealtime()
+        }
+        val playbackPos = (SystemClock.elapsedRealtime() - mediaSessionStartMs).coerceAtLeast(0L)
         if (mediaSession == null) {
             try {
                 val session = MediaSession(this, "PRSocialProKeepAlive").apply {
@@ -605,7 +619,7 @@ class AutomationForegroundService : Service() {
                     )
                     val playbackState = PlaybackState.Builder()
                         .setActions(PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE)
-                        .setState(PlaybackState.STATE_PLAYING, 0L, 1.0f)
+                        .setState(PlaybackState.STATE_PLAYING, playbackPos, 1.0f)
                         .build()
                     setPlaybackState(playbackState)
                     isActive = true
@@ -617,7 +631,7 @@ class AutomationForegroundService : Service() {
             try {
                 val playbackState = PlaybackState.Builder()
                     .setActions(PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE)
-                    .setState(PlaybackState.STATE_PLAYING, 0L, 1.0f)
+                    .setState(PlaybackState.STATE_PLAYING, playbackPos, 1.0f)
                     .build()
                 mediaSession?.setPlaybackState(playbackState)
                 mediaSession?.isActive = true
@@ -632,10 +646,7 @@ class AutomationForegroundService : Service() {
                     sampleRate,
                     AudioFormat.CHANNEL_OUT_MONO,
                     AudioFormat.ENCODING_PCM_16BIT
-                ).coerceAtLeast(1600)
-                val frameCount = maxOf(sampleRate / 2, (minBytes + 1) / 2)
-                val bufferBytes = frameCount * 2
-                val silence = ShortArray(frameCount)
+                ).coerceAtLeast(3200)
                 val attrs = AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_MEDIA)
                     .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
@@ -648,35 +659,48 @@ class AutomationForegroundService : Service() {
                 val track = AudioTrack.Builder()
                     .setAudioAttributes(attrs)
                     .setAudioFormat(format)
-                    .setBufferSizeInBytes(bufferBytes)
-                    .setTransferMode(AudioTrack.MODE_STATIC)
+                    .setBufferSizeInBytes(minBytes * 2)
+                    .setTransferMode(AudioTrack.MODE_STREAM)
                     .build()
-                track.write(silence, 0, silence.size)
-                track.setLoopPoints(0, frameCount, -1)
-                track.setVolume(0.001f)
+                track.setVolume(0.0005f)
                 track.play()
                 silentAudioTrack = track
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
             }
         }
 
         if (audioKeepAliveJob?.isActive != true) {
-            audioKeepAliveJob = serviceScope.launch {
-                while (true) {
-                    delay(10_000L)
-                    if (!isServiceRunning && !engine.isRunning()) break
+            audioKeepAliveJob = serviceScope.launch(Dispatchers.IO) {
+                val silentChunk = ByteArray(1600) // ~100ms of 8kHz 16-bit mono PCM silence
+                var tickCount = 0
+                while (isActive && (isServiceRunning || engine.isRunning())) {
                     try {
-                        silentAudioTrack?.let { tr ->
+                        val tr = silentAudioTrack
+                        if (tr != null) {
                             if (tr.playState != AudioTrack.PLAYSTATE_PLAYING) {
                                 tr.play()
                             }
+                            val written = tr.write(silentChunk, 0, silentChunk.size, AudioTrack.WRITE_BLOCKING)
+                            if (written < 0) {
+                                delay(250L)
+                            }
+                        } else {
+                            delay(500L)
                         }
-                        val st = PlaybackState.Builder()
-                            .setActions(PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE)
-                            .setState(PlaybackState.STATE_PLAYING, 0L, 1.0f)
-                            .build()
-                        mediaSession?.setPlaybackState(st)
-                    } catch (_: Exception) {
+                        tickCount++
+                        if (tickCount % 40 == 0) {
+                            val pos = (SystemClock.elapsedRealtime() - mediaSessionStartMs).coerceAtLeast(0L)
+                            val st = PlaybackState.Builder()
+                                .setActions(PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE)
+                                .setState(PlaybackState.STATE_PLAYING, pos, 1.0f)
+                                .build()
+                            mediaSession?.setPlaybackState(st)
+                            mediaSession?.isActive = true
+                        }
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Throwable) {
+                        delay(500L)
                     }
                 }
             }
@@ -818,6 +842,20 @@ class AutomationForegroundService : Service() {
             overlayRoot = outer
             overlayViewport = innerViewport
             _overlayActive.value = true
+
+            // Guard against Activity Compose update stealing WebViews back on ON_PAUSE/ON_STOP frame
+            val reclaimIfNeeded = Runnable {
+                val vp = overlayViewport
+                if (vp != null && (!isAppInForeground || !isScreenInteractive()) && (isServiceRunning || engine.isRunning())) {
+                    if (webViewManager.mainWebView.parent !== vp || webViewManager.viewerWebView.parent !== vp) {
+                        webViewManager.attachToOverlayViewport(vp, overlayScreenW, overlayScreenH)
+                    } else {
+                        webViewManager.keepWebViewsAwake()
+                    }
+                }
+            }
+            mainHandler.postDelayed(reclaimIfNeeded, 150L)
+            mainHandler.postDelayed(reclaimIfNeeded, 450L)
         } catch (_: Exception) {
             webViewManager.detachFromOverlayViewport(innerViewport)
             overlayWindowManager = null
@@ -859,8 +897,7 @@ class AutomationForegroundService : Service() {
                 startForeground(
                     NOTIFICATION_ID,
                     notification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC or
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
                 )
             } else {
                 startForeground(NOTIFICATION_ID, notification)
@@ -914,6 +951,7 @@ class AutomationForegroundService : Service() {
             .setContentText(content)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setContentIntent(pi)
             .addAction(android.R.drawable.ic_media_pause, "Stop", stopPi)
             .build()
@@ -952,6 +990,18 @@ class AutomationForegroundService : Service() {
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+            fgsType == ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC &&
+            (isServiceRunning || engine.isRunning())
+        ) {
+            try {
+                promoteToForeground("PR Social Pro 24/7 Active")
+                StatsRepository.getInstance(this)
+                    .appendLog("Switched foreground mode to mediaPlayback for unlimited 24/7 run")
+                return
+            } catch (_: Exception) {
+            }
+        }
         try {
             StatsRepository.getInstance(this)
                 .appendLog("Android foreground time limit reached (type=$fgsType) — stopping cleanly", isError = true)

@@ -160,7 +160,7 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
 
         val svcIntent = Intent(this, AutomationForegroundService::class.java)
-        bindService(svcIntent, connection, Context.BIND_AUTO_CREATE)
+        bindService(svcIntent, connection, Context.BIND_AUTO_CREATE or Context.BIND_IMPORTANT)
 
         setContent {
             PRSocialProTheme {
@@ -514,9 +514,31 @@ private fun MainAuthenticatedShell(
     val activeLiveTab by (service?.webViewManager?.activeLiveWebTab ?: fallbackIntFlow).collectAsStateWithLifecycle()
     val viewerVersion by (service?.webViewManager?.viewerVersion ?: fallbackIntFlow).collectAsStateWithLifecycle()
 
+    var isLifecycleInForeground by remember { mutableStateOf(true) }
+    DisposableEffect(lifecycleOwner) {
+        val fgObserver = LifecycleEventObserver { _, event ->
+            val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            val interactive = pm?.isInteractive ?: true
+            when (event) {
+                Lifecycle.Event.ON_START, Lifecycle.Event.ON_RESUME -> {
+                    isLifecycleInForeground = interactive
+                }
+                Lifecycle.Event.ON_PAUSE -> {
+                    if (!interactive) isLifecycleInForeground = false
+                }
+                Lifecycle.Event.ON_STOP -> {
+                    isLifecycleInForeground = false
+                }
+                else -> {}
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(fgObserver)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(fgObserver) }
+    }
+
     var allowHiddenHost by remember { mutableStateOf(false) }
-    LaunchedEffect(selectedTab, overlayActive) {
-        if (selectedTab != 1 && !overlayActive) {
+    LaunchedEffect(selectedTab, overlayActive, isLifecycleInForeground) {
+        if (selectedTab != 1 && !overlayActive && isLifecycleInForeground) {
             delay(240L)
             allowHiddenHost = true
         } else {
@@ -547,7 +569,7 @@ private fun MainAuthenticatedShell(
     )
 
     Box(modifier = Modifier.fillMaxSize()) {
-        if (allowHiddenHost && selectedTab != 1 && service != null && !overlayActive) {
+        if (allowHiddenHost && selectedTab != 1 && service != null && !overlayActive && isLifecycleInForeground) {
             HiddenBackgroundWebViewHost(
                 service = service,
                 activeTab = activeLiveTab,

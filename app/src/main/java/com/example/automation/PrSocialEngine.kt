@@ -62,6 +62,8 @@ class PrSocialEngine(
     private var completedBurstCount: Int = 0
     private var sessionFollowsForCoffeeBreak: Int = 0
     private var tasksPausedBackoffLevel: Int = 0
+    private val wrongCategoryIndices = mutableSetOf<Int>()
+    private var categoryMissStreak: Int = 0
 
     init {
         val lastReason = diagPrefs.getString("last_stop_reason", null)
@@ -90,6 +92,8 @@ class PrSocialEngine(
         completedBurstCount = 0
         sessionFollowsForCoffeeBreak = 0
         tasksPausedBackoffLevel = 0
+        wrongCategoryIndices.clear()
+        categoryMissStreak = 0
         prefsRepo.refreshPrunedCount()
         lastActivityMs = System.currentTimeMillis()
         isEngineActiveFlag = true
@@ -130,6 +134,8 @@ class PrSocialEngine(
         completedBurstCount = 0
         sessionFollowsForCoffeeBreak = 0
         tasksPausedBackoffLevel = 0
+        wrongCategoryIndices.clear()
+        categoryMissStreak = 0
         alarmManager.stopAlarm()
         webViewManager.activeLiveWebTab.value = 0
 
@@ -283,6 +289,8 @@ class PrSocialEngine(
                     selectAndVerifyInstagramCategory()
                     continue
                 }
+                wrongCategoryIndices.clear()
+                categoryMissStreak = 0
 
                 // Enforce hourly follow quota BEFORE opening next task (keeps service & timer alive)
                 val cooldownWaitMs = prefsRepo.getHourlyCooldownWaitMs()
@@ -878,16 +886,20 @@ class PrSocialEngine(
 
     private suspend fun selectAndVerifyInstagramCategory() {
         updateStep("State 1: Matching Instagram category by logo...")
+        val excludedJson = JSONArray(wrongCategoryIndices.toList()).toString()
         val raw = webViewManager.evaluateJs(
             webViewManager.mainWebView,
-            PrSocialJsScripts.FIND_INSTAGRAM_CATEGORY_COORDS
+            PrSocialJsScripts.findInstagramCategoryCoordsScript(excludedJson)
         )
         val json = raw?.let { runCatching { JSONObject(it) }.getOrNull() }
         if (json?.optBoolean("alreadySelected", false) == true) {
+            wrongCategoryIndices.clear()
+            categoryMissStreak = 0
             revealTasksIfNeeded()
             return
         }
         val score = json?.optInt("score", -1) ?: -1
+        val matchedIndex = json?.optInt("matchedIndex", -1) ?: -1
         if (json?.optBoolean("found", false) == true && score >= 35) {
             val cx = json.optDouble("x", 0.0).toFloat()
             val cy = json.optDouble("y", 0.0).toFloat()
@@ -906,23 +918,36 @@ class PrSocialEngine(
                     elementHeight = h
                 )
             }
-            delay(postClickDelayMs())
-            val selectedPrimary = pollUntil(1800L, 200L) {
+            lastActivityMs = System.currentTimeMillis()
+            delay(800L)
+            val selectedPrimary = pollUntil(1200L, 200L) {
                 inspectMain()?.isInstagramSelected == true
             }
             if (selectedPrimary) {
+                wrongCategoryIndices.clear()
+                categoryMissStreak = 0
                 revealTasksIfNeeded()
+            } else {
+                if (matchedIndex >= 0) {
+                    wrongCategoryIndices.add(matchedIndex)
+                }
+                statsRepo.appendLog("[PR WARN] Category pill #$matchedIndex (score=$score) did not open Instagram -> blacklisted")
+                delay(400L)
             }
             return
         }
 
-        // Strict rule: NEVER blind-cycle fallback pills if score < 35; scroll/wait cleanly and log
-        statsRepo.appendLog("[PR WARN] Instagram pill not matched yet (score=$score)")
-        webViewManager.performHumanSwipe(
-            webViewManager.mainWebView,
-            -Random.nextInt(120, 180).toFloat()
-        )
-        delay(Random.nextLong(850L, 1251L))
+        // Strict rule: NEVER blind-cycle fallback pills if score < 35; wait calmly & reload after repeated misses
+        categoryMissStreak++
+        statsRepo.appendLog("[PR WARN] Instagram pill not matched yet (score=$score, excluded=${wrongCategoryIndices.size})")
+        lastActivityMs = System.currentTimeMillis()
+        if (categoryMissStreak >= 4) {
+            categoryMissStreak = 0
+            wrongCategoryIndices.clear()
+            performFullTaskListReload("Refreshing pr.social/tasks to locate Instagram tab...")
+        } else {
+            delay(1200L)
+        }
     }
 
     private suspend fun revealTasksIfNeeded() {
@@ -1159,6 +1184,8 @@ class PrSocialEngine(
 
     private suspend fun performFullTaskListReload(reason: String) {
         skippedUsernames.clear()
+        wrongCategoryIndices.clear()
+        categoryMissStreak = 0
         consecutiveTakenCount = 0
         takenNextAttempts = 0
         updateStep(reason)

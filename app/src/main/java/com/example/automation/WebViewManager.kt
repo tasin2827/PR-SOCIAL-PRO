@@ -5,6 +5,8 @@ import android.content.Context
 import android.graphics.Color
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.Message
 import android.os.SystemClock
 import android.view.MotionEvent
@@ -133,6 +135,8 @@ class WebViewManager(private val context: Context) {
     private val _viewerPageUrl = MutableStateFlow(AppConfig.INSTAGRAM_LOGIN_URL)
     val viewerPageUrl: StateFlow<String> = _viewerPageUrl.asStateFlow()
 
+    private val mainHandler = Handler(Looper.getMainLooper())
+
     @Volatile
     private var lastTapX: Float = -1f
     @Volatile
@@ -146,6 +150,14 @@ class WebViewManager(private val context: Context) {
     init {
         mainWebView.loadUrl(AppConfig.TARGET_URL)
         viewerWebView.loadUrl(AppConfig.INSTAGRAM_LOGIN_URL)
+    }
+
+    private inline fun runOnMain(crossinline block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            block()
+        } else {
+            mainHandler.post { block() }
+        }
     }
 
     private inner class KeepAliveWebView(ctx: Context) : WebView(ctx) {
@@ -306,7 +318,7 @@ class WebViewManager(private val context: Context) {
                         resultMsg.sendToTarget()
                     }
                     if (oldViewer !== freshViewer) {
-                        oldViewer.post {
+                        mainHandler.post {
                             try {
                                 (oldViewer.parent as? ViewGroup)?.removeView(oldViewer)
                                 oldViewer.destroy()
@@ -405,71 +417,75 @@ class WebViewManager(private val context: Context) {
     }
 
     fun recreateViewerWebView(switchToMainTab: Boolean = true) {
-        val oldViewer = viewerWebView
-        val parentContainer = oldViewer.parent as? ViewGroup
-        val preservedLp = oldViewer.layoutParams ?: FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.MATCH_PARENT
-        )
-        val freshViewer = createConfiguredWebView(isMainTab = false).apply {
-            setBackgroundColor(Color.WHITE)
-        }
-        viewerWebView = freshViewer
-        _viewerPageUrl.value = "about:blank"
-        if (switchToMainTab) {
-            activeLiveWebTab.value = 0
-        }
-        if (parentContainer != null) {
-            try {
-                parentContainer.removeView(oldViewer)
-                parentContainer.addView(freshViewer, preservedLp)
-                syncActiveTabPresentation(parentContainer)
-            } catch (_: Exception) {
+        runOnMain {
+            val oldViewer = viewerWebView
+            val parentContainer = oldViewer.parent as? ViewGroup
+            val preservedLp = oldViewer.layoutParams ?: FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            val freshViewer = createConfiguredWebView(isMainTab = false).apply {
+                setBackgroundColor(Color.WHITE)
             }
-        }
-        _viewerVersion.value += 1
-        oldViewer.post {
-            try {
-                (oldViewer.parent as? ViewGroup)?.removeView(oldViewer)
-                oldViewer.destroy()
-            } catch (_: Exception) {
+            viewerWebView = freshViewer
+            _viewerPageUrl.value = "about:blank"
+            if (switchToMainTab) {
+                activeLiveWebTab.value = 0
+            }
+            if (parentContainer != null) {
+                try {
+                    parentContainer.removeView(oldViewer)
+                    parentContainer.addView(freshViewer, preservedLp)
+                    syncActiveTabPresentation(parentContainer)
+                } catch (_: Exception) {
+                }
+            }
+            _viewerVersion.value += 1
+            mainHandler.post {
+                try {
+                    (oldViewer.parent as? ViewGroup)?.removeView(oldViewer)
+                    oldViewer.destroy()
+                } catch (_: Exception) {
+                }
             }
         }
     }
 
     private fun recreateMainWebViewAfterCrash() {
-        val oldMain = mainWebView
-        val parentContainer = oldMain.parent as? ViewGroup
-        val preservedLp = oldMain.layoutParams ?: FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.MATCH_PARENT
-        )
-        val freshMain = createConfiguredWebView(isMainTab = true).apply {
-            setBackgroundColor(Color.WHITE)
-        }
-        mainWebView = freshMain
-        _mainPageUrl.value = AppConfig.TASKS_URL
-        if (parentContainer != null) {
-            try {
-                parentContainer.removeView(oldMain)
-                parentContainer.addView(freshMain, preservedLp)
-                syncActiveTabPresentation(parentContainer)
-            } catch (_: Exception) {
+        runOnMain {
+            val oldMain = mainWebView
+            val parentContainer = oldMain.parent as? ViewGroup
+            val preservedLp = oldMain.layoutParams ?: FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            val freshMain = createConfiguredWebView(isMainTab = true).apply {
+                setBackgroundColor(Color.WHITE)
             }
-        }
-        _viewerVersion.value += 1
-        freshMain.loadUrl(AppConfig.TASKS_URL)
-        oldMain.post {
-            try {
-                (oldMain.parent as? ViewGroup)?.removeView(oldMain)
-                oldMain.destroy()
-            } catch (_: Exception) {
+            mainWebView = freshMain
+            _mainPageUrl.value = AppConfig.TASKS_URL
+            if (parentContainer != null) {
+                try {
+                    parentContainer.removeView(oldMain)
+                    parentContainer.addView(freshMain, preservedLp)
+                    syncActiveTabPresentation(parentContainer)
+                } catch (_: Exception) {
+                }
+            }
+            _viewerVersion.value += 1
+            freshMain.loadUrl(AppConfig.TASKS_URL)
+            mainHandler.post {
+                try {
+                    (oldMain.parent as? ViewGroup)?.removeView(oldMain)
+                    oldMain.destroy()
+                } catch (_: Exception) {
+                }
             }
         }
     }
 
     fun loadInMainTab(url: String) {
-        mainWebView.post {
+        mainHandler.post {
             mainWebView.setBackgroundColor(Color.WHITE)
             mainWebView.onResume()
             mainWebView.resumeTimers()
@@ -478,7 +494,7 @@ class WebViewManager(private val context: Context) {
     }
 
     fun reloadMainTab() {
-        mainWebView.post {
+        mainHandler.post {
             mainWebView.setBackgroundColor(Color.WHITE)
             mainWebView.onResume()
             mainWebView.resumeTimers()
@@ -487,7 +503,7 @@ class WebViewManager(private val context: Context) {
     }
 
     fun loadInViewerTab(url: String) {
-        viewerWebView.post {
+        mainHandler.post {
             viewerWebView.setBackgroundColor(Color.WHITE)
             viewerWebView.onResume()
             viewerWebView.resumeTimers()
@@ -497,7 +513,7 @@ class WebViewManager(private val context: Context) {
     }
 
     fun clearViewerTab() {
-        viewerWebView.post {
+        mainHandler.post {
             viewerWebView.setBackgroundColor(Color.WHITE)
             viewerWebView.loadUrl("about:blank")
             _viewerPageUrl.value = "about:blank"
@@ -513,6 +529,13 @@ class WebViewManager(private val context: Context) {
             withContext(Dispatchers.Main) {
                 suspendCancellableCoroutine { cont ->
                     try {
+                        if (com.example.service.AutomationForegroundService.isServiceRunning) {
+                            if (webView.width <= 0 || webView.height <= 0) {
+                                ensureSizedIfDetached()
+                            }
+                            webView.onResume()
+                            webView.resumeTimers()
+                        }
                         webView.evaluateJavascript(script) { raw ->
                             if (!cont.isActive) return@evaluateJavascript
                             cont.resume(decodeJsResult(raw))
@@ -793,62 +816,68 @@ class WebViewManager(private val context: Context) {
     }
 
     fun attachToOverlayViewport(container: FrameLayout, widthPx: Int, heightPx: Int) {
-        try {
-            (mainWebView.parent as? ViewGroup)?.removeView(mainWebView)
-        } catch (_: Exception) {
-        }
-        try {
-            (viewerWebView.parent as? ViewGroup)?.removeView(viewerWebView)
-        } catch (_: Exception) {
-        }
-        try {
-            container.removeAllViews()
-            container.addView(mainWebView, FrameLayout.LayoutParams(widthPx, heightPx))
-            container.addView(viewerWebView, FrameLayout.LayoutParams(widthPx, heightPx))
-            syncActiveTabPresentation(container)
-            ensureSized(mainWebView, widthPx, heightPx)
-            ensureSized(viewerWebView, widthPx, heightPx)
-            keepWebViewsAwake()
-        } catch (_: Exception) {
+        runOnMain {
+            try {
+                (mainWebView.parent as? ViewGroup)?.removeView(mainWebView)
+            } catch (_: Exception) {
+            }
+            try {
+                (viewerWebView.parent as? ViewGroup)?.removeView(viewerWebView)
+            } catch (_: Exception) {
+            }
+            try {
+                container.removeAllViews()
+                container.addView(mainWebView, FrameLayout.LayoutParams(widthPx, heightPx))
+                container.addView(viewerWebView, FrameLayout.LayoutParams(widthPx, heightPx))
+                syncActiveTabPresentation(container)
+                ensureSized(mainWebView, widthPx, heightPx)
+                ensureSized(viewerWebView, widthPx, heightPx)
+                keepWebViewsAwake()
+            } catch (_: Exception) {
+            }
         }
     }
 
     fun detachFromOverlayViewport(expectedParent: ViewGroup? = null) {
-        try {
-            if (expectedParent == null || mainWebView.parent === expectedParent) {
-                (mainWebView.parent as? ViewGroup)?.removeView(mainWebView)
-                mainWebView.layoutParams = FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT
-                )
+        runOnMain {
+            try {
+                if (expectedParent == null || mainWebView.parent === expectedParent) {
+                    (mainWebView.parent as? ViewGroup)?.removeView(mainWebView)
+                    mainWebView.layoutParams = FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
+                }
+            } catch (_: Exception) {
             }
-        } catch (_: Exception) {
-        }
-        try {
-            if (expectedParent == null || viewerWebView.parent === expectedParent) {
-                (viewerWebView.parent as? ViewGroup)?.removeView(viewerWebView)
-                viewerWebView.layoutParams = FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT
-                )
+            try {
+                if (expectedParent == null || viewerWebView.parent === expectedParent) {
+                    (viewerWebView.parent as? ViewGroup)?.removeView(viewerWebView)
+                    viewerWebView.layoutParams = FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
+                }
+            } catch (_: Exception) {
             }
-        } catch (_: Exception) {
-        }
-        if (com.example.service.AutomationForegroundService.isServiceRunning) {
-            ensureSizedIfDetached()
-            keepWebViewsAwake()
+            if (com.example.service.AutomationForegroundService.isServiceRunning) {
+                ensureSizedIfDetached()
+                keepWebViewsAwake()
+            }
         }
     }
 
     fun ensureSizedIfDetached() {
-        val dm = context.resources.displayMetrics
-        val w = dm.widthPixels.coerceAtLeast(720)
-        val h = dm.heightPixels.coerceAtLeast(1280)
-        if (mainWebView.width <= 0 || mainWebView.height <= 0) {
-            ensureSized(mainWebView, w, h)
-        }
-        if (viewerWebView.width <= 0 || viewerWebView.height <= 0) {
-            ensureSized(viewerWebView, w, h)
+        runOnMain {
+            val dm = context.resources.displayMetrics
+            val w = dm.widthPixels.coerceAtLeast(720)
+            val h = dm.heightPixels.coerceAtLeast(1280)
+            if (mainWebView.width <= 0 || mainWebView.height <= 0) {
+                ensureSized(mainWebView, w, h)
+            }
+            if (viewerWebView.width <= 0 || viewerWebView.height <= 0) {
+                ensureSized(viewerWebView, w, h)
+            }
         }
     }
 
@@ -866,65 +895,71 @@ class WebViewManager(private val context: Context) {
     }
 
     fun syncActiveTabPresentation(container: ViewGroup? = mainWebView.parent as? ViewGroup) {
-        val activeTab = activeLiveWebTab.value
-        val activeView = if (activeTab == 0) mainWebView else viewerWebView
-        val inactiveView = if (activeTab == 0) viewerWebView else mainWebView
+        runOnMain {
+            val activeTab = activeLiveWebTab.value
+            val activeView = if (activeTab == 0) mainWebView else viewerWebView
+            val inactiveView = if (activeTab == 0) viewerWebView else mainWebView
 
-        inactiveView.setBackgroundColor(Color.WHITE)
-        inactiveView.visibility = View.VISIBLE
-        inactiveView.alpha = 0f
-        inactiveView.translationX = 10000f
-        inactiveView.isClickable = false
-        inactiveView.isFocusable = false
-        inactiveView.isFocusableInTouchMode = false
+            inactiveView.setBackgroundColor(Color.WHITE)
+            inactiveView.visibility = View.VISIBLE
+            inactiveView.alpha = 0f
+            inactiveView.translationX = 10000f
+            inactiveView.isClickable = false
+            inactiveView.isFocusable = false
+            inactiveView.isFocusableInTouchMode = false
 
-        activeView.setBackgroundColor(Color.WHITE)
-        activeView.visibility = View.VISIBLE
-        activeView.alpha = 1f
-        activeView.translationX = 0f
-        activeView.isClickable = true
-        activeView.isFocusable = true
-        activeView.isFocusableInTouchMode = true
+            activeView.setBackgroundColor(Color.WHITE)
+            activeView.visibility = View.VISIBLE
+            activeView.alpha = 1f
+            activeView.translationX = 0f
+            activeView.isClickable = true
+            activeView.isFocusable = true
+            activeView.isFocusableInTouchMode = true
 
-        if (container != null && activeView.parent === container &&
-            container.getChildAt(container.childCount - 1) !== activeView
-        ) {
-            container.bringChildToFront(activeView)
+            if (container != null && activeView.parent === container &&
+                container.getChildAt(container.childCount - 1) !== activeView
+            ) {
+                container.bringChildToFront(activeView)
+            }
         }
     }
 
     fun keepWebViewsAwake() {
-        ensureSizedIfDetached()
-        try {
-            mainWebView.visibility = View.VISIBLE
-            if (mainWebView.windowVisibility != View.VISIBLE) {
-                mainWebView.dispatchWindowVisibilityChanged(View.VISIBLE)
+        runOnMain {
+            ensureSizedIfDetached()
+            try {
+                mainWebView.visibility = View.VISIBLE
+                if (mainWebView.windowVisibility != View.VISIBLE) {
+                    mainWebView.dispatchWindowVisibilityChanged(View.VISIBLE)
+                }
+                mainWebView.onResume()
+                mainWebView.resumeTimers()
+                val url = mainWebView.url
+                if (!url.isNullOrBlank() && url != "about:blank") {
+                    mainWebView.evaluateJavascript(VISIBILITY_KEEP_ALIVE_JS, null)
+                }
+            } catch (_: Exception) {
             }
-            mainWebView.onResume()
-            mainWebView.resumeTimers()
-            val url = mainWebView.url
-            if (!url.isNullOrBlank() && url != "about:blank") {
-                mainWebView.evaluateJavascript(VISIBILITY_KEEP_ALIVE_JS, null)
+            try {
+                viewerWebView.visibility = View.VISIBLE
+                if (viewerWebView.windowVisibility != View.VISIBLE) {
+                    viewerWebView.dispatchWindowVisibilityChanged(View.VISIBLE)
+                }
+                viewerWebView.onResume()
+                viewerWebView.resumeTimers()
+                val url = viewerWebView.url
+                if (!url.isNullOrBlank() && url != "about:blank") {
+                    viewerWebView.evaluateJavascript(VISIBILITY_KEEP_ALIVE_JS, null)
+                }
+            } catch (_: Exception) {
             }
-        } catch (_: Exception) {
-        }
-        try {
-            viewerWebView.visibility = View.VISIBLE
-            if (viewerWebView.windowVisibility != View.VISIBLE) {
-                viewerWebView.dispatchWindowVisibilityChanged(View.VISIBLE)
-            }
-            viewerWebView.onResume()
-            viewerWebView.resumeTimers()
-            val url = viewerWebView.url
-            if (!url.isNullOrBlank() && url != "about:blank") {
-                viewerWebView.evaluateJavascript(VISIBILITY_KEEP_ALIVE_JS, null)
-            }
-        } catch (_: Exception) {
         }
     }
 
     fun destroy() {
-        try { mainWebView.destroy() } catch (_: Exception) {}
-        try { viewerWebView.destroy() } catch (_: Exception) {}
+        runOnMain {
+            try { mainWebView.destroy() } catch (_: Exception) {}
+            try { viewerWebView.destroy() } catch (_: Exception) {}
+        }
     }
 }
