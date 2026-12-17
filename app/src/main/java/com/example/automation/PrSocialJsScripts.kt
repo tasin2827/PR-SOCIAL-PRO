@@ -271,6 +271,7 @@ object PrSocialJsScripts {
                         dt.indexOf('your follows are being checked') !== -1 ||
                         dt.indexOf('we are checking the follows you have sent') !== -1 ||
                         dt.indexOf('you have another task in progress') !== -1 ||
+                        dt.indexOf('then you can start this one') !== -1 ||
                         dt.indexOf('open that task') !== -1) {
                         var da = dr.width * dr.height;
                         if (da < bestModalArea) {
@@ -286,7 +287,12 @@ object PrSocialJsScripts {
 
             if (modalContainer && (modalLower.indexOf('your follows are being checked') !== -1 || modalLower.indexOf('we are checking the follows you have sent') !== -1)) {
                 modalState = 'follows_checking';
-            } else if (modalContainer && (modalLower.indexOf('you have another task in progress') !== -1 || (modalLower.indexOf('another task in progress') !== -1 && modalLower.indexOf('open that task') !== -1))) {
+            } else if (modalContainer && (
+                modalLower.indexOf('you have another task in progress') !== -1 ||
+                modalLower.indexOf('finish "follow on instagram" or cancel it') !== -1 ||
+                (modalLower.indexOf('or cancel it') !== -1 && modalLower.indexOf('then you can start this one') !== -1) ||
+                (modalLower.indexOf('another task in progress') !== -1 && modalLower.indexOf('open that task') !== -1)
+            )) {
                 modalState = 'another_in_progress';
             } else if (modalContainer && (modalLower.indexOf('all places are taken') !== -1 || modalLower.indexOf('someone took the last place') !== -1 || (hasNext && modalLower.indexOf('places are taken') !== -1))) {
                 modalState = 'all_taken';
@@ -1128,6 +1134,7 @@ object PrSocialJsScripts {
                     dt.indexOf('your follows are being checked') !== -1 ||
                     dt.indexOf('we are checking the follows you have sent') !== -1 ||
                     dt.indexOf('you have another task in progress') !== -1 ||
+                    dt.indexOf('then you can start this one') !== -1 ||
                     dt.indexOf('open that task') !== -1 ||
                     dt.indexOf('follow on instagram') !== -1) {
                     var btnsInside = d.querySelectorAll('button, [role="button"]');
@@ -1200,6 +1207,25 @@ object PrSocialJsScripts {
                 return 'clicked';
             }
             return 'not_found';
+        })();
+    """.trimIndent()
+
+    fun scrollToTopForContinueScript(onlyIfBannerPresent: Boolean = false): String = """
+        (function() {
+            var bodyLower = ((document.body && document.body.innerText) ? document.body.innerText : '').toLowerCase();
+            var hasBannerText = bodyLower.indexOf('task in progress') !== -1;
+            if (${if (onlyIfBannerPresent) "true" else "false"} && !hasBannerText) {
+                return 'no_banner';
+            }
+            try { window.scrollTo({ top: 0, behavior: 'smooth' }); } catch (e) { window.scrollTo(0, 0); }
+            var scrollers = document.querySelectorAll('main, div, section');
+            for (var s = 0; s < scrollers.length; s++) {
+                var sc = scrollers[s];
+                if (sc.scrollTop > 0 && sc.scrollHeight > sc.clientHeight) {
+                    sc.scrollTop = 0;
+                }
+            }
+            return hasBannerText ? 'has_banner' : 'no_banner';
         })();
     """.trimIndent()
 

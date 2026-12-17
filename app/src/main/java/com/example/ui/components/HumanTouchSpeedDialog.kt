@@ -233,6 +233,42 @@ fun HumanTouchSpeedDialog(
                     }
                 }
 
+                // Smart IG Safety Cooldown Toggle
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(ObsidianCardElevated)
+                        .border(1.dp, DashboardCardBorder, RoundedCornerShape(16.dp))
+                        .clickable { prefs.setSmartIgCooldownEnabled(!settings.smartIgCooldownEnabled) }
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Smart IG Safety Cooldown",
+                            style = MaterialTheme.typography.titleMedium.copy(color = TextPrimary)
+                        )
+                        Text(
+                            text = "Adds a healthy account cool-down buffer after hitting the hourly limit so your Instagram ID stays safe during 24H runs.",
+                            style = MaterialTheme.typography.bodyMedium.copy(color = TextMuted)
+                        )
+                    }
+                    Spacer(Modifier.width(10.dp))
+                    Switch(
+                        checked = settings.smartIgCooldownEnabled,
+                        onCheckedChange = { prefs.setSmartIgCooldownEnabled(it) },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color.White,
+                            checkedTrackColor = ButtonBlueLight,
+                            uncheckedThumbColor = TextMuted,
+                            uncheckedTrackColor = DashboardCardColor
+                        ),
+                        modifier = Modifier.testTag("smart_ig_cooldown_switch")
+                    )
+                }
+
                 // Automation Speed
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {

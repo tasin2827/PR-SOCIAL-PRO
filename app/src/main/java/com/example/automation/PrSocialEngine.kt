@@ -299,11 +299,16 @@ class PrSocialEngine(
                 // Enforce hourly follow quota BEFORE opening next task (keeps service & timer alive)
                 val cooldownWaitMs = prefsRepo.getHourlyCooldownWaitMs()
                 if (cooldownWaitMs > 0L) {
-                    val limit = prefsRepo.settings.value.hourlyFollowLimit
-                    val waitMin = ((cooldownWaitMs + 59_999L) / 60_000L).coerceAtLeast(1L)
-                    updateStep("Hourly limit ($limit/hr) reached — resuming in ${waitMin}m")
-                    lastActivityMs = System.currentTimeMillis()
-                    delay(5_000L)
+                    val currentSettings = prefsRepo.settings.value
+                    val limit = currentSettings.hourlyFollowLimit
+                    if (currentSettings.smartIgCooldownEnabled) {
+                        performSmartIgSafetyCooldown(remainingWindowMs = cooldownWaitMs, limit = limit)
+                    } else {
+                        val waitMin = ((cooldownWaitMs + 59_999L) / 60_000L).coerceAtLeast(1L)
+                        updateStep("Hourly limit ($limit/hr) reached — resuming in ${waitMin}m")
+                        lastActivityMs = System.currentTimeMillis()
+                        delay(minOf(5_000L, cooldownWaitMs.coerceAtLeast(1_000L)))
+                    }
                     continue
                 }
 
@@ -343,6 +348,18 @@ class PrSocialEngine(
                         statsRepo.appendLog("0 Instagram tasks left; reloading in 45s")
                         delay(AppConfig.EMPTY_TASK_RELOAD_DELAY_MS)
                         performFullTaskListReload("Reloading pr.social/tasks...")
+                        continue
+                    }
+                }
+
+                // Preventive check: if "task in progress" exists anywhere in DOM, scroll to top and click Continue first
+                val bannerScrollCheck = webViewManager.evaluateJs(
+                    webViewManager.mainWebView,
+                    PrSocialJsScripts.scrollToTopForContinueScript(onlyIfBannerPresent = true)
+                )
+                if (bannerScrollCheck == "has_banner") {
+                    delay(150L)
+                    if (handleTaskInProgressBanner()) {
                         continue
                     }
                 }
@@ -983,6 +1000,33 @@ class PrSocialEngine(
         }
     }
 
+    private suspend fun performSmartIgSafetyCooldown(remainingWindowMs: Long, limit: Int) {
+        val recoveryBufferMs = Random.nextLong(300_000L, 900_001L)
+        val totalCooldownMs = (remainingWindowMs + recoveryBufferMs).coerceAtLeast(25 * 60_000L)
+        val totalSec = (totalCooldownMs / 1000L).toInt().coerceAtLeast(1)
+        val bufferMins = (recoveryBufferMs / 60_000L).coerceAtLeast(5L)
+        statsRepo.appendLog(
+            "Hourly limit ($limit/hr) reached -> IG Safety Cooldown for ${totalSec / 60}m ${totalSec % 60}s (~${bufferMins}m recovery buffer)"
+        )
+        for (remSec in totalSec downTo 1) {
+            if (!scope.isActive || _state.value.status != EngineStatus.RUNNING || !isEngineActiveFlag) return
+            val liveSettings = prefsRepo.settings.value
+            if (liveSettings.hourlyFollowLimit <= 0 || !liveSettings.smartIgCooldownEnabled) {
+                lastActivityMs = System.currentTimeMillis()
+                return
+            }
+            lastActivityMs = System.currentTimeMillis()
+            val mins = remSec / 60
+            val secs = remSec % 60
+            updateStep("🛡️ IG Safety Cooldown: Resuming in ${mins}m ${secs}s (Account Protection)")
+            delay(1000L)
+        }
+        if (!scope.isActive || _state.value.status != EngineStatus.RUNNING || !isEngineActiveFlag) return
+        prefsRepo.clearHourlyFollowWindow()
+        lastActivityMs = System.currentTimeMillis()
+        performFullTaskListReload("IG Safety Cooldown complete -> refreshing pr.social/tasks...")
+    }
+
     private suspend fun performTasksPausedBackoff() {
         tasksPausedBackoffLevel++
         val durationMs = when (tasksPausedBackoffLevel) {
@@ -1013,20 +1057,25 @@ class PrSocialEngine(
             webViewManager.mainWebView,
             PrSocialJsScripts.FIND_MODAL_CLOSE_COORDS
         )
-        delay(postClickDelayMs())
+        delay(Random.nextLong(900L, 1201L))
         val checkAfterClose = inspectMain()
         if (checkAfterClose != null && checkAfterClose.modalState != "none") {
             webViewManager.evaluateJs(
                 webViewManager.mainWebView,
                 PrSocialJsScripts.CLICK_MODAL_CLOSE_FALLBACK
             )
-            delay(postClickDelayMs())
+            delay(Random.nextLong(900L, 1201L))
             pollUntil(2000L, 200L) {
                 val snap = inspectMain()
                 snap != null && snap.modalState == "none"
             }
         }
         lastActivityMs = System.currentTimeMillis()
+        webViewManager.evaluateJs(
+            webViewManager.mainWebView,
+            PrSocialJsScripts.scrollToTopForContinueScript(onlyIfBannerPresent = false)
+        )
+        delay(150L)
         var tappedContinue = false
         pollUntil(3000L, 250L) {
             if (tapElementViaJsCoords(webViewManager.mainWebView, PrSocialJsScripts.FIND_CONTINUE_TASK_COORDS)) {
@@ -1044,23 +1093,29 @@ class PrSocialEngine(
         }
     }
 
-    private suspend fun handleTaskInProgressBanner() {
+    private suspend fun handleTaskInProgressBanner(): Boolean {
         updateStep("State 1: Found 'Task in progress' banner -> tapping Continue...")
         statsRepo.appendLog("Task in progress banner detected -> tapping Continue")
+        webViewManager.evaluateJs(
+            webViewManager.mainWebView,
+            PrSocialJsScripts.scrollToTopForContinueScript(onlyIfBannerPresent = false)
+        )
+        delay(150L)
         val tapped = tapElementViaJsCoords(
             webViewManager.mainWebView,
             PrSocialJsScripts.FIND_CONTINUE_TASK_COORDS
         )
         if (!tapped) {
             delay(400L)
-            return
+            return false
         }
         openTaskFromContinueTap()
+        return true
     }
 
     private suspend fun openTaskFromContinueTap() {
         lastActivityMs = System.currentTimeMillis()
-        delay(postClickDelayMs())
+        delay(Random.nextLong(900L, 1201L))
 
         var bannerModal: MainPageInfo? = null
         pollUntil(3500L, 200L) {

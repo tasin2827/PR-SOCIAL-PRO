@@ -55,6 +55,7 @@ enum class AutomationSpeed(
 data class HumanTouchUiSettings(
     val humanTouchEnabled: Boolean = true,
     val hourlyFollowLimit: Int = 30, // -1 = Unlimited
+    val smartIgCooldownEnabled: Boolean = true,
     val speed: AutomationSpeed = AutomationSpeed.FAST,
     val recentFollowsLastHour: Int = 0
 )
@@ -74,6 +75,7 @@ class AutomationPreferences private constructor(context: Context) {
         val HOURLY_LIMIT_OPTIONS = listOf(15, 30, 45, 60, -1)
         private const val KEY_HUMAN_TOUCH = "human_touch_enabled"
         private const val KEY_HOURLY_LIMIT = "hourly_follow_limit"
+        private const val KEY_SMART_IG_COOLDOWN = "smart_ig_cooldown_enabled"
         private const val KEY_SPEED = "automation_speed"
         private const val KEY_FOLLOW_TIMESTAMPS = "follow_timestamps_ms"
         private const val ONE_HOUR_MS = 3_600_000L
@@ -103,6 +105,7 @@ class AutomationPreferences private constructor(context: Context) {
         return HumanTouchUiSettings(
             humanTouchEnabled = prefs.getBoolean(KEY_HUMAN_TOUCH, true),
             hourlyFollowLimit = prefs.getInt(KEY_HOURLY_LIMIT, 30),
+            smartIgCooldownEnabled = prefs.getBoolean(KEY_SMART_IG_COOLDOWN, true),
             speed = AutomationSpeed.fromId(prefs.getString(KEY_SPEED, AutomationSpeed.FAST.id)),
             recentFollowsLastHour = followTimestamps.size
         )
@@ -115,6 +118,11 @@ class AutomationPreferences private constructor(context: Context) {
 
     fun setHourlyFollowLimit(limit: Int) {
         prefs.edit().putInt(KEY_HOURLY_LIMIT, limit).apply()
+        refreshState()
+    }
+
+    fun setSmartIgCooldownEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_SMART_IG_COOLDOWN, enabled).apply()
         refreshState()
     }
 
@@ -158,6 +166,14 @@ class AutomationPreferences private constructor(context: Context) {
         refreshState()
     }
 
+    fun clearHourlyFollowWindow() {
+        synchronized(lock) {
+            followTimestamps.clear()
+            persistTimestampsLocked()
+        }
+        refreshState()
+    }
+
     private fun pruneLocked(nowMs: Long) {
         val cutoff = nowMs - ONE_HOUR_MS
         while (followTimestamps.isNotEmpty() && followTimestamps.first() <= cutoff) {
@@ -177,6 +193,7 @@ class AutomationPreferences private constructor(context: Context) {
         _settings.value = HumanTouchUiSettings(
             humanTouchEnabled = prefs.getBoolean(KEY_HUMAN_TOUCH, true),
             hourlyFollowLimit = prefs.getInt(KEY_HOURLY_LIMIT, 30),
+            smartIgCooldownEnabled = prefs.getBoolean(KEY_SMART_IG_COOLDOWN, true),
             speed = AutomationSpeed.fromId(prefs.getString(KEY_SPEED, AutomationSpeed.FAST.id)),
             recentFollowsLastHour = count
         )
