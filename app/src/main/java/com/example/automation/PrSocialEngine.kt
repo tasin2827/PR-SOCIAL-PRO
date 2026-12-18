@@ -268,15 +268,24 @@ class PrSocialEngine(
                     }
                 }
 
-                // Navigate Dashboard -> Bottom Nav "Tasks" (proportional native tap)
+                // Navigate Dashboard -> Bottom Nav "Tasks" (proportional native tap + URL fallback)
                 if (!mainInfo.isOnTasks) {
                     updateStep("State 1: Tapping bottom Tasks tab...")
                     val tappedNav = tapElementViaJsCoords(
                         webViewManager.mainWebView,
                         PrSocialJsScripts.FIND_TASKS_NAV_COORDS
                     )
-                    if (!tappedNav) {
+                    lastActivityMs = System.currentTimeMillis()
+                    val reachedViaTap = if (tappedNav) {
+                        pollUntil(1500L, 150L) { inspectMain()?.isOnTasks == true }
+                    } else {
+                        false
+                    }
+                    if (!reachedViaTap) {
+                        updateStep("State 1: Loading pr.social/tasks...")
                         webViewManager.loadInMainTab(AppConfig.TASKS_URL)
+                        lastActivityMs = System.currentTimeMillis()
+                        pollUntil(4000L, 250L) { inspectMain()?.isOnTasks == true }
                     }
                     delay(postClickDelayMs())
                     continue
@@ -934,7 +943,7 @@ class PrSocialEngine(
         }
         val score = json?.optInt("score", -1) ?: -1
         val matchedIndex = json?.optInt("matchedIndex", -1) ?: -1
-        if (json?.optBoolean("found", false) == true && score >= 35) {
+        if (json?.optBoolean("found", false) == true && score >= 10) {
             val cx = json.optDouble("x", 0.0).toFloat()
             val cy = json.optDouble("y", 0.0).toFloat()
             val w = json.optDouble("width", 0.0).toFloat()
@@ -954,10 +963,26 @@ class PrSocialEngine(
             }
             lastActivityMs = System.currentTimeMillis()
             delay(800L)
-            val selectedPrimary = pollUntil(1200L, 200L) {
+            val selectedPrimary = pollUntil(1000L, 200L) {
                 inspectMain()?.isInstagramSelected == true
             }
             if (selectedPrimary) {
+                wrongCategoryIndices.clear()
+                categoryMissStreak = 0
+                revealTasksIfNeeded()
+                return
+            }
+            // Fallback: trigger single JS click on the matched outer card before blacklisting
+            webViewManager.evaluateJs(
+                webViewManager.mainWebView,
+                PrSocialJsScripts.CLICK_INSTAGRAM_CATEGORY_FALLBACK
+            )
+            lastActivityMs = System.currentTimeMillis()
+            delay(800L)
+            val selectedFallback = pollUntil(1000L, 200L) {
+                inspectMain()?.isInstagramSelected == true
+            }
+            if (selectedFallback) {
                 wrongCategoryIndices.clear()
                 categoryMissStreak = 0
                 revealTasksIfNeeded()
@@ -971,7 +996,7 @@ class PrSocialEngine(
             return
         }
 
-        // Strict rule: NEVER blind-cycle fallback pills if score < 35; wait calmly & reload after repeated misses
+        // Strict rule: NEVER blind-cycle fallback pills if score < 10; wait calmly & reload after repeated misses
         categoryMissStreak++
         statsRepo.appendLog("[PR WARN] Instagram pill not matched yet (score=$score, excluded=${wrongCategoryIndices.size})")
         lastActivityMs = System.currentTimeMillis()
