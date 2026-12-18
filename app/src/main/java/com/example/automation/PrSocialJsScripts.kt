@@ -358,11 +358,13 @@ object PrSocialJsScripts {
                 var bestModalArea = 99999999;
                 for (var d = 0; d < dialogs.length; d++) {
                     var dlg = dialogs[d];
+                    if (dlg === document.body || dlg === document.documentElement) continue;
                     if (!isElVisible(dlg)) continue;
                     var dr = dlg.getBoundingClientRect();
                     if (dr.width < 240 || dr.height < 180) continue;
-                    if (dr.height >= window.innerHeight - 20 && dr.width >= window.innerWidth - 20) continue;
                     var dt = (dlg.innerText || '').toLowerCase();
+                    var isDialogAttr = dlg.getAttribute('role') === 'dialog' || dlg.getAttribute('aria-modal') === 'true';
+                    if (!isDialogAttr && dt.indexOf('my tasks') !== -1 && dt.indexOf('wallet') !== -1) continue;
                     if (dt.indexOf('all places are taken') !== -1 ||
                         dt.indexOf('someone took the last place') !== -1 ||
                         dt.indexOf('your follows are being checked') !== -1 ||
@@ -1194,7 +1196,7 @@ object PrSocialJsScripts {
         })();
     """.trimIndent()
 
-    // Top-right × (SVG/close icon) button on the "All places are taken" modal
+    // Top-right × (SVG/close icon) button on the active modal/bottom-sheet
     val FIND_MODAL_CLOSE_COORDS = """
         (function() {
             $VISIBILITY_HELPER_JS
@@ -1202,16 +1204,18 @@ object PrSocialJsScripts {
             for (var p = 0; p < prev.length; p++) {
                 prev[p].removeAttribute('data-pr-close-btn');
             }
-            var modalContainer = null;
+            var bestBtn = null;
+            var bestContainerArea = 99999999;
             var dialogs = document.querySelectorAll('[role="dialog"], [aria-modal="true"], div, section');
-            var bestArea = 99999999;
             for (var i = 0; i < dialogs.length; i++) {
                 var d = dialogs[i];
+                if (d === document.body || d === document.documentElement) continue;
                 if (!isElVisible(d)) continue;
                 var dr = d.getBoundingClientRect();
                 if (dr.width < 240 || dr.height < 180) continue;
-                if (dr.height >= window.innerHeight - 20 && dr.width >= window.innerWidth - 20) continue;
                 var dt = (d.innerText || '').toLowerCase();
+                var isDialogAttr = d.getAttribute('role') === 'dialog' || d.getAttribute('aria-modal') === 'true';
+                if (!isDialogAttr && dt.indexOf('my tasks') !== -1 && dt.indexOf('wallet') !== -1) continue;
                 if (dt.indexOf('all places are taken') !== -1 ||
                     dt.indexOf('someone took the last place') !== -1 ||
                     dt.indexOf('your follows are being checked') !== -1 ||
@@ -1220,39 +1224,39 @@ object PrSocialJsScripts {
                     dt.indexOf('then you can start this one') !== -1 ||
                     dt.indexOf('open that task') !== -1 ||
                     dt.indexOf('follow on instagram') !== -1) {
-                    var btnsInside = d.querySelectorAll('button, [role="button"]');
-                    if (btnsInside.length > 0) {
-                        var area = dr.width * dr.height;
-                        if (area < bestArea) {
-                            bestArea = area;
-                            modalContainer = d;
+                    var btns = d.querySelectorAll('button, [role="button"], a, div, span');
+                    var candidateBtn = null;
+                    var candidateScore = -999999;
+                    for (var j = 0; j < btns.length; j++) {
+                        var b = btns[j];
+                        if (!isElVisible(b)) continue;
+                        var bTag = (b.tagName || '').toLowerCase();
+                        var bRole = (b.getAttribute && (b.getAttribute('role') || '').toLowerCase()) || '';
+                        var isSemantic = (bTag === 'button' || bTag === 'a' || bRole === 'button');
+                        if (!isSemantic && b.querySelector('button, [role="button"], a')) continue;
+                        var r = b.getBoundingClientRect();
+                        if (r.width < 24 || r.width > 88 || r.height < 24 || r.height > 88) continue;
+                        if (r.top >= dr.top - 10 && r.top < dr.top + 140 && r.left > dr.left + dr.width * 0.58) {
+                            var bt = (b.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                            if (bt === 'start' || bt === 'continue' || bt.indexOf('open that task') !== -1 || bt.indexOf('next task') !== -1 || bt.indexOf('check my follow') !== -1) continue;
+                            var aria = (b.getAttribute('aria-label') || '').toLowerCase();
+                            var hasSvg = !!b.querySelector('svg') && (isSemantic || b.children.length <= 2);
+                            var isCloseText = (bt === '×' || bt === '✕' || bt === 'x' || bt === '✖');
+                            var isCloseAria = (aria.indexOf('close') !== -1 || aria.indexOf('dismiss') !== -1);
+                            if (hasSvg || isCloseAria || isCloseText) {
+                                var sc = (isSemantic ? 10000 : 0) + (r.left - dr.left) - (r.top - dr.top);
+                                if (sc > candidateScore) {
+                                    candidateScore = sc;
+                                    candidateBtn = b;
+                                }
+                            }
                         }
                     }
-                }
-            }
-            if (!modalContainer) {
-                return JSON.stringify({ found: false, scrolled: false, x: 0, y: 0, innerWidth: window.innerWidth, innerHeight: window.innerHeight });
-            }
-            var mr = modalContainer.getBoundingClientRect();
-            var btns = modalContainer.querySelectorAll('button, [role="button"]');
-            var bestBtn = null;
-            var bestScore = -999999;
-            for (var j = 0; j < btns.length; j++) {
-                var b = btns[j];
-                if (!isElVisible(b)) continue;
-                var r = b.getBoundingClientRect();
-                if (r.width < 24 || r.width > 80 || r.height < 24 || r.height > 80) continue;
-                if (r.top >= mr.top - 8 && r.top < mr.top + 120 && r.left > mr.left + mr.width * 0.65) {
-                    var bt = (b.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
-                    var aria = (b.getAttribute('aria-label') || '').toLowerCase();
-                    var hasSvg = !!b.querySelector('svg');
-                    var isCloseText = (bt === '×' || bt === '✕' || bt === 'x' || bt === '✖');
-                    var isCloseAria = (aria.indexOf('close') !== -1 || aria.indexOf('dismiss') !== -1);
-                    if (hasSvg || isCloseAria || isCloseText) {
-                        var score = (r.left - mr.left) - (r.top - mr.top);
-                        if (score > bestScore) {
-                            bestScore = score;
-                            bestBtn = b;
+                    if (candidateBtn) {
+                        var area = dr.width * dr.height;
+                        if (area < bestContainerArea) {
+                            bestContainerArea = area;
+                            bestBtn = candidateBtn;
                         }
                     }
                 }
