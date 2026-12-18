@@ -33,8 +33,7 @@ object PrSocialJsScripts {
             }
             var candidates = document.querySelectorAll('button, a, [role="button"], div, span');
             var bestTarget = null;
-            var bestPriority = -1;
-            var bestArea = 99999999;
+            var bestScore = -99999999;
             for (var i = 0; i < candidates.length; i++) {
                 var el = candidates[i];
                 var txt = (el.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
@@ -44,32 +43,70 @@ object PrSocialJsScripts {
                     var est = window.getComputedStyle(el);
                     if (est.display === 'none' || est.visibility === 'hidden' || parseFloat(est.opacity || '1') <= 0.1) continue;
                 } catch (e) {}
-                var target = (el.closest ? el.closest('button, a, [role="button"]') : null) || el;
+
+                // Resolve ONLY to an interactive/pill wrapper whose OWN innerText is still strictly "continue"
+                // Never climb up to the outer dark "Task in progress / Follow on Instagram" banner!
+                var target = el;
+                var cur = el;
+                for (var cw = 0; cw < 4 && cur && cur.parentElement && cur.parentElement !== document.body; cw++) {
+                    var par = cur.parentElement;
+                    var pTxt = (par.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                    if (pTxt !== 'continue') break;
+                    var pRect = par.getBoundingClientRect();
+                    if (pRect.width > 240 || pRect.height > 85) break;
+                    target = par;
+                    cur = par;
+                }
+
                 if (target.closest && target.closest('[role="dialog"], [aria-modal="true"]')) continue;
                 try {
                     var tst = window.getComputedStyle(target);
                     if (tst.display === 'none' || tst.visibility === 'hidden' || parseFloat(tst.opacity || '1') <= 0.1) continue;
                 } catch (e) {}
                 var rect = target.getBoundingClientRect();
-                if (rect.width < 40 || rect.width > 280 || rect.height < 24 || rect.height > 90) continue;
-                var priority = 0;
+                if (rect.width < 40 || rect.width > 240 || rect.height < 24 || rect.height > 85) continue;
+
+                var inBanner = false;
+                var onRightSide = false;
                 var p = target.parentElement;
-                for (var lv = 0; lv < 5 && p && p !== document.body; lv++) {
+                for (var lv = 0; lv < 6 && p && p !== document.body; lv++) {
                     var pt = (p.innerText || '').toLowerCase();
-                    if (pt.indexOf('task in progress') !== -1) {
-                        priority = 1;
+                    var pr = p.getBoundingClientRect();
+                    if (pr.height <= 260 && pt.indexOf('task in progress') !== -1) {
+                        inBanner = true;
+                        if (rect.left >= pr.left + pr.width * 0.45) {
+                            onRightSide = true;
+                        }
                         break;
                     }
                     p = p.parentElement;
                 }
+
+                var tag = (target.tagName || '').toLowerCase();
+                var role = (target.getAttribute && (target.getAttribute('role') || '').toLowerCase()) || '';
+                var isSemanticBtn = (tag === 'button' || tag === 'a' || role === 'button') ? 1 : 0;
                 var area = rect.width * rect.height;
-                if (priority > bestPriority || (priority === bestPriority && area < bestArea)) {
-                    bestPriority = priority;
-                    bestArea = area;
+                var score = (inBanner ? 1000000 : 0) + (onRightSide ? 200000 : 0) + (isSemanticBtn * 50000) + Math.min(area, 20000);
+                if (score > bestScore) {
+                    bestScore = score;
                     bestTarget = target;
                 }
             }
             return bestTarget;
+        }
+
+        function isInsideTaskBannerOrNotice(el) {
+            var cur = el;
+            for (var lv = 0; lv < 6 && cur && cur !== document.body; lv++) {
+                var cr = cur.getBoundingClientRect();
+                if (cr.height > 320 && lv > 0) break;
+                var ct = (cur.innerText || '').toLowerCase();
+                if (ct.indexOf('task in progress') !== -1 || ct.indexOf('हिन्दी') !== -1) {
+                    return true;
+                }
+                cur = cur.parentElement;
+            }
+            return false;
         }
     """
 
@@ -230,6 +267,7 @@ object PrSocialJsScripts {
             for (var rse = 0; rse < rowScanEls.length; rse++) {
                 var rEl = rowScanEls[rse];
                 if (!isElVisible(rEl)) continue;
+                if (isInsideTaskBannerOrNotice(rEl)) continue;
                 var rRect = rEl.getBoundingClientRect();
                 if (rRect.top < 110 || rRect.height < 32 || rRect.height > 320 || rRect.width < 140) continue;
                 var rTxt = (rEl.innerText || '').replace(/\s+/g, ' ').trim();
@@ -405,6 +443,7 @@ object PrSocialJsScripts {
                 if (!isElVisible(row)) continue;
                 if (modalContainer && modalContainer.contains(row)) continue;
                 if (row.closest && row.closest('[role="dialog"]')) continue;
+                if (isInsideTaskBannerOrNotice(row)) continue;
                 var rr = row.getBoundingClientRect();
                 if (rr.width < 140 || rr.height < 32 || rr.height > 320) continue;
                 var txt = (row.innerText || '').replace(/\s+/g, ' ').trim();
@@ -472,35 +511,11 @@ object PrSocialJsScripts {
         })();
     """.trimIndent()
 
-    // Dismiss promo banner ("हिन्दी" notice) if visible & scroll task list into view
+    // Scroll task list calmly into view (NEVER click notice/promo banners)
     val REVEAL_TASKS_LIST = """
         (function() {
             $VISIBILITY_HELPER_JS
             var action = 'scrolled';
-            var nodes = document.querySelectorAll('div, section, aside');
-            for (var i = 0; i < nodes.length; i++) {
-                var box = nodes[i];
-                if (!isElVisible(box)) continue;
-                var br = box.getBoundingClientRect();
-                if (br.height < 40 || br.height > 260 || br.top > 450) continue;
-                var txt = (box.innerText || '');
-                if (txt.indexOf('हिन्दी') !== -1 || txt.toLowerCase().indexOf('pr.social') !== -1 && txt.indexOf('×') !== -1) {
-                    var btns = box.querySelectorAll('button, [role="button"], a, span, div, svg');
-                    for (var b = 0; b < btns.length; b++) {
-                        var el = btns[b];
-                        if (!isElVisible(el)) continue;
-                        var er = el.getBoundingClientRect();
-                        var et = (el.innerText || '').trim();
-                        var aria = (el.getAttribute('aria-label') || '').toLowerCase();
-                        if ((et === '×' || et === 'x' || et === '✕' || aria.indexOf('close') !== -1) && er.width <= 56 && er.height <= 56) {
-                            el.click();
-                            action = 'closed_banner';
-                            break;
-                        }
-                    }
-                    if (action === 'closed_banner') break;
-                }
-            }
             try {
                 window.scrollTo({ top: 260, behavior: 'smooth' });
             } catch (e) {
@@ -949,6 +964,19 @@ object PrSocialJsScripts {
                 var el = nodes[i];
                 if (!isElVisible(el)) continue;
                 if (el.closest && el.closest('[role="dialog"]')) continue;
+                var insideBanner = false;
+                var anc = el;
+                for (var al = 0; al < 6 && anc && anc !== document.body; al++) {
+                    var ar = anc.getBoundingClientRect();
+                    if (ar.height > 320 && al > 0) break;
+                    var at = (anc.innerText || '').toLowerCase();
+                    if (at.indexOf('task in progress') !== -1 || at.indexOf('हिन्दी') !== -1) {
+                        insideBanner = true;
+                        break;
+                    }
+                    anc = anc.parentElement;
+                }
+                if (insideBanner) continue;
                 var r = el.getBoundingClientRect();
                 if (r.width < 140 || r.height < 32 || r.height > 320) continue;
                 var txt = (el.innerText || '').replace(/\s+/g, ' ').trim();
