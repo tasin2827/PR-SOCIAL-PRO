@@ -15,9 +15,68 @@ object PrSocialJsScripts {
         }
     """
 
+    private const val FIND_CONTINUE_BUTTON_HELPER_JS = """
+        function findContinueButton(resetScroll) {
+            var bodyLower = ((document.body && document.body.innerText) ? document.body.innerText : '').toLowerCase();
+            if (bodyLower.indexOf('task in progress') === -1) return null;
+            if (resetScroll) {
+                try {
+                    var allScrolls = document.querySelectorAll('*');
+                    for (var sc = 0; sc < allScrolls.length; sc++) {
+                        var se = allScrolls[sc];
+                        if (se.scrollTop > 0 && se.scrollHeight > se.clientHeight) {
+                            se.scrollTop = 0;
+                        }
+                    }
+                    window.scrollTo(0, 0);
+                } catch (e) {}
+            }
+            var candidates = document.querySelectorAll('button, a, [role="button"], div, span');
+            var bestTarget = null;
+            var bestPriority = -1;
+            var bestArea = 99999999;
+            for (var i = 0; i < candidates.length; i++) {
+                var el = candidates[i];
+                var txt = (el.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                if (txt !== 'continue') continue;
+                if (el.closest && el.closest('[role="dialog"], [aria-modal="true"]')) continue;
+                try {
+                    var est = window.getComputedStyle(el);
+                    if (est.display === 'none' || est.visibility === 'hidden' || parseFloat(est.opacity || '1') <= 0.1) continue;
+                } catch (e) {}
+                var target = (el.closest ? el.closest('button, a, [role="button"]') : null) || el;
+                if (target.closest && target.closest('[role="dialog"], [aria-modal="true"]')) continue;
+                try {
+                    var tst = window.getComputedStyle(target);
+                    if (tst.display === 'none' || tst.visibility === 'hidden' || parseFloat(tst.opacity || '1') <= 0.1) continue;
+                } catch (e) {}
+                var rect = target.getBoundingClientRect();
+                if (rect.width < 40 || rect.width > 280 || rect.height < 24 || rect.height > 90) continue;
+                var priority = 0;
+                var p = target.parentElement;
+                for (var lv = 0; lv < 5 && p && p !== document.body; lv++) {
+                    var pt = (p.innerText || '').toLowerCase();
+                    if (pt.indexOf('task in progress') !== -1) {
+                        priority = 1;
+                        break;
+                    }
+                    p = p.parentElement;
+                }
+                var area = rect.width * rect.height;
+                if (priority > bestPriority || (priority === bestPriority && area < bestArea)) {
+                    bestPriority = priority;
+                    bestArea = area;
+                    bestTarget = target;
+                }
+            }
+            return bestTarget;
+        }
+    """
+
     val INSPECT_MAIN_PAGE = """
         (function() {
             $VISIBILITY_HELPER_JS
+            $FIND_CONTINUE_BUTTON_HELPER_JS
             var url = window.location.href || '';
             var path = window.location.pathname || '';
             var bodyText = (document.body && document.body.innerText) ? document.body.innerText : '';
@@ -370,30 +429,26 @@ object PrSocialJsScripts {
             var isFollowsChecking = lower.indexOf('your follows are being checked') !== -1 ||
                                     lower.indexOf('we are checking the follows you have sent') !== -1;
 
-            var hasTaskInProgressBanner = false;
-            if (isOnTasks && modalState === 'none') {
-                var cBtns = document.querySelectorAll('button, [role="button"], a');
-                for (var cb = 0; cb < cBtns.length; cb++) {
-                    var cBtn = cBtns[cb];
-                    if (!isElVisible(cBtn)) continue;
-                    if (cBtn.closest && cBtn.closest('[role="dialog"], [aria-modal="true"]')) continue;
-                    var cTxt = (cBtn.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
-                    if (cTxt !== 'continue') continue;
-                    var cRect = cBtn.getBoundingClientRect();
-                    if (cRect.width < 48 || cRect.height < 24 || cRect.top > window.innerHeight * 0.72) continue;
-                    var p = cBtn.parentElement;
-                    for (var lv = 0; lv < 5 && p && p !== document.body; lv++) {
-                        var pr = p.getBoundingClientRect();
-                        var pt = (p.innerText || '').toLowerCase();
-                        if (pr.height <= 240 && pt.indexOf('task in progress') !== -1) {
-                            hasTaskInProgressBanner = true;
-                            break;
-                        }
-                        p = p.parentElement;
+            if (modalState === 'none' &&
+                (lower.indexOf('you have another task in progress') !== -1 ||
+                 lower.indexOf('finish "follow on instagram" or cancel it') !== -1 ||
+                 lower.indexOf('open that task') !== -1)) {
+                var visNodes = document.querySelectorAll('[role="dialog"], [aria-modal="true"], div, section, button, [role="button"], p');
+                for (var vn = 0; vn < visNodes.length; vn++) {
+                    var vEl = visNodes[vn];
+                    if (!isElVisible(vEl)) continue;
+                    var vt = (vEl.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                    if (vt && vt.length <= 900 &&
+                        (vt.indexOf('you have another task in progress') !== -1 ||
+                         vt.indexOf('open that task') !== -1 ||
+                         vt.indexOf('finish "follow on instagram" or cancel it') !== -1)) {
+                        modalState = 'another_in_progress';
+                        break;
                     }
-                    if (hasTaskInProgressBanner) break;
                 }
             }
+
+            var hasTaskInProgressBanner = (isOnTasks && modalState === 'none') ? !!findContinueButton(false) : false;
 
             return JSON.stringify({
                 url: url,
@@ -1210,6 +1265,25 @@ object PrSocialJsScripts {
         })();
     """.trimIndent()
 
+    val IS_ANOTHER_TASK_MODAL_VISIBLE = """
+        (function() {
+            $VISIBILITY_HELPER_JS
+            var els = document.querySelectorAll('[role="dialog"], [aria-modal="true"], div, section, button, [role="button"], p, h1, h2, h3, span');
+            for (var i = 0; i < els.length; i++) {
+                var el = els[i];
+                if (!isElVisible(el)) continue;
+                var t = (el.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                if (!t || t.length > 900) continue;
+                if (t.indexOf('you have another task in progress') !== -1 ||
+                    t.indexOf('open that task') !== -1 ||
+                    t.indexOf('finish "follow on instagram" or cancel it') !== -1) {
+                    return 'open';
+                }
+            }
+            return 'closed';
+        })();
+    """.trimIndent()
+
     fun scrollToTopForContinueScript(onlyIfBannerPresent: Boolean = false): String = """
         (function() {
             var bodyLower = ((document.body && document.body.innerText) ? document.body.innerText : '').toLowerCase();
@@ -1217,61 +1291,99 @@ object PrSocialJsScripts {
             if (${if (onlyIfBannerPresent) "true" else "false"} && !hasBannerText) {
                 return 'no_banner';
             }
-            try { window.scrollTo({ top: 0, behavior: 'smooth' }); } catch (e) { window.scrollTo(0, 0); }
-            var scrollers = document.querySelectorAll('main, div, section');
-            for (var s = 0; s < scrollers.length; s++) {
-                var sc = scrollers[s];
-                if (sc.scrollTop > 0 && sc.scrollHeight > sc.clientHeight) {
-                    sc.scrollTop = 0;
+            try {
+                var allScrolls = document.querySelectorAll('*');
+                for (var s = 0; s < allScrolls.length; s++) {
+                    var sc = allScrolls[s];
+                    if (sc.scrollTop > 0 && sc.scrollHeight > sc.clientHeight) {
+                        sc.scrollTop = 0;
+                    }
                 }
-            }
+                window.scrollTo(0, 0);
+            } catch (e) {}
             return hasBannerText ? 'has_banner' : 'no_banner';
         })();
     """.trimIndent()
 
-    // Top "Task in progress" banner -> "Continue" button
+    val PREPARE_CONTINUE_TASK_SCROLL = """
+        (function() {
+            $FIND_CONTINUE_BUTTON_HELPER_JS
+            var prev = document.querySelectorAll('[data-pr-continue-btn="1"]');
+            for (var p = 0; p < prev.length; p++) {
+                prev[p].removeAttribute('data-pr-continue-btn');
+            }
+            var target = findContinueButton(true);
+            if (!target) {
+                return 'not_found';
+            }
+            target.setAttribute('data-pr-continue-btn', '1');
+            try {
+                target.scrollIntoView({ behavior: 'instant', block: 'center' });
+            } catch (e) {
+                target.scrollIntoView(true);
+            }
+            return 'ready';
+        })();
+    """.trimIndent()
+
+    val MEASURE_CONTINUE_TASK_COORDS = """
+        (function() {
+            $FIND_CONTINUE_BUTTON_HELPER_JS
+            var target = document.querySelector('[data-pr-continue-btn="1"]') || findContinueButton(false);
+            if (!target) {
+                return JSON.stringify({ found: false, scrolled: false, x: 0, y: 0, width: 0, height: 0, innerWidth: window.innerWidth, innerHeight: window.innerHeight });
+            }
+            var nr = target.getBoundingClientRect();
+            return JSON.stringify({
+                found: nr.width > 0 && nr.height > 0,
+                scrolled: false,
+                x: nr.left + nr.width / 2,
+                y: nr.top + nr.height / 2,
+                width: nr.width,
+                height: nr.height,
+                innerWidth: window.innerWidth,
+                innerHeight: window.innerHeight
+            });
+        })();
+    """.trimIndent()
+
+    val CLICK_CONTINUE_TASK_FALLBACK = """
+        (function() {
+            $FIND_CONTINUE_BUTTON_HELPER_JS
+            var target = document.querySelector('[data-pr-continue-btn="1"]') || findContinueButton(false);
+            if (target) {
+                target.click();
+                return 'clicked';
+            }
+            return 'not_found';
+        })();
+    """.trimIndent()
+
+    // Full-screen "Task in progress" banner -> "Continue" button
     val FIND_CONTINUE_TASK_COORDS = """
         (function() {
-            $VISIBILITY_HELPER_JS
-            var btns = document.querySelectorAll('button, [role="button"], a');
-            for (var i = 0; i < btns.length; i++) {
-                var b = btns[i];
-                if (!isElVisible(b)) continue;
-                if (b.closest && b.closest('[role="dialog"], [aria-modal="true"]')) continue;
-                var tl = (b.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
-                if (tl !== 'continue') continue;
-                var r = b.getBoundingClientRect();
-                if (r.width < 48 || r.height < 24 || r.top > window.innerHeight * 0.72) continue;
-                var p = b.parentElement;
-                var inBanner = false;
-                for (var lv = 0; lv < 5 && p && p !== document.body; lv++) {
-                    var pr = p.getBoundingClientRect();
-                    var pt = (p.innerText || '').toLowerCase();
-                    if (pr.height <= 240 && pt.indexOf('task in progress') !== -1) {
-                        inBanner = true;
-                        break;
-                    }
-                    p = p.parentElement;
-                }
-                if (!inBanner) continue;
-                var didScroll = false;
-                if (r.top < 20 || r.bottom > window.innerHeight - 10) {
-                    b.scrollIntoView({ behavior: 'instant', block: 'center' });
-                    didScroll = true;
-                }
-                var nr = b.getBoundingClientRect();
-                return JSON.stringify({
-                    found: true,
-                    scrolled: didScroll,
-                    x: nr.left + nr.width / 2,
-                    y: nr.top + nr.height / 2,
-                    width: nr.width,
-                    height: nr.height,
-                    innerWidth: window.innerWidth,
-                    innerHeight: window.innerHeight
-                });
+            $FIND_CONTINUE_BUTTON_HELPER_JS
+            var target = findContinueButton(true);
+            if (!target) {
+                return JSON.stringify({ found: false, scrolled: false, x: 0, y: 0, width: 0, height: 0, innerWidth: window.innerWidth, innerHeight: window.innerHeight });
             }
-            return JSON.stringify({ found: false, scrolled: false, x: 0, y: 0, width: 0, height: 0, innerWidth: window.innerWidth, innerHeight: window.innerHeight });
+            target.setAttribute('data-pr-continue-btn', '1');
+            try {
+                target.scrollIntoView({ behavior: 'instant', block: 'center' });
+            } catch (e) {
+                target.scrollIntoView(true);
+            }
+            var nr = target.getBoundingClientRect();
+            return JSON.stringify({
+                found: nr.width > 0 && nr.height > 0,
+                scrolled: false,
+                x: nr.left + nr.width / 2,
+                y: nr.top + nr.height / 2,
+                width: nr.width,
+                height: nr.height,
+                innerWidth: window.innerWidth,
+                innerHeight: window.innerHeight
+            });
         })();
     """.trimIndent()
 

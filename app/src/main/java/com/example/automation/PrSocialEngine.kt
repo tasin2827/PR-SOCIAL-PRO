@@ -1057,78 +1057,102 @@ class PrSocialEngine(
             webViewManager.mainWebView,
             PrSocialJsScripts.FIND_MODAL_CLOSE_COORDS
         )
-        delay(Random.nextLong(900L, 1201L))
-        val checkAfterClose = inspectMain()
-        if (checkAfterClose != null && checkAfterClose.modalState != "none") {
+        val closeStartMs = System.currentTimeMillis()
+        var retriedClose = false
+        val closedCleanly = pollUntil(2500L, 200L) {
+            lastActivityMs = System.currentTimeMillis()
+            val modalVis = webViewManager.evaluateJs(
+                webViewManager.mainWebView,
+                PrSocialJsScripts.IS_ANOTHER_TASK_MODAL_VISIBLE
+            )
+            if (modalVis == "closed") {
+                true
+            } else {
+                val elapsed = System.currentTimeMillis() - closeStartMs
+                if (!retriedClose && elapsed >= 1000L) {
+                    retriedClose = true
+                    val tappedRetry = tapElementViaJsCoords(
+                        webViewManager.mainWebView,
+                        PrSocialJsScripts.FIND_MODAL_CLOSE_COORDS
+                    )
+                    if (!tappedRetry) {
+                        webViewManager.evaluateJs(
+                            webViewManager.mainWebView,
+                            PrSocialJsScripts.CLICK_MODAL_CLOSE_FALLBACK
+                        )
+                    }
+                }
+                false
+            }
+        }
+        if (!closedCleanly) {
             webViewManager.evaluateJs(
                 webViewManager.mainWebView,
                 PrSocialJsScripts.CLICK_MODAL_CLOSE_FALLBACK
             )
-            delay(Random.nextLong(900L, 1201L))
-            pollUntil(2000L, 200L) {
-                val snap = inspectMain()
-                snap != null && snap.modalState == "none"
+            pollUntil(800L, 200L) {
+                webViewManager.evaluateJs(
+                    webViewManager.mainWebView,
+                    PrSocialJsScripts.IS_ANOTHER_TASK_MODAL_VISIBLE
+                ) == "closed"
             }
         }
         lastActivityMs = System.currentTimeMillis()
-        webViewManager.evaluateJs(
-            webViewManager.mainWebView,
-            PrSocialJsScripts.scrollToTopForContinueScript(onlyIfBannerPresent = false)
-        )
-        delay(150L)
-        var tappedContinue = false
-        pollUntil(3000L, 250L) {
-            if (tapElementViaJsCoords(webViewManager.mainWebView, PrSocialJsScripts.FIND_CONTINUE_TASK_COORDS)) {
-                tappedContinue = true
-                true
-            } else false
-        }
-        if (tappedContinue) {
-            openTaskFromContinueTap()
-        } else {
-            val snap = inspectMain()
-            if (snap != null && snap.hasTaskInProgressBanner) {
-                handleTaskInProgressBanner()
-            }
-        }
+        tapContinueButtonAndOpenModal()
     }
 
     private suspend fun handleTaskInProgressBanner(): Boolean {
         updateStep("State 1: Found 'Task in progress' banner -> tapping Continue...")
         statsRepo.appendLog("Task in progress banner detected -> tapping Continue")
-        webViewManager.evaluateJs(
-            webViewManager.mainWebView,
-            PrSocialJsScripts.scrollToTopForContinueScript(onlyIfBannerPresent = false)
-        )
-        delay(150L)
-        val tapped = tapElementViaJsCoords(
-            webViewManager.mainWebView,
-            PrSocialJsScripts.FIND_CONTINUE_TASK_COORDS
-        )
-        if (!tapped) {
+        return tapContinueButtonAndOpenModal()
+    }
+
+    private suspend fun tapContinueButtonAndOpenModal(): Boolean {
+        lastActivityMs = System.currentTimeMillis()
+        val prepared = pollUntil(2500L, 200L) {
+            webViewManager.evaluateJs(
+                webViewManager.mainWebView,
+                PrSocialJsScripts.PREPARE_CONTINUE_TASK_SCROLL
+            ) == "ready"
+        }
+        if (!prepared) {
             delay(400L)
             return false
         }
-        openTaskFromContinueTap()
-        return true
-    }
-
-    private suspend fun openTaskFromContinueTap() {
-        lastActivityMs = System.currentTimeMillis()
-        delay(Random.nextLong(900L, 1201L))
-
-        var bannerModal: MainPageInfo? = null
-        pollUntil(3500L, 200L) {
-            val snap = inspectMain()
-            if (snap != null && (snap.modalState != "none" || snap.isFollowsChecking)) {
-                bannerModal = snap
-                true
-            } else false
+        // Wait 150ms for scrollIntoView layout settle before reading fresh bounding rect
+        delay(150L)
+        val tappedNative = tapElementViaJsCoords(
+            webViewManager.mainWebView,
+            PrSocialJsScripts.MEASURE_CONTINUE_TASK_COORDS
+        )
+        if (!tappedNative) {
+            webViewManager.evaluateJs(
+                webViewManager.mainWebView,
+                PrSocialJsScripts.CLICK_CONTINUE_TASK_FALLBACK
+            )
         }
-        val opened = bannerModal ?: return
+        lastActivityMs = System.currentTimeMillis()
+        delay(900L)
+
+        var bannerModal = inspectMain()?.takeIf { it.modalState != "none" || it.isFollowsChecking }
+        if (bannerModal == null) {
+            webViewManager.evaluateJs(
+                webViewManager.mainWebView,
+                PrSocialJsScripts.CLICK_CONTINUE_TASK_FALLBACK
+            )
+            pollUntil(2500L, 200L) {
+                val snap = inspectMain()
+                if (snap != null && (snap.modalState != "none" || snap.isFollowsChecking)) {
+                    bannerModal = snap
+                    true
+                } else false
+            }
+        }
+
+        val opened = bannerModal ?: return true
         if (opened.isFollowsChecking || opened.modalState == "follows_checking") {
             performFollowsBeingCheckedCooldown(hasOpenModal = opened.modalState == "follows_checking")
-            return
+            return true
         }
         when (opened.modalState) {
             "another_in_progress" -> handleAnotherTaskInProgressModal()
@@ -1136,6 +1160,7 @@ class PrSocialEngine(
             "in_progress" -> handleInProgressTask(opened, fromContinueBanner = true)
             "on_review" -> handleOnReviewState(opened)
         }
+        return true
     }
 
     private suspend fun performFollowsBeingCheckedCooldown(hasOpenModal: Boolean) {
