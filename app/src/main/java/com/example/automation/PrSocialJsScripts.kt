@@ -97,11 +97,12 @@ object PrSocialJsScripts {
 
         function isInsideTaskBannerOrNotice(el) {
             var cur = el;
-            for (var lv = 0; lv < 6 && cur && cur !== document.body; lv++) {
+            for (var lv = 0; lv < 4 && cur && cur !== document.body; lv++) {
                 var cr = cur.getBoundingClientRect();
-                if (cr.height > 320 && lv > 0) break;
+                if (cr.height > 220 && lv > 0) break;
                 var ct = (cur.innerText || '').toLowerCase();
-                if (ct.indexOf('task in progress') !== -1 || ct.indexOf('हिन्दी') !== -1) {
+                if ((ct.indexOf('task in progress') !== -1 && ct.indexOf('continue') !== -1) ||
+                    ct.indexOf('हिन्दी') !== -1) {
                     return true;
                 }
                 cur = cur.parentElement;
@@ -114,6 +115,7 @@ object PrSocialJsScripts {
         (function() {
             $VISIBILITY_HELPER_JS
             $FIND_CONTINUE_BUTTON_HELPER_JS
+            $CATEGORY_STRIP_HELPER_JS
             var url = window.location.href || '';
             var path = window.location.pathname || '';
             var bodyText = (document.body && document.body.innerText) ? document.body.innerText : '';
@@ -170,89 +172,26 @@ object PrSocialJsScripts {
             }
 
             var headerTaskCount = 0;
-            var headerIgMatch = bodyText.match(/Instagram[\s\r\n]+(\d+)\s+tasks?\s*•\s*@/i);
+            var headerIgMatch = bodyText.match(/Instagram[\s\r\n]+(\d+)\s+tasks?\s*[•·]\s*@/i);
             if (headerIgMatch) {
                 headerTaskCount = parseInt(headerIgMatch[1], 10) || 0;
             }
+            var isAllNetworksHeader = /all networks[\s\r\n]+\d+\s+tasks?/i.test(bodyText);
 
             var isAllPillDark = false;
             var isIgPillDark = false;
             var hasOtherPillDark = false;
             try {
-                var stripMinTop = 30;
-                var stripMaxBottom = window.innerHeight * 0.55;
-                var stripCands = document.querySelectorAll('button, a, [role="button"], div, span');
-                var foundStrip = null;
-                var foundAllCard = null;
-                var bestStripScore = -1;
-                for (var sc = 0; sc < stripCands.length; sc++) {
-                    var scEl = stripCands[sc];
-                    if (!isElVisible(scEl)) continue;
-                    var scTxt = (scEl.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
-                    if (scTxt !== 'all') continue;
-                    var scr = scEl.getBoundingClientRect();
-                    if (scr.top < stripMinTop || scr.bottom > stripMaxBottom) continue;
-                    var cardEl = scEl;
-                    for (var upi = 0; upi < 6 && cardEl && cardEl.parentElement && cardEl.parentElement !== document.body; upi++) {
-                        var par = cardEl.parentElement;
-                        var cr2 = cardEl.getBoundingClientRect();
-                        if (cr2.top >= stripMinTop && cr2.bottom <= stripMaxBottom && cr2.width >= 48 && cr2.height >= 48 &&
-                            par.children.length >= 2 && par.children.length <= 6) {
-                            var hCards = [];
-                            var hasDigitSib = false;
-                            for (var chi = 0; chi < par.children.length; chi++) {
-                                var ch = par.children[chi];
-                                if (!isElVisible(ch)) continue;
-                                var chr = ch.getBoundingClientRect();
-                                if (chr.width >= 48 && chr.height >= 48 &&
-                                    chr.top >= stripMinTop && chr.bottom <= stripMaxBottom &&
-                                    Math.abs(chr.top - cr2.top) < 32 &&
-                                    (ch === cardEl || chr.left >= cr2.right - 10 || chr.right <= cr2.left + 10)) {
-                                    hCards.push(chr);
-                                    if (ch !== cardEl && /\d/.test(ch.innerText || '')) {
-                                        hasDigitSib = true;
-                                    }
-                                }
-                            }
-                            if (hCards.length >= 2 && hCards.length <= 6 && hasDigitSib) {
-                                var scScore = hCards.length * 100 - upi;
-                                if (scScore > bestStripScore) {
-                                    bestStripScore = scScore;
-                                    foundStrip = par;
-                                    foundAllCard = cardEl;
-                                    break;
-                                }
-                            }
-                        }
-                        cardEl = par;
-                    }
-                }
-                if (foundStrip && foundAllCard) {
-                    isAllPillDark = isDarkBg(foundAllCard);
-                    for (var fk = 0; fk < foundStrip.children.length; fk++) {
-                        var fc = foundStrip.children[fk];
-                        if (fc === foundAllCard || !isElVisible(fc)) continue;
-                        var ftxt = (fc.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
-                        if (ftxt === 'all' || /^all\b/.test(ftxt) || ftxt.indexOf('+') !== -1 || ftxt.indexOf('...') !== -1) continue;
-                        if (isDarkBg(fc)) {
-                            var fHtml = (fc.innerHTML || '').toLowerCase();
-                            var fHasCam = false;
-                            var fSvgs = fc.querySelectorAll('svg');
-                            for (var fs = 0; fs < fSvgs.length; fs++) {
-                                var fSvg = fSvgs[fs];
-                                var fHasRect = fSvg.querySelectorAll('rect').length > 0;
-                                var fHasCircle = fSvg.querySelectorAll('circle').length > 0;
-                                var fHasPathAndLine = fSvg.querySelectorAll('path').length > 0 && fSvg.querySelectorAll('line').length > 0;
-                                if (fHasRect && (fHasCircle || fHasPathAndLine)) {
-                                    fHasCam = true;
-                                }
-                            }
-                            var fHasBlue = fHtml.indexOf('2aabee') !== -1 || fHtml.indexOf('229ed9') !== -1 || fHtml.indexOf('0088cc') !== -1;
-                            if (fHasCam && !fHasBlue) {
-                                isIgPillDark = true;
-                            } else {
-                                hasOtherPillDark = true;
-                            }
+                var stripInfo = collectCategoryNetworkStripInfo();
+                isAllPillDark = !!stripInfo.isAllDark;
+                for (var fk = 0; fk < stripInfo.pills.length; fk++) {
+                    var pillItem = stripInfo.pills[fk];
+                    if (pillItem.isDark) {
+                        var pillScore = scoreInstagramPill(pillItem.el);
+                        if (pillScore >= 30) {
+                            isIgPillDark = true;
+                        } else {
+                            hasOtherPillDark = true;
                         }
                     }
                 }
@@ -311,9 +250,11 @@ object PrSocialJsScripts {
                             hasOtherPlatformHeader = true;
                         }
                     }
-                    isInstagramSelected = (hasIgHeader && !hasOtherPlatformHeader) ||
+                    isInstagramSelected = !isAllNetworksHeader && (
+                        (hasIgHeader && !hasOtherPlatformHeader) ||
                         (isIgPillDark && !isAllPillDark && !hasOtherPlatformHeader) ||
-                        (!isAllPillDark && !hasOtherPillDark && !hasOtherPlatformHeader && !hasOtherPlatformRows && hasVisibleIgRowsBelow);
+                        (!isAllPillDark && !hasOtherPillDark && !hasOtherPlatformHeader && !hasOtherPlatformRows && hasVisibleIgRowsBelow)
+                    );
                 }
             }
 
@@ -458,8 +399,8 @@ object PrSocialJsScripts {
                 if (rr.width < 140 || rr.height < 32 || rr.height > 320) continue;
                 var txt = (row.innerText || '').replace(/\s+/g, ' ').trim();
                 var txtL = txt.toLowerCase();
-                if (txtL.indexOf('tasks • @') !== -1 || txtL.indexOf('top reward') !== -1 || txtL.indexOf('task in progress') !== -1) continue;
-                if (txtL.indexOf('follow on instagram') !== -1 && (txt.indexOf('$0.') !== -1 || txtL.indexOf('left') !== -1 || txt.indexOf('@') !== -1) && txt.length < 260) {
+                if (/tasks?\s*[•·]\s*@/.test(txtL) || txtL.indexOf('top reward') !== -1 || txtL.indexOf('task in progress') !== -1 || txtL.indexOf('all networks') !== -1) continue;
+                if (txtL.indexOf('follow on instagram') !== -1 && (txt.indexOf('$') !== -1 || txtL.indexOf('left') !== -1 || txt.indexOf('@') !== -1) && txt.length < 300) {
                     var dup = false;
                     for (var s = 0; s < seenTops.length; s++) {
                         if (Math.abs(seenTops[s] - rr.top) < 12) { dup = true; break; }
@@ -548,6 +489,10 @@ object PrSocialJsScripts {
     val FIND_TASKS_NAV_COORDS = """
         (function() {
             $VISIBILITY_HELPER_JS
+            var prev = document.querySelectorAll('[data-pr-tasks-nav="1"]');
+            for (var p = 0; p < prev.length; p++) {
+                prev[p].removeAttribute('data-pr-tasks-nav');
+            }
             var els = document.querySelectorAll('a[href*="/tasks"], button, [role="button"], a, div, span');
             var best = null;
             var bestScore = -99999999;
@@ -556,14 +501,14 @@ object PrSocialJsScripts {
                 var el = els[i];
                 if (!isElVisible(el)) continue;
                 var r = el.getBoundingClientRect();
-                if (r.width <= 20 || r.height <= 20 || r.height > 140 || r.top < minTop) continue;
+                if (r.width <= 0 || r.height <= 0 || r.top < minTop) continue;
                 var txt = (el.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
                 if (txt === 'my tasks' || txt.indexOf('my tasks') !== -1) continue;
                 var target = (el.closest ? el.closest('a, button, [role="button"]') : null) || el;
                 if (!isElVisible(target)) continue;
                 var tTxt = (target.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
                 if (tTxt === 'my tasks' || tTxt.indexOf('my tasks') !== -1) continue;
-                var href = (target.getAttribute('href') || '').toLowerCase();
+                var href = (target.getAttribute && (target.getAttribute('href') || '').toLowerCase()) || '';
                 var isTasksExact = (txt === 'tasks' || tTxt === 'tasks');
                 var isTasksHref = (href === '/tasks' || href.endsWith('/tasks')) && (tTxt === '' || tTxt === 'tasks');
                 if (isTasksExact || isTasksHref) {
@@ -591,6 +536,7 @@ object PrSocialJsScripts {
                 }
             }
             if (best) {
+                best.setAttribute('data-pr-tasks-nav', '1');
                 var br = best.getBoundingClientRect();
                 return JSON.stringify({
                     found: true,
@@ -604,6 +550,23 @@ object PrSocialJsScripts {
                 });
             }
             return JSON.stringify({ found: false, scrolled: false, x: 0, y: 0, width: 0, height: 0, innerWidth: window.innerWidth, innerHeight: window.innerHeight });
+        })();
+    """.trimIndent()
+
+    val CLICK_TASKS_NAV_FALLBACK = """
+        (function() {
+            $VISIBILITY_HELPER_JS
+            var el = document.querySelector('[data-pr-tasks-nav="1"]');
+            if (el && isElVisible(el)) {
+                try {
+                    ['pointerdown', 'mousedown', 'pointerup', 'mouseup'].forEach(function(type) {
+                        el.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, view: window }));
+                    });
+                } catch (e) {}
+                el.click();
+                return 'clicked';
+            }
+            return 'not_found';
         })();
     """.trimIndent()
 
@@ -627,8 +590,8 @@ object PrSocialJsScripts {
         }
 
         function collectCategoryNetworkStripInfo() {
-            var minStripTop = 30;
-            var maxStripBottom = window.innerHeight * 0.55;
+            var minStripTop = 0;
+            var maxStripBottom = window.innerHeight * 0.85;
             var candidates = document.querySelectorAll('button, a, [role="button"], div, span');
             var stripContainer = null;
             var allCardEl = null;
@@ -641,36 +604,37 @@ object PrSocialJsScripts {
                 var txt = (c.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
                 if (txt !== 'all') continue;
                 var cr = c.getBoundingClientRect();
-                if (cr.top < minStripTop || cr.bottom > maxStripBottom) continue;
-                if (cr.width < 20 || cr.width > 190 || cr.height < 12 || cr.height > 165) continue;
+                if (cr.bottom < 20 || cr.top > maxStripBottom) continue;
+                if (cr.width < 12 || cr.width > 190 || cr.height < 10 || cr.height > 170) continue;
 
-                // Walk UP 1..6 levels from "All" to locate the true horizontal 2..6-card strip container
+                // Walk UP 1..6 levels from "All" to locate the true horizontal 2..12-card strip container
                 var card = c;
                 for (var up = 0; up < 6 && card && card.parentElement && card.parentElement !== document.body; up++) {
                     var p = card.parentElement;
+                    var pTextL = (p.innerText || '').toLowerCase();
+                    if (pTextL.indexOf('my tasks') !== -1 && pTextL.indexOf('wallet') !== -1) break;
                     var cardRect = card.getBoundingClientRect();
-                    if (cardRect.top >= minStripTop && cardRect.bottom <= maxStripBottom &&
-                        cardRect.width >= 48 && cardRect.width <= 190 &&
-                        cardRect.height >= 48 && cardRect.height <= 165 &&
-                        p.children.length >= 2 && p.children.length <= 6) {
+                    if (cardRect.bottom >= minStripTop + 20 && cardRect.top <= maxStripBottom &&
+                        cardRect.width >= 40 && cardRect.width <= 190 &&
+                        cardRect.height >= 40 && cardRect.height <= 170 &&
+                        p.children.length >= 2 && p.children.length <= 12) {
                         var horizCards = [];
                         var hasDigitSibling = false;
                         for (var s = 0; s < p.children.length; s++) {
                             var sib = p.children[s];
                             if (!isElVisible(sib)) continue;
                             var sr = sib.getBoundingClientRect();
-                            if (sr.top >= minStripTop && sr.bottom <= maxStripBottom &&
-                                sr.width >= 48 && sr.width <= 190 &&
-                                sr.height >= 48 && sr.height <= 165 &&
-                                Math.abs(sr.top - cardRect.top) < 32 &&
-                                (sib === card || sr.left >= cardRect.right - 10 || sr.right <= cardRect.left + 10)) {
+                            if (sr.width >= 40 && sr.width <= 190 &&
+                                sr.height >= 40 && sr.height <= 170 &&
+                                Math.abs(sr.top - cardRect.top) < 36 &&
+                                (sib === card || sr.left >= cardRect.right - 12 || sr.right <= cardRect.left + 12)) {
                                 horizCards.push(sib);
                                 if (sib !== card && /\d/.test(sib.innerText || '')) {
                                     hasDigitSibling = true;
                                 }
                             }
                         }
-                        if (horizCards.length >= 2 && horizCards.length <= 6 && hasDigitSibling) {
+                        if (horizCards.length >= 2 && horizCards.length <= 12 && hasDigitSibling) {
                             var stripScore = horizCards.length * 100 - up;
                             if (stripScore > bestStripScore) {
                                 bestStripScore = stripScore;
@@ -692,9 +656,8 @@ object PrSocialJsScripts {
                     var child = stripContainer.children[k];
                     if (child === allCardEl || !isElVisible(child)) continue;
                     var r = child.getBoundingClientRect();
-                    if (r.top < minStripTop || r.bottom > maxStripBottom) continue;
-                    if (r.width < 48 || r.width > 190 || r.height < 48 || r.height > 165) continue;
-                    if (Math.abs(r.top - allCardRect.top) >= 32) continue;
+                    if (r.width < 40 || r.width > 190 || r.height < 40 || r.height > 170) continue;
+                    if (Math.abs(r.top - allCardRect.top) >= 36) continue;
                     var stxt = (child.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
                     if (stxt === 'all' || /^all\b/.test(stxt) || stxt.indexOf('+') !== -1 ||
                         stxt.indexOf('...') !== -1 || stxt.indexOf('•••') !== -1) {
@@ -707,6 +670,64 @@ object PrSocialJsScripts {
             return { pills: pills, isAllDark: isAllDark };
         }
 
+        function classifyRgbSample(r, g, b, stats) {
+            if (r > 235 && g > 235 && b > 235) return; // white
+            if (r < 35 && g < 35 && b < 35) return;    // black
+            var maxC = Math.max(r, g, b);
+            var minC = Math.min(r, g, b);
+            if (maxC - minC < 22) return;              // neutral grey
+            if (b > r + 40 && b > g + 15) {
+                stats.blue++;
+            } else if (r > 195 && g < 35 && b < 35) {
+                stats.pureRed++;
+            } else if (r >= 200 && g >= 90 && b <= 115 && (r - b) >= 85) {
+                stats.warm++;
+            } else if (r >= 195 && g <= 115 && b >= 45 && (r - g) >= 80) {
+                stats.pink++;
+            } else if (r >= 95 && b >= 130 && g <= 105 && (b - g) >= 35) {
+                stats.purple++;
+            }
+        }
+
+        function parseColorsIntoStats(blob, stats) {
+            if (!blob) return;
+            var rgbRe = /rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([0-9.]+))?\s*\)/gi;
+            var m;
+            while ((m = rgbRe.exec(blob)) !== null) {
+                var a = m[4] !== undefined ? parseFloat(m[4]) : 1;
+                if (a < 0.25) continue;
+                classifyRgbSample(parseInt(m[1], 10), parseInt(m[2], 10), parseInt(m[3], 10), stats);
+            }
+            var hex6Re = /#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})\b/gi;
+            while ((m = hex6Re.exec(blob)) !== null) {
+                classifyRgbSample(parseInt(m[1], 16), parseInt(m[2], 16), parseInt(m[3], 16), stats);
+            }
+            var hex3Re = /#([0-9a-f])([0-9a-f])([0-9a-f])\b/gi;
+            while ((m = hex3Re.exec(blob)) !== null) {
+                classifyRgbSample(parseInt(m[1] + m[1], 16), parseInt(m[2] + m[2], 16), parseInt(m[3] + m[3], 16), stats);
+            }
+        }
+
+        function sampleImageColors(img, stats) {
+            try {
+                if (!img || !img.complete || img.naturalWidth <= 0 || img.naturalHeight <= 0) return false;
+                var cv = document.createElement('canvas');
+                cv.width = 16;
+                cv.height = 16;
+                var ctx = cv.getContext('2d');
+                if (!ctx) return false;
+                ctx.drawImage(img, 0, 0, 16, 16);
+                var data = ctx.getImageData(0, 0, 16, 16).data;
+                for (var i = 0; i < data.length; i += 4) {
+                    if (data[i + 3] < 100) continue;
+                    classifyRgbSample(data[i], data[i + 1], data[i + 2], stats);
+                }
+                return true;
+            } catch (e) {
+                return false;
+            }
+        }
+
         function scoreInstagramPill(el) {
             if (!el) return -100;
             var txtLower = (el.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
@@ -716,12 +737,13 @@ object PrSocialJsScripts {
             }
 
             var attrChunks = [];
-            var styleChunks = [];
+            var colorChunks = [];
             var nodes = [el];
             var desc = el.querySelectorAll('*');
             for (var d = 0; d < desc.length; d++) {
                 nodes.push(desc[d]);
             }
+            var stats = { blue: 0, pureRed: 0, warm: 0, pink: 0, purple: 0 };
             for (var n = 0; n < nodes.length; n++) {
                 var nd = nodes[n];
                 var attrs = nd.attributes;
@@ -734,21 +756,29 @@ object PrSocialJsScripts {
                             aname === 'class' || aname.indexOf('data-') === 0) {
                             attrChunks.push(aval);
                         }
+                        if (aname === 'stop-color' || aname === 'fill' || aname === 'stroke' || aname === 'style') {
+                            colorChunks.push(aval);
+                        }
                     }
                 }
                 try {
                     var cs = window.getComputedStyle(nd);
-                    if (cs.backgroundColor) styleChunks.push(cs.backgroundColor.toLowerCase());
-                    if (cs.backgroundImage && cs.backgroundImage !== 'none') styleChunks.push(cs.backgroundImage.toLowerCase());
-                    if (cs.fill && cs.fill !== 'none') styleChunks.push(cs.fill.toLowerCase());
+                    if (cs.backgroundColor) colorChunks.push(cs.backgroundColor);
+                    if (cs.backgroundImage && cs.backgroundImage !== 'none') colorChunks.push(cs.backgroundImage);
+                    if (cs.fill && cs.fill !== 'none') colorChunks.push(cs.fill);
+                    if (cs.stopColor) colorChunks.push(cs.stopColor);
                 } catch (e) {}
             }
             var attrBlob = attrChunks.join(' ');
-            var styleBlob = styleChunks.join(' ');
-            var htmlLower = (el.innerHTML || '').toLowerCase();
-            var combinedVisual = htmlLower + ' ' + styleBlob;
+            var colorBlob = colorChunks.join(' ');
+            parseColorsIntoStats(colorBlob, stats);
 
-            // Strict disqualification of competing networks / solid Telegram blue / YouTube red / TikTok
+            var imgs = el.querySelectorAll('img');
+            for (var im = 0; im < imgs.length; im++) {
+                sampleImageColors(imgs[im], stats);
+            }
+
+            // Strict disqualification of competing networks by text/attributes
             if (attrBlob.indexOf('telegram') !== -1 || attrBlob.indexOf('tiktok') !== -1 ||
                 attrBlob.indexOf('youtube') !== -1 || /\bvk\b/.test(attrBlob) ||
                 attrBlob.indexOf('twitter') !== -1 || attrBlob.indexOf('facebook') !== -1 ||
@@ -761,17 +791,12 @@ object PrSocialJsScripts {
                 return -100;
             }
 
-            var disqualifiedColors = [
-                '2aabee', '229ed9', '0088cc', '29b6f6', '38bdf8', '0ea5e9', '0284c7',
-                '42, 171, 238', '34, 158, 217', '0, 136, 204', '41, 182, 246',
-                '56, 189, 248', '14, 165, 233', '2, 132, 199',
-                '25f4ee', '37, 244, 238', 'fe2c55', '254, 44, 85',
-                'ff0000', '255, 0, 0'
-            ];
-            for (var oc = 0; oc < disqualifiedColors.length; oc++) {
-                if (combinedVisual.indexOf(disqualifiedColors[oc]) !== -1) {
-                    return -100;
-                }
+            // Strict color-hue disqualification: Telegram/VK/Twitter/FB blue OR YouTube pure red (when no Instagram warm/pink hues!)
+            if (stats.blue > 0 && stats.warm === 0 && stats.pink === 0) {
+                return -100;
+            }
+            if (stats.pureRed > 0 && stats.warm === 0 && stats.pink === 0 && stats.purple === 0) {
+                return -100;
             }
 
             var score = 0;
@@ -779,26 +804,16 @@ object PrSocialJsScripts {
                 score += 100;
             }
 
-            // Instagram warm multi-color gradient prefixes / RGB / computed gradient
-            var igColors = [
-                'f09', 'e66', 'dc2', 'cc2', 'bc1', 'e13', 'fd5', '833', 'd62', '813',
-                '225, 48, 108', '240, 148, 51', '214, 36, 159', '253, 89, 73', '131, 58, 180',
-                '230, 104, 60', '220, 39, 67', '188, 24, 136', '254, 218, 117', '250, 126, 30',
-                '236, 72, 153', '244, 63, 94', '251, 146, 60', '249, 115, 22', '168, 85, 247'
-            ];
-            var hasIgColor = false;
-            for (var c = 0; c < igColors.length; c++) {
-                if (combinedVisual.indexOf(igColors[c]) !== -1) {
-                    hasIgColor = true;
-                    break;
-                }
-            }
-            if (!hasIgColor && styleBlob.indexOf('gradient(') !== -1) {
-                hasIgColor = true;
+            // Instagram signature: yellow/orange + pink/magenta + purple (real parsed colors from CSS, SVG, or img canvas)
+            var igHueFamilies = (stats.warm > 0 ? 1 : 0) + (stats.pink > 0 ? 1 : 0) + (stats.purple > 0 ? 1 : 0);
+            if (igHueFamilies >= 2) {
+                score += 80;
+            } else if (stats.warm > 0 || stats.pink > 0) {
+                score += 45;
             }
 
             var svgs = el.querySelectorAll('svg');
-            var hasMultiStopWarmGradient = false;
+            var hasMultiStopGradient = false;
             var hasIgCameraGeometry = false;
             var hasDualCircleCamera = false;
             for (var sv = 0; sv < svgs.length; sv++) {
@@ -806,19 +821,13 @@ object PrSocialJsScripts {
                 var grads = svg.querySelectorAll('linearGradient, radialGradient');
                 var stops = svg.querySelectorAll('stop');
                 if ((grads.length > 0 && stops.length >= 2) || stops.length >= 3) {
-                    hasMultiStopWarmGradient = true;
+                    hasMultiStopGradient = true;
                 }
                 var rects = svg.querySelectorAll('rect');
                 var circles = svg.querySelectorAll('circle');
                 var paths = svg.querySelectorAll('path');
                 var lines = svg.querySelectorAll('line');
-                var hasRoundedRect = false;
-                for (var r = 0; r < rects.length; r++) {
-                    var rx = parseFloat(rects[r].getAttribute('rx') || '0');
-                    var ry = parseFloat(rects[r].getAttribute('ry') || '0');
-                    if (rx > 0 || ry > 0 || rects.length > 0) hasRoundedRect = true;
-                }
-                if (hasRoundedRect && (circles.length >= 1 || (paths.length >= 1 && lines.length >= 1))) {
+                if (rects.length > 0 && (circles.length >= 1 || (paths.length >= 1 && lines.length >= 1))) {
                     hasIgCameraGeometry = true;
                 }
                 if (circles.length >= 2) {
@@ -826,23 +835,22 @@ object PrSocialJsScripts {
                 }
             }
 
-            if (hasMultiStopWarmGradient || hasIgColor) {
-                score += 60;
+            if (hasMultiStopGradient && stats.blue === 0 && stats.pureRed === 0) {
+                score += 30;
             }
             if (hasIgCameraGeometry || hasDualCircleCamera) {
                 score += 35;
             }
-            if (/^\d+$/.test(txtLower)) {
-                score += 10;
-            }
-
             return score;
         }
 
         function isInstagramHeaderCurrentlyActive() {
             var bodyText = (document.body && document.body.innerText) ? document.body.innerText : '';
-            if (/Instagram[\s\r\n]+\d+\s+tasks?\s*•\s*@/i.test(bodyText)) {
+            if (/Instagram[\s\r\n]+\d+\s+tasks?\s*[•·]\s*@/i.test(bodyText)) {
                 return true;
+            }
+            if (/all networks[\s\r\n]+\d+\s+tasks?/i.test(bodyText)) {
+                return false;
             }
             var lower = bodyText.toLowerCase();
             var hasIg = false;
@@ -857,7 +865,7 @@ object PrSocialJsScripts {
                 if (ht === 'instagram' || /^instagram\s+\d+\s+tasks?/.test(ht)) {
                     hasIg = true;
                 } else if (/^(tiktok|youtube|telegram|twitter|x|facebook|vk|threads)(\s+\d+\s+tasks?)?$/.test(ht) ||
-                           /^(tiktok|youtube|telegram|twitter|facebook|vk|threads)\s+\d+\s+tasks?\s*•/.test(ht)) {
+                           /^(tiktok|youtube|telegram|twitter|facebook|vk|threads)\s+\d+\s+tasks?\s*[•·]/.test(ht)) {
                     hasOther = true;
                 }
             }
@@ -871,7 +879,7 @@ object PrSocialJsScripts {
                 var pill = stripInfo.pills[p];
                 var sc = scoreInstagramPill(pill.el);
                 if (pill.isDark) {
-                    if (sc >= 35) igPillDark = true;
+                    if (sc >= 30) igPillDark = true;
                     else anyDarkOtherPill = true;
                 }
             }
@@ -895,8 +903,8 @@ object PrSocialJsScripts {
                 var rt = (row.innerText || '').replace(/\s+/g, ' ').trim();
                 var rtl = rt.toLowerCase();
                 if (rtl.indexOf('follow on instagram') !== -1 &&
-                    (rt.indexOf('$0.') !== -1 || rtl.indexOf('left') !== -1 || rt.indexOf('@') !== -1) &&
-                    rt.length < 260) {
+                    (rt.indexOf('$') !== -1 || rtl.indexOf('left') !== -1 || rt.indexOf('@') !== -1) &&
+                    rt.length < 300) {
                     return true;
                 }
             }
@@ -950,14 +958,22 @@ object PrSocialJsScripts {
                     bestStripIdx = pills[i].stripIndex;
                 }
             }
-            if (bestIdx >= 0 && bestScore >= 10) {
+            if (bestIdx >= 0 && bestScore >= 30) {
                 var targetEl = pills[bestIdx].el;
                 targetEl.setAttribute('data-pr-ig-card', '1');
-                var target = pills[bestIdx].rect;
+                var didScroll = false;
+                var rawRect = targetEl.getBoundingClientRect();
+                if (rawRect.top < 50 || rawRect.bottom > window.innerHeight * 0.85) {
+                    try {
+                        targetEl.scrollIntoView({ behavior: 'instant', block: 'center' });
+                        didScroll = true;
+                    } catch (e) {}
+                }
+                var target = targetEl.getBoundingClientRect();
                 return JSON.stringify({
                     found: true,
                     alreadySelected: false,
-                    scrolled: false,
+                    scrolled: didScroll,
                     matchedIndex: bestStripIdx,
                     totalPills: pills.length,
                     score: bestScore,
@@ -993,7 +1009,16 @@ object PrSocialJsScripts {
             $VISIBILITY_HELPER_JS
             var card = document.querySelector('[data-pr-ig-card="1"]');
             if (card && isElVisible(card)) {
-                card.click();
+                var target = card.querySelector('button, a, [role="button"]') || card;
+                try {
+                    ['pointerdown', 'mousedown', 'pointerup', 'mouseup'].forEach(function(type) {
+                        target.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, view: window }));
+                    });
+                } catch (e) {}
+                target.click();
+                if (target !== card) {
+                    try { card.click(); } catch (e) {}
+                }
                 return 'clicked';
             }
             return 'not_found';
@@ -1001,6 +1026,44 @@ object PrSocialJsScripts {
     """.trimIndent()
 
     private const val FOLLOW_TASK_MATCHER_JS = """
+        function resolveClickableTaskRow(el) {
+            if (!el) return el;
+            var bestRow = el;
+            var cur = el;
+            for (var up = 0; up < 5 && cur && cur.parentElement && cur.parentElement !== document.body; up++) {
+                var par = cur.parentElement;
+                if (par.closest && par.closest('[role="dialog"], [aria-modal="true"]')) break;
+                var pr = par.getBoundingClientRect();
+                if (pr.height > 180 || pr.width < 140) break;
+                var pt = (par.innerText || '').replace(/\s+/g, ' ').trim();
+                var ptl = pt.toLowerCase();
+                if (pt.length > 300 ||
+                    ptl.indexOf('top reward') !== -1 ||
+                    ptl.indexOf('task in progress') !== -1 ||
+                    ptl.indexOf('all networks') !== -1 ||
+                    /tasks?\s*[•·]\s*@/.test(ptl)) {
+                    break;
+                }
+                var occurrences = ptl.split('follow on instagram').length - 1;
+                if (occurrences !== 1) break;
+                var pTag = (par.tagName || '').toLowerCase();
+                var pRole = (par.getAttribute && (par.getAttribute('role') || '').toLowerCase()) || '';
+                var isSemantic = (pTag === 'button' || pTag === 'a' || pRole === 'button');
+                var isPointer = false;
+                try {
+                    isPointer = window.getComputedStyle(par).cursor === 'pointer';
+                } catch (e) {}
+                if (isSemantic) {
+                    return par;
+                }
+                if (isPointer) {
+                    bestRow = par;
+                }
+                cur = par;
+            }
+            return bestRow;
+        }
+
         function findBestFollowRow(skippedHandles) {
             var skipMap = {};
             if (skippedHandles && skippedHandles.length) {
@@ -1018,14 +1081,15 @@ object PrSocialJsScripts {
             for (var i = 0; i < nodes.length; i++) {
                 var el = nodes[i];
                 if (!isElVisible(el)) continue;
-                if (el.closest && el.closest('[role="dialog"]')) continue;
+                if (el.closest && el.closest('[role="dialog"], [aria-modal="true"]')) continue;
                 var insideBanner = false;
                 var anc = el;
-                for (var al = 0; al < 6 && anc && anc !== document.body; al++) {
+                for (var al = 0; al < 4 && anc && anc !== document.body; al++) {
                     var ar = anc.getBoundingClientRect();
-                    if (ar.height > 320 && al > 0) break;
+                    if (ar.height > 220 && al > 0) break;
                     var at = (anc.innerText || '').toLowerCase();
-                    if (at.indexOf('task in progress') !== -1 || at.indexOf('हिन्दी') !== -1) {
+                    if ((at.indexOf('task in progress') !== -1 && at.indexOf('continue') !== -1) ||
+                        at.indexOf('हिन्दी') !== -1) {
                         insideBanner = true;
                         break;
                     }
@@ -1036,8 +1100,10 @@ object PrSocialJsScripts {
                 if (r.width < 140 || r.height < 32 || r.height > 320) continue;
                 var txt = (el.innerText || '').replace(/\s+/g, ' ').trim();
                 var txtL = txt.toLowerCase();
-                if (txtL.indexOf('tasks • @') !== -1 || txtL.indexOf('top reward') !== -1 || txtL.indexOf('task in progress') !== -1) continue;
-                if (txtL.indexOf('follow on instagram') !== -1 && (txt.indexOf('$0.') !== -1 || txtL.indexOf('left') !== -1 || txt.indexOf('@') !== -1) && txt.length < 260) {
+                if (/tasks?\s*[•·]\s*@/.test(txtL) || txtL.indexOf('top reward') !== -1 || txtL.indexOf('task in progress') !== -1 || txtL.indexOf('all networks') !== -1) continue;
+                if (txtL.indexOf('follow on instagram') !== -1 && (txt.indexOf('$') !== -1 || txtL.indexOf('left') !== -1 || txt.indexOf('@') !== -1) && txt.length < 300) {
+                    var occ = txtL.split('follow on instagram').length - 1;
+                    if (occ > 1) continue;
                     var isDupTop = false;
                     for (var st = 0; st < skippedSeenTops.length; st++) {
                         if (Math.abs(skippedSeenTops[st] - r.top) < 12) { isDupTop = true; break; }
@@ -1063,7 +1129,7 @@ object PrSocialJsScripts {
                     }
                 }
             }
-            return { best: best, totalFollowRows: totalFollowRows };
+            return { best: resolveClickableTaskRow(best), totalFollowRows: totalFollowRows };
         }
     """
 
@@ -1109,11 +1175,14 @@ object PrSocialJsScripts {
                 return JSON.stringify({ found: false, x: 0, y: 0, width: 0, height: 0, innerWidth: window.innerWidth, innerHeight: window.innerHeight, text: '' });
             }
             var r = row.getBoundingClientRect();
+            var safeTop = Math.max(r.top, 60);
+            var safeBottom = Math.min(r.bottom, window.innerHeight - 76);
+            var tapY = (safeBottom > safeTop + 10) ? ((safeTop + safeBottom) / 2) : (r.top + r.height / 2);
             var txt = (row.innerText || '').replace(/\s+/g, ' ').trim();
             return JSON.stringify({
                 found: r.width > 0 && r.height > 0,
                 x: r.left + r.width / 2,
-                y: r.top + r.height / 2,
+                y: tapY,
                 width: r.width,
                 height: r.height,
                 innerWidth: window.innerWidth,
@@ -1129,7 +1198,16 @@ object PrSocialJsScripts {
             $FOLLOW_TASK_MATCHER_JS
             var row = document.querySelector('[data-pr-target-row="1"]') || findBestFollowRow([]).best;
             if (row) {
-                row.click();
+                var target = row.querySelector('button, a, [role="button"]') || row;
+                try {
+                    ['pointerdown', 'mousedown', 'pointerup', 'mouseup'].forEach(function(type) {
+                        target.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, view: window }));
+                    });
+                } catch (e) {}
+                target.click();
+                if (target !== row) {
+                    try { row.click(); } catch (e) {}
+                }
                 return 'clicked';
             }
             return 'not_found';
