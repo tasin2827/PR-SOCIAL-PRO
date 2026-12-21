@@ -105,6 +105,33 @@ class WebViewManager(private val context: Context) {
             })();
         """
 
+        private const val VIEWER_MINIMAL_KEEP_ALIVE_JS = """
+            (function() {
+                try {
+                    if (!window.__prViewerVisPatched) {
+                        window.__prViewerVisPatched = true;
+                        Object.defineProperty(document, 'hidden', { configurable: true, get: function() { return false; } });
+                        Object.defineProperty(document, 'webkitHidden', { configurable: true, get: function() { return false; } });
+                        Object.defineProperty(document, 'visibilityState', { configurable: true, get: function() { return 'visible'; } });
+                    }
+                } catch (e) {}
+            })();
+        """
+
+        private fun isInstagramAuthOrLoginUrl(url: String?): Boolean {
+            val u = url?.lowercase() ?: return false
+            return u.contains("/accounts/login") ||
+                u.contains("/accounts/emailsignup") ||
+                u.contains("/accounts/onetap") ||
+                u.contains("/accounts/password") ||
+                u.contains("/challenge") ||
+                u.contains("/two_factor") ||
+                u.contains("/consent") ||
+                u.contains("facebook.com") ||
+                u.contains("meta.com") ||
+                u.contains("accountscenter")
+        }
+
         private fun resolveMatchedChromeUserAgent(context: Context): String {
             return try {
                 val rawUa = WebSettings.getDefaultUserAgent(context)
@@ -201,7 +228,8 @@ class WebViewManager(private val context: Context) {
                 javaScriptEnabled = true
                 domStorageEnabled = true
                 databaseEnabled = true
-                userAgentString = if (isMainTab) resolveMatchedChromeUserAgent(context) else MOBILE_UA
+                // Match exact device Chromium version so User-Agent aligns with Sec-CH-UA client hints
+                userAgentString = resolveMatchedChromeUserAgent(context)
                 useWideViewPort = true
                 loadWithOverviewMode = true
                 cacheMode = WebSettings.LOAD_DEFAULT
@@ -259,7 +287,11 @@ class WebViewManager(private val context: Context) {
                     if (isMainTab) _mainPageUrl.value = url.orEmpty()
                     else if (!url.isNullOrBlank()) _viewerPageUrl.value = url
                     if (!url.isNullOrBlank() && url != "about:blank") {
-                        view?.evaluateJavascript(VISIBILITY_KEEP_ALIVE_JS, null)
+                        if (isMainTab) {
+                            view?.evaluateJavascript(VISIBILITY_KEEP_ALIVE_JS, null)
+                        } else if (!isInstagramAuthOrLoginUrl(url)) {
+                            view?.evaluateJavascript(VIEWER_MINIMAL_KEEP_ALIVE_JS, null)
+                        }
                     }
                 }
 
@@ -268,7 +300,11 @@ class WebViewManager(private val context: Context) {
                     if (isMainTab) _mainPageUrl.value = url.orEmpty()
                     else _viewerPageUrl.value = url.orEmpty()
                     if (!url.isNullOrBlank() && url != "about:blank") {
-                        view?.evaluateJavascript(VISIBILITY_KEEP_ALIVE_JS, null)
+                        if (isMainTab) {
+                            view?.evaluateJavascript(VISIBILITY_KEEP_ALIVE_JS, null)
+                        } else if (!isInstagramAuthOrLoginUrl(url)) {
+                            view?.evaluateJavascript(VIEWER_MINIMAL_KEEP_ALIVE_JS, null)
+                        }
                     }
                     CookieManager.getInstance().flush()
                 }
@@ -304,7 +340,12 @@ class WebViewManager(private val context: Context) {
                         val popupWebView = WebView(context).apply {
                             settings.javaScriptEnabled = true
                             settings.domStorageEnabled = true
-                            settings.userAgentString = MOBILE_UA
+                            settings.databaseEnabled = true
+                            settings.userAgentString = resolveMatchedChromeUserAgent(context)
+                            if (WebViewFeature.isFeatureSupported(WebViewFeature.REQUESTED_WITH_HEADER_ALLOW_LIST)) {
+                                WebSettingsCompat.setRequestedWithHeaderOriginAllowList(settings, emptySet())
+                            }
+                            CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
                             webViewClient = object : WebViewClient() {
                                 override fun shouldOverrideUrlLoading(
                                     popupView: WebView?,
@@ -396,9 +437,17 @@ class WebViewManager(private val context: Context) {
             return true
         }
 
-        // Allow all Instagram/Facebook/CDN auth, 2FA, and challenge redirects inside viewerWebView
+        // Allow all Instagram/Facebook/Meta/CDN auth, 2FA, and challenge redirects inside viewerWebView
         val host = runCatching { Uri.parse(rawUrl).host?.lowercase() }.getOrNull().orEmpty()
-        if (!isMainTab && (host.contains("instagram.com") || host.contains("facebook.com") || host.contains("cdninstagram.com"))) {
+        if (!isMainTab && (
+                host.contains("instagram.com") ||
+                host.contains("facebook.com") ||
+                host.contains("cdninstagram.com") ||
+                host.contains("fbcdn.net") ||
+                host.contains("meta.com") ||
+                host.contains("accountscenter")
+            )
+        ) {
             return false
         }
 
@@ -582,7 +631,25 @@ class WebViewManager(private val context: Context) {
         }
     }
 
+    private fun resetUnauthenticatedInstagramCookiesIfNeeded() {
+        try {
+            val cm = CookieManager.getInstance()
+            val igCookies = cm.getCookie("https://www.instagram.com").orEmpty()
+            if (igCookies.contains("sessionid=")) return
+            val flaggedNames = listOf("ig_did", "mid", "datr", "rur", "ig_nrcb", "csrftoken")
+            val origins = listOf("https://www.instagram.com", "https://instagram.com")
+            for (origin in origins) {
+                for (name in flaggedNames) {
+                    cm.setCookie(origin, "$name=; Domain=.instagram.com; Path=/; Max-Age=0; Secure")
+                }
+            }
+            cm.flush()
+        } catch (_: Exception) {
+        }
+    }
+
     fun openLoginTab(@Suppress("UNUSED_PARAMETER") platform: String = "IG") {
+        resetUnauthenticatedInstagramCookiesIfNeeded()
         loadInViewerTab(AppConfig.INSTAGRAM_LOGIN_URL)
         activeLiveWebTab.value = 1
     }
@@ -999,7 +1066,11 @@ class WebViewManager(private val context: Context) {
                     wv.resumeTimers()
                     val url = wv.url
                     if (!url.isNullOrBlank() && url != "about:blank") {
-                        wv.evaluateJavascript(VISIBILITY_KEEP_ALIVE_JS, null)
+                        if (wv === mainWebView) {
+                            wv.evaluateJavascript(VISIBILITY_KEEP_ALIVE_JS, null)
+                        } else if (!isInstagramAuthOrLoginUrl(url)) {
+                            wv.evaluateJavascript(VIEWER_MINIMAL_KEEP_ALIVE_JS, null)
+                        }
                     }
                 } catch (_: Exception) {
                 }
