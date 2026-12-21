@@ -100,6 +100,7 @@ import com.example.ui.theme.TabularNumericStyle
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
+import com.example.wallet.IgShopCategory
 import com.example.wallet.PurchasedIgAccount
 import com.example.wallet.WalletViewModel
 import com.example.wallet.formatBdtAmount
@@ -119,6 +120,7 @@ fun WalletScreen(
 
     var showDepositSheet by remember { mutableStateOf(false) }
     var showWithdrawSheet by remember { mutableStateOf(false) }
+    var categoryToConfirm by remember { mutableStateOf<IgShopCategory?>(null) }
 
     val fieldColors = OutlinedTextFieldDefaults.colors(
         focusedBorderColor = SunsetOrange,
@@ -462,11 +464,11 @@ fun WalletScreen(
                                     )
                                 }
                                 ShimmerGradientButton(
-                                    text = if (inStock) "Buy Now" else "Out of Stock",
+                                    text = if (inStock) "Buy ID" else "Out of Stock",
                                     icon = Icons.Filled.ShoppingBag,
                                     enabled = inStock && !uiState.isBusy,
                                     isLoading = uiState.isBusy,
-                                    onClick = { walletViewModel.purchaseAccount(cat) },
+                                    onClick = { categoryToConfirm = cat },
                                     minHeight = 48.dp,
                                     testTag = "buy_ig_category_${cat.id}"
                                 )
@@ -590,6 +592,45 @@ fun WalletScreen(
 
             item { Spacer(Modifier.height(12.dp)) }
         }
+    }
+
+    // Confirm IG ID Purchase Dialog
+    categoryToConfirm?.let { cat ->
+        AlertDialog(
+            onDismissRequest = { categoryToConfirm = null },
+            containerColor = ObsidianCardSolid,
+            title = { Text("Confirm Purchase", color = TextPrimary) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = cat.title,
+                        style = MaterialTheme.typography.titleMedium.copy(color = SunsetGold)
+                    )
+                    Text(
+                        text = "Deduct ${cat.formattedPriceBdt()} (${cat.formattedPriceUsd()}) from your wallet balance (${profile.formattedBalanceBdt()})?",
+                        style = MaterialTheme.typography.bodyMedium.copy(color = TextSecondary)
+                    )
+                }
+            },
+            confirmButton = {
+                ShimmerGradientButton(
+                    text = "Confirm Buy",
+                    isLoading = uiState.isBusy,
+                    onClick = {
+                        categoryToConfirm = null
+                        walletViewModel.purchaseAccount(cat)
+                    },
+                    testTag = "confirm_buy_ig_button"
+                )
+            },
+            dismissButton = {
+                androidx.compose.material3.TextButton(
+                    onClick = { categoryToConfirm = null }
+                ) {
+                    Text("Cancel", color = TextMuted)
+                }
+            }
+        )
     }
 
     // Purchased Account Success Dialog

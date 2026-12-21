@@ -314,7 +314,25 @@ class PrSocialTwitterEngine(
                 }
                 updateStep("X: Tapping Start (${info.taskHandle})...")
                 webViewManager.clearTwViewerTab()
-                tapViaJs(webViewManager.twMainWebView, PrSocialJsScripts.FIND_START_BUTTON_COORDS)
+                val tappedStart = tapViaJs(
+                    webViewManager.twMainWebView,
+                    PrSocialTwitterJsScripts.FIND_TWITTER_START_BUTTON_COORDS
+                )
+                if (!tappedStart) {
+                    webViewManager.evaluateJs(
+                        webViewManager.twMainWebView,
+                        PrSocialTwitterJsScripts.CLICK_TWITTER_START_BUTTON_FALLBACK
+                    )
+                }
+                delay(700L)
+                // Verify modal progressed out of Start; if still on Start, trigger JS click fallback
+                val stillStart = inspectMain()?.modalType == "start"
+                if (stillStart) {
+                    webViewManager.evaluateJs(
+                        webViewManager.twMainWebView,
+                        PrSocialTwitterJsScripts.CLICK_TWITTER_START_BUTTON_FALLBACK
+                    )
+                }
                 lastActivityMs = System.currentTimeMillis()
                 delay(clickDelayMs())
             }
@@ -355,8 +373,18 @@ class PrSocialTwitterEngine(
             }
         }
         if (!started && info.profileUrl.isNotBlank()) {
-            webViewManager.loadInTwViewerTab(info.profileUrl)
-            delay(600L)
+            val normalizedUrl = info.profileUrl.let { u ->
+                when {
+                    u.startsWith("http://", true) || u.startsWith("https://", true) -> u
+                    u.startsWith("@") -> "https://x.com/${u.removePrefix("@")}"
+                    else -> "https://x.com/${u.trimStart('/')}"
+                }
+            }
+            webViewManager.loadInTwViewerTab(normalizedUrl)
+            delay(800L)
+        } else if (!started && info.taskHandle.isNotBlank()) {
+            webViewManager.loadInTwViewerTab("https://x.com/${info.taskHandle.removePrefix("@")}")
+            delay(800L)
         }
 
         // Wait up to 12s for X profile to render Follow button or state
@@ -429,13 +457,30 @@ class PrSocialTwitterEngine(
             delay(clickDelayMs())
         }
 
-        // Return & hide X viewer dynamically
+        // Return & hide X viewer dynamically, bringing twMainWebView squarely to front
         webViewManager.clearTwViewerTab()
+        webViewManager.syncActiveTabPresentation()
         delay(if (isFastMode()) 950L else 1500L)
 
         updateStep("X: Tapping Check my follow...")
-        val checked = pollUntil(5500L, 250L) {
-            tapViaJs(webViewManager.twMainWebView, PrSocialJsScripts.FIND_CHECK_FOLLOW_COORDS)
+        var checked = pollUntil(4500L, 250L) {
+            tapViaJs(webViewManager.twMainWebView, PrSocialTwitterJsScripts.FIND_CHECK_FOLLOW_SAFE_COORDS)
+        }
+        if (checked) {
+            delay(600L)
+            // If transient "Task started" toast intercepted the tap and modal is still in_progress, use JS click fallback
+            if (inspectMain()?.modalType == "in_progress") {
+                webViewManager.evaluateJs(
+                    webViewManager.twMainWebView,
+                    PrSocialTwitterJsScripts.CLICK_CHECK_FOLLOW_FALLBACK
+                )
+            }
+        } else {
+            val fallbackRes = webViewManager.evaluateJs(
+                webViewManager.twMainWebView,
+                PrSocialTwitterJsScripts.CLICK_CHECK_FOLLOW_FALLBACK
+            )
+            checked = fallbackRes == "clicked"
         }
         if (!checked) {
             statsRepo.appendLog("[X] Check my follow button not found", isError = true)

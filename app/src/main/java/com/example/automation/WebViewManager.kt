@@ -672,7 +672,11 @@ class WebViewManager(private val context: Context) {
             viewerWebView.resumeTimers()
             viewerWebView.loadUrl(url)
             _viewerPageUrl.value = url
-            _isIgViewerOpen.value = url.isNotBlank() && url != "about:blank"
+            val open = url.isNotBlank() && url != "about:blank"
+            _isIgViewerOpen.value = open
+            if (open && activeLiveWebTab.value == 0) {
+                activeLiveWebTab.value = 1
+            }
         }
     }
 
@@ -713,7 +717,11 @@ class WebViewManager(private val context: Context) {
             twViewerWebView.resumeTimers()
             twViewerWebView.loadUrl(url)
             _twViewerPageUrl.value = url
-            _isTwViewerOpen.value = url.isNotBlank() && url != "about:blank"
+            val open = url.isNotBlank() && url != "about:blank"
+            _isTwViewerOpen.value = open
+            if (open && activeLiveWebTab.value == 2) {
+                activeLiveWebTab.value = 3
+            }
         }
     }
 

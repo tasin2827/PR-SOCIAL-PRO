@@ -256,7 +256,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        if (AutomationForegroundService.isServiceRunning || boundServiceState?.engine?.isRunning() == true) {
+        if (AutomationForegroundService.isServiceRunning || boundServiceState?.isAnyEngineRunning() == true) {
             boundServiceState?.setAppForegroundState(false)
         }
         super.onDestroy()
@@ -293,6 +293,7 @@ private fun PRSocialAppRoot(
         }
     }
     val liveSecurityStatus by securityFlow.collectAsStateWithLifecycle(initialValue = UserSecurityStatus())
+    var sessionConflictMessage by remember { mutableStateOf<String?>(null) }
     val effectiveBlocked = liveSecurityStatus.isBlocked || (serverBanOverride?.isBlocked == true)
     val effectiveBanReason = liveSecurityStatus.banReason.ifBlank { serverBanOverride?.banReason.orEmpty() }
 
@@ -358,6 +359,19 @@ private fun PRSocialAppRoot(
         }
     }
 
+    // Immediately stop automation & log out if activeSessionToken changes remotely
+    LaunchedEffect(liveSecurityStatus.activeSessionToken, liveSecurityStatus.fromServer, currentUser?.uid) {
+        val uid = currentUser?.uid ?: return@LaunchedEffect
+        val remoteToken = liveSecurityStatus.activeSessionToken.trim()
+        val localToken = authRepo.getLocalSessionToken(uid).trim()
+        if (liveSecurityStatus.fromServer && localToken.isNotBlank() && remoteToken != localToken) {
+            onStopAutomation("Session logged out remotely")
+            authRepo.clearLocalSessionToken(uid)
+            authRepo.signOut()
+            sessionConflictMessage = AuthRepository.SESSION_CONFLICT_MESSAGE
+        }
+    }
+
     val user = currentUser
     if (user == null) {
         val authVm: AuthViewModel = viewModel()
@@ -367,7 +381,7 @@ private fun PRSocialAppRoot(
             banReason = effectiveBanReason,
             onSignOut = {
                 onStopAutomation("Account blocked by Admin")
-                authRepo.signOut()
+                uiScope.launch { authRepo.clearSessionAndSignOut(user.uid) }
             }
         )
     } else {
@@ -382,10 +396,39 @@ private fun PRSocialAppRoot(
                 onMoveToBack = onMoveToBack,
                 onSignOut = {
                     onStopAutomation("User signed out")
-                    authRepo.signOut()
+                    uiScope.launch { authRepo.clearSessionAndSignOut(user.uid) }
                 }
             )
         }
+    }
+
+    sessionConflictMessage?.let { msg ->
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { sessionConflictMessage = null },
+            containerColor = ObsidianCardSolid,
+            title = {
+                Text(
+                    text = "Session Ended",
+                    style = MaterialTheme.typography.titleLarge.copy(
+                        color = CrimsonError,
+                        fontWeight = FontWeight.Bold
+                    )
+                )
+            },
+            text = {
+                Text(
+                    text = msg,
+                    style = MaterialTheme.typography.bodyMedium.copy(color = TextPrimary)
+                )
+            },
+            confirmButton = {
+                ShimmerGradientButton(
+                    text = "OK",
+                    onClick = { sessionConflictMessage = null },
+                    testTag = "session_conflict_ok_button"
+                )
+            }
+        )
     }
 }
 

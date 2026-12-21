@@ -41,7 +41,7 @@ service cloud.firestore {
       return data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 &&
              data.email is string && data.email.size() <= 160 &&
              data.boundDeviceId is string && data.boundDeviceId.size() >= 1 && data.boundDeviceId.size() <= 128 &&
-             data.activeSessionToken is string && data.activeSessionToken.size() >= 1 && data.activeSessionToken.size() <= 128 &&
+             data.activeSessionToken is string && data.activeSessionToken.size() <= 128 &&
              data.hasUsedTrial is bool &&
              data.planStatus in ['free', 'trial', 'active', 'expired'] &&
              (!('planType' in data) || data.planType in ['free', 'trial', 'active', 'expired']) &&
@@ -132,7 +132,7 @@ service cloud.firestore {
           (!('boundDeviceId' in existing()) || incoming().boundDeviceId == existing().boundDeviceId) &&
           incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
           (
-            // Action 1: Refresh session token / active device ping on same hardware device
+            // Action 1: Active session lock token update / release on logout (clone-friendly)
             (
               incoming().diff(existing()).affectedKeys().hasOnly(['activeSessionToken', 'activeDeviceId', 'serverPing', 'updatedAt'])
             ) ||

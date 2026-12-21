@@ -404,14 +404,32 @@ object PrSocialTwitterJsScripts {
                         profileUrl = 'https://x.com/' + taskHandle.replace('@', '');
                     }
                 }
+                var hasStartBtn = false;
+                var hasCheckFollowBtn = false;
+                var dBtns = dialog.querySelectorAll('button, [role="button"], a');
+                for (var bi = 0; bi < dBtns.length; bi++) {
+                    var db = dBtns[bi];
+                    if (!isElVisible(db)) continue;
+                    var dt = (db.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                    if (/^start(\b|\s|[•·$])/.test(dt) && dt.indexOf('started') === -1 && dt.length <= 36) {
+                        hasStartBtn = true;
+                    }
+                    if (dt.indexOf('check my follow') !== -1) {
+                        hasCheckFollowBtn = true;
+                    }
+                }
                 if (modalLower.indexOf('you have another task in progress') !== -1 || modalLower.indexOf('open that task') !== -1) {
                     modalType = 'another_task';
                 } else if (modalLower.indexOf('all places are taken') !== -1 || modalLower.indexOf('places are taken') !== -1) {
                     modalType = 'all_places_taken';
-                } else if (modalLower.indexOf('check my follow') !== -1 || modalLower.indexOf('open the profile and follow') !== -1) {
-                    modalType = 'in_progress';
                 } else if (modalLower.indexOf('on review') !== -1 || modalLower.indexOf('sent for review') !== -1 || modalLower.indexOf('next task') !== -1) {
                     modalType = 'review';
+                } else if (hasStartBtn || modalLower.indexOf('the link opens after you start') !== -1) {
+                    modalType = 'start';
+                } else if (hasCheckFollowBtn || modalLower.indexOf('check my follow') !== -1) {
+                    modalType = 'in_progress';
+                } else if (modalLower.indexOf('open the profile and follow') !== -1 && modalLower.indexOf('in progress') !== -1) {
+                    modalType = 'in_progress';
                 } else if (modalLower.indexOf('start') !== -1) {
                     modalType = 'start';
                 }
@@ -571,28 +589,35 @@ object PrSocialTwitterJsScripts {
         })();
     """.trimIndent()
 
-    val FIND_X_PROFILE_LINK_COORDS = """
+    val FIND_TWITTER_START_BUTTON_COORDS = """
         (function() {
             $VISIBILITY_HELPER_JS
-            var dialog = document.querySelector('[role="dialog"], [aria-modal="true"]') || document;
-            var candidates = dialog.querySelectorAll('a[href*="x.com"], a[href*="twitter.com"], button, [role="button"], div, span');
+            var scope = document.querySelector('[role="dialog"], [aria-modal="true"]') || document;
+            var btns = scope.querySelectorAll('button, [role="button"], a');
             var best = null;
-            var bestArea = 99999999;
-            for (var i = 0; i < candidates.length; i++) {
-                var el = candidates[i];
-                if (!isElVisible(el)) continue;
-                var href = (el.getAttribute && el.getAttribute('href')) || '';
-                var txt = (el.innerText || '').replace(/\s+/g, ' ').trim();
-                var tl = txt.toLowerCase();
-                var matches = (href.indexOf('x.com/') !== -1 || href.indexOf('twitter.com/') !== -1) ||
-                              ((tl.indexOf('x.com/') !== -1 || tl.indexOf('twitter.com/') !== -1) && txt.length < 100);
-                if (!matches) continue;
-                var r = el.getBoundingClientRect();
-                if (r.width < 60 || r.height < 22 || r.height > 90) continue;
-                var area = r.width * r.height;
-                if (area < bestArea) { bestArea = area; best = el; }
+            var bestBottom = -1;
+            for (var i = 0; i < btns.length; i++) {
+                var b = btns[i];
+                if (!isElVisible(b)) continue;
+                var r = b.getBoundingClientRect();
+                if (r.width < 80 || r.height < 28) continue;
+                var t = (b.innerText || '').replace(/\s+/g, ' ').trim();
+                var tl = t.toLowerCase();
+                if (/^start(\b|\s|[•·$])/.test(tl) && tl.indexOf('started') === -1 && tl.length <= 40) {
+                    if (r.bottom > bestBottom) {
+                        bestBottom = r.bottom;
+                        best = b;
+                    }
+                }
             }
-            if (!best) return JSON.stringify({ found: false, x: 0, y: 0, width: 0, height: 0, innerWidth: window.innerWidth, innerHeight: window.innerHeight });
+            if (!best) {
+                return JSON.stringify({ found: false, x: 0, y: 0, width: 0, height: 0, innerWidth: window.innerWidth, innerHeight: window.innerHeight });
+            }
+            best.setAttribute('data-pr-tw-start', '1');
+            var br = best.getBoundingClientRect();
+            if (br.top < 10 || br.bottom > window.innerHeight - 10) {
+                try { best.scrollIntoView({ behavior: 'instant', block: 'center' }); } catch (e) {}
+            }
             var nr = best.getBoundingClientRect();
             return JSON.stringify({
                 found: true,
@@ -603,6 +628,140 @@ object PrSocialTwitterJsScripts {
                 innerWidth: window.innerWidth,
                 innerHeight: window.innerHeight
             });
+        })();
+    """.trimIndent()
+
+    val CLICK_TWITTER_START_BUTTON_FALLBACK = """
+        (function() {
+            $VISIBILITY_HELPER_JS
+            var best = document.querySelector('[data-pr-tw-start="1"]');
+            if (!best || !isElVisible(best)) {
+                var scope = document.querySelector('[role="dialog"], [aria-modal="true"]') || document;
+                var btns = scope.querySelectorAll('button, [role="button"], a');
+                for (var i = 0; i < btns.length; i++) {
+                    var b = btns[i];
+                    if (!isElVisible(b)) continue;
+                    var tl = (b.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                    if (/^start(\b|\s|[•·$])/.test(tl) && tl.indexOf('started') === -1 && tl.length <= 40) {
+                        best = b;
+                        break;
+                    }
+                }
+            }
+            if (best) {
+                try {
+                    ['pointerdown', 'mousedown', 'pointerup', 'mouseup'].forEach(function(type) {
+                        best.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, view: window }));
+                    });
+                } catch (e) {}
+                best.click();
+                return 'clicked';
+            }
+            return 'not_found';
+        })();
+    """.trimIndent()
+
+    val FIND_X_PROFILE_LINK_COORDS = """
+        (function() {
+            $VISIBILITY_HELPER_JS
+            var dialog = document.querySelector('[role="dialog"], [aria-modal="true"]') || document;
+            var candidates = dialog.querySelectorAll('a[href*="x.com"], a[href*="twitter.com"], button, [role="button"], div, span');
+            var best = null;
+            var bestArea = 99999999;
+            for (var i = 0; i < candidates.length; i++) {
+                var el = candidates[i];
+                if (!isElVisible(el)) continue;
+                var aria = (el.getAttribute && (el.getAttribute('aria-label') || '').toLowerCase()) || '';
+                if (aria.indexOf('copy') !== -1) continue;
+                var href = (el.getAttribute && el.getAttribute('href')) || '';
+                var txt = (el.innerText || '').replace(/\s+/g, ' ').trim();
+                var tl = txt.toLowerCase();
+                var matches = (href.indexOf('x.com/') !== -1 || href.indexOf('twitter.com/') !== -1) ||
+                              ((tl.indexOf('x.com/') !== -1 || tl.indexOf('twitter.com/') !== -1) && txt.length < 100);
+                if (!matches) continue;
+                var r = el.getBoundingClientRect();
+                if (r.width < 60 || r.height < 20 || r.height > 90) continue;
+                var area = r.width * r.height;
+                if (area < bestArea) { bestArea = area; best = el; }
+            }
+            if (!best) return JSON.stringify({ found: false, x: 0, y: 0, width: 0, height: 0, innerWidth: window.innerWidth, innerHeight: window.innerHeight });
+            best.setAttribute('data-pr-tw-link', '1');
+            var nr = best.getBoundingClientRect();
+            // Aim squarely at the left ~28% (strictly within left 40%) away from the right-hand copy icon
+            var safeTapX = nr.left + Math.min(Math.max(nr.width * 0.28, 22), nr.width * 0.38);
+            return JSON.stringify({
+                found: true,
+                x: safeTapX,
+                y: nr.top + nr.height / 2,
+                width: Math.max(nr.width * 0.35, 36),
+                height: nr.height,
+                innerWidth: window.innerWidth,
+                innerHeight: window.innerHeight
+            });
+        })();
+    """.trimIndent()
+
+    val FIND_CHECK_FOLLOW_SAFE_COORDS = """
+        (function() {
+            $VISIBILITY_HELPER_JS
+            var scope = document.querySelector('[role="dialog"], [aria-modal="true"]') || document;
+            var btns = scope.querySelectorAll('button, [role="button"], a');
+            for (var i = 0; i < btns.length; i++) {
+                var b = btns[i];
+                if (!isElVisible(b)) continue;
+                var r = b.getBoundingClientRect();
+                if (r.width < 80 || r.height < 28) continue;
+                var tl = (b.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                if (tl.indexOf('check my follow') !== -1) {
+                    b.setAttribute('data-pr-tw-check', '1');
+                    if (r.top < 10 || r.bottom > window.innerHeight - 10) {
+                        try { b.scrollIntoView({ behavior: 'instant', block: 'center' }); } catch (e) {}
+                    }
+                    var nr = b.getBoundingClientRect();
+                    // Tap lower-center (70% height) so transient black "Task started" toast on top edge never blocks the tap
+                    var safeY = nr.top + nr.height * 0.70;
+                    return JSON.stringify({
+                        found: true,
+                        x: nr.left + nr.width / 2,
+                        y: safeY,
+                        width: nr.width,
+                        height: nr.height * 0.45,
+                        innerWidth: window.innerWidth,
+                        innerHeight: window.innerHeight
+                    });
+                }
+            }
+            return JSON.stringify({ found: false, x: 0, y: 0, width: 0, height: 0, innerWidth: window.innerWidth, innerHeight: window.innerHeight });
+        })();
+    """.trimIndent()
+
+    val CLICK_CHECK_FOLLOW_FALLBACK = """
+        (function() {
+            $VISIBILITY_HELPER_JS
+            var btn = document.querySelector('[data-pr-tw-check="1"]');
+            if (!btn || !isElVisible(btn)) {
+                var scope = document.querySelector('[role="dialog"], [aria-modal="true"]') || document;
+                var btns = scope.querySelectorAll('button, [role="button"], a');
+                for (var i = 0; i < btns.length; i++) {
+                    var b = btns[i];
+                    if (!isElVisible(b)) continue;
+                    var tl = (b.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                    if (tl.indexOf('check my follow') !== -1) {
+                        btn = b;
+                        break;
+                    }
+                }
+            }
+            if (btn) {
+                try {
+                    ['pointerdown', 'mousedown', 'pointerup', 'mouseup'].forEach(function(type) {
+                        btn.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, view: window }));
+                    });
+                } catch (e) {}
+                btn.click();
+                return 'clicked';
+            }
+            return 'not_found';
         })();
     """.trimIndent()
 
@@ -629,24 +788,31 @@ object PrSocialTwitterJsScripts {
             var by = 0;
             var bw = 0;
             var bh = 0;
-            var btns = document.querySelectorAll('button, [role="button"]');
+            var btns = document.querySelectorAll('[data-testid$="-follow"], [data-testid$="-unfollow"], button[aria-label^="Follow @"], [role="button"][aria-label^="Follow @"], button[aria-label^="Following @"], [role="button"][aria-label^="Following @"], button, [role="button"]');
+            var bestScore = -1;
             for (var i = 0; i < btns.length; i++) {
                 var b = btns[i];
                 if (!isElVisible(b)) continue;
                 var r = b.getBoundingClientRect();
                 if (r.width < 52 || r.height < 26 || r.top < 0 || r.top > window.innerHeight * 0.9) continue;
                 var testId = (b.getAttribute('data-testid') || '').toLowerCase();
+                var aria = (b.getAttribute('aria-label') || '').toLowerCase();
                 var t = (b.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
-                if (t === 'following' || t === 'pending' || testId.indexOf('-unfollow') !== -1) {
-                    followState = 'following';
-                } else if (t === 'follow' || t === 'follow back' || (testId.indexOf('-follow') !== -1 && t.indexOf('following') === -1 && t.indexOf('pending') === -1)) {
-                    if (t === 'follow' || t === 'follow back') {
-                        followState = 'follow';
-                        bx = r.left + r.width / 2;
-                        by = r.top + r.height / 2;
-                        bw = r.width;
-                        bh = r.height;
-                        break;
+                if (t === 'following' || t === 'pending' || testId.endsWith('-unfollow') || aria.indexOf('following @') === 0) {
+                    if (followState !== 'follow') followState = 'following';
+                } else {
+                    var isStrongFollow = testId.endsWith('-follow') || aria.indexOf('follow @') === 0;
+                    var isExactText = (t === 'follow' || t === 'follow back');
+                    if ((isStrongFollow && t.indexOf('following') === -1 && t.indexOf('pending') === -1 && t.indexOf('unfollow') === -1) || isExactText) {
+                        var sc = (isStrongFollow ? 10 : 0) + (isExactText ? 5 : 0);
+                        if (sc > bestScore) {
+                            bestScore = sc;
+                            followState = 'follow';
+                            bx = r.left + r.width / 2;
+                            by = r.top + r.height / 2;
+                            bw = r.width;
+                            bh = r.height;
+                        }
                     }
                 }
             }
@@ -669,6 +835,16 @@ object PrSocialTwitterJsScripts {
     val FALLBACK_CLICK_X_FOLLOW = """
         (function() {
             $VISIBILITY_HELPER_JS
+            var priority = document.querySelectorAll('[data-testid$="-follow"], button[aria-label^="Follow @"], [role="button"][aria-label^="Follow @"]');
+            for (var p = 0; p < priority.length; p++) {
+                var pb = priority[p];
+                if (!isElVisible(pb)) continue;
+                var pt = (pb.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                if (pt.indexOf('following') === -1 && pt.indexOf('pending') === -1 && pt.indexOf('unfollow') === -1) {
+                    pb.click();
+                    return 'clicked';
+                }
+            }
             var btns = document.querySelectorAll('button, [role="button"]');
             for (var i = 0; i < btns.length; i++) {
                 var b = btns[i];

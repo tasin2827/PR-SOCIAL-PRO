@@ -818,7 +818,7 @@ fun DashboardScreen(
                             ) {
                                 AppConfig.HOUR_OPTIONS.forEach { hr ->
                                     val selected = stats.selectedHours == hr
-                                    val label = if (hr < 0) "Non-Stop" else "${hr}H"
+                                    val label = if (hr < 0) "Non-Stop (∞)" else "${hr}H"
                                     val chipShape = RoundedCornerShape(12.dp)
                                     val chipBorderColor by animateColorAsState(
                                         targetValue = if (selected) ButtonBlueLight else ChipSlateBorder,
@@ -826,7 +826,7 @@ fun DashboardScreen(
                                         label = "hr_border_$hr"
                                     )
                                     val chipTextColor by animateColorAsState(
-                                        targetValue = if (selected) Color.White else TextMuted,
+                                        targetValue = if (selected) ButtonBlueGlow else TextMuted,
                                         animationSpec = tween(200),
                                         label = "hr_text_$hr"
                                     )

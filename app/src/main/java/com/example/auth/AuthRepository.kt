@@ -25,6 +25,7 @@ data class UserSecurityStatus(
     val banReason: String = "",
     val isPlanRevoked: Boolean = false,
     val boundDeviceId: String = "",
+    val activeSessionToken: String = "",
     val fromServer: Boolean = false
 )
 
@@ -37,8 +38,34 @@ class AuthRepository(
     private val auth: FirebaseAuth? = FirebaseBootstrap.auth(context),
     private val db: FirebaseFirestore? = FirebaseBootstrap.firestore(context)
 ) {
+    companion object {
+        const val SESSION_CONFLICT_MESSAGE =
+            "This account is already logged in on another device. To log in here, please log out from that device first."
+        private const val PREFS_SESSION = "pr_social_active_session"
+        private const val KEY_PREFIX_TOKEN = "session_token_"
+        private const val ACTIVE_SESSION_TIMEOUT_MS = 24L * 60L * 60L * 1000L
+    }
+
+    private val sessionPrefs = context.applicationContext
+        .getSharedPreferences(PREFS_SESSION, Context.MODE_PRIVATE)
+
     private val missingFirebaseMessage =
         "Firebase is not initialized in this APK. Ensure app/google-services.json for com.tasin.prsocialpro is included in the build."
+
+    fun getLocalSessionToken(uid: String): String {
+        if (uid.isBlank()) return ""
+        return sessionPrefs.getString("$KEY_PREFIX_TOKEN$uid", "").orEmpty()
+    }
+
+    private fun saveLocalSessionToken(uid: String, token: String) {
+        if (uid.isBlank()) return
+        sessionPrefs.edit().putString("$KEY_PREFIX_TOKEN$uid", token).apply()
+    }
+
+    fun clearLocalSessionToken(uid: String) {
+        if (uid.isBlank()) return
+        sessionPrefs.edit().remove("$KEY_PREFIX_TOKEN$uid").apply()
+    }
 
     fun observeAuthState(): Flow<FirebaseUser?> = callbackFlow {
         val firebaseAuth = auth
@@ -93,11 +120,13 @@ class AuthRepository(
         val hasExpiry = snap.get("planExpiresAt") != null || snap.get("expiresAt") != null
         val isPlanRevoked = !snap.metadata.isFromCache && !hasExpiry && status in setOf("none", "revoked", "free")
         val boundDeviceId = snap.getString("boundDeviceId").orEmpty()
+        val activeSessionToken = snap.getString("activeSessionToken").orEmpty()
         return UserSecurityStatus(
             isBlocked = isBlocked,
             banReason = banReason,
             isPlanRevoked = isPlanRevoked,
             boundDeviceId = boundDeviceId,
+            activeSessionToken = activeSessionToken,
             fromServer = !snap.metadata.isFromCache
         )
     }
@@ -246,7 +275,7 @@ class AuthRepository(
         val user = firebaseAuth.currentUser ?: return Result.failure(IllegalStateException("Not signed in."))
         return try {
             val hardwareId = DeviceSecurityHelper.getHardwareDeviceId(context)
-            verifyAndBindDevice(user, hardwareId)
+            verifyAndBindDevice(user, hardwareId, isFreshLogin = false)
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -260,7 +289,11 @@ class AuthRepository(
         }
     }
 
-    private suspend fun verifyAndBindDevice(user: FirebaseUser, hardwareId: String) {
+    private suspend fun verifyAndBindDevice(
+        user: FirebaseUser,
+        hardwareId: String,
+        isFreshLogin: Boolean = true
+    ) {
         val firestore = db ?: throw IllegalStateException(missingFirebaseMessage)
         val docRef = firestore.collection("users").document(user.uid)
         val snap = try {
@@ -282,6 +315,7 @@ class AuthRepository(
         val isBlocked = (snap.getBoolean("isBlocked") == true) || (snap.getBoolean("banned") == true)
         if (isBlocked) {
             val reason = snap.getString("banReason")?.trim().orEmpty()
+            clearLocalSessionToken(user.uid)
             auth?.signOut()
             throw AccountBlockedException(
                 if (reason.isNotBlank()) "Account Suspended by Admin: $reason"
@@ -289,24 +323,30 @@ class AuthRepository(
             )
         }
 
-        val boundDeviceId = snap.getString("boundDeviceId").orEmpty()
-        if (boundDeviceId.isNotBlank() && boundDeviceId != hardwareId) {
+        val remoteToken = snap.getString("activeSessionToken").orEmpty().trim()
+        val localToken = getLocalSessionToken(user.uid).trim()
+        val updatedAtMs = snap.getTimestamp("updatedAt")?.toDate()?.time ?: 0L
+        val isWithinActiveWindow = updatedAtMs == 0L ||
+            (System.currentTimeMillis() - updatedAtMs) <= ACTIVE_SESSION_TIMEOUT_MS
+
+        if (remoteToken.isNotBlank() && remoteToken != localToken && (isWithinActiveWindow || !isFreshLogin)) {
+            clearLocalSessionToken(user.uid)
             auth?.signOut()
-            throw DeviceMismatchException(
-                "Device Lock Active: This account is permanently bound to another phone."
-            )
+            throw DeviceMismatchException(SESSION_CONFLICT_MESSAGE)
         }
 
-        val newToken = "sess_${UUID.randomUUID().toString().replace("-", "").take(20)}"
+        val newToken = if (!isFreshLogin && localToken.isNotBlank() && remoteToken == localToken) {
+            localToken
+        } else {
+            UUID.randomUUID().toString()
+        }
         val updates = buildMap<String, Any> {
-            if (boundDeviceId.isBlank()) {
-                put("boundDeviceId", hardwareId)
-            }
             put("activeSessionToken", newToken)
             put("updatedAt", FieldValue.serverTimestamp())
         }
         try {
             docRef.update(updates).await()
+            saveLocalSessionToken(user.uid, newToken)
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.UPDATE, docRef.path)
             throw e
@@ -321,7 +361,7 @@ class AuthRepository(
     ) {
         val firestore = db ?: throw IllegalStateException(missingFirebaseMessage)
         val docRef = firestore.collection("users").document(user.uid)
-        val token = "sess_${UUID.randomUUID().toString().replace("-", "").take(20)}"
+        val token = UUID.randomUUID().toString()
         val resolvedName = (displayName ?: user.displayName)?.trim()?.takeIf { it.isNotEmpty() }
         val generatedCode = com.example.wallet.WalletRepository.generateReferralCode(user.uid)
         val payload = buildMap<String, Any> {
@@ -346,6 +386,7 @@ class AuthRepository(
         }
         try {
             docRef.set(payload).await()
+            saveLocalSessionToken(user.uid, token)
             try {
                 firestore.collection("referral_codes").document(generatedCode).set(
                     mapOf(
@@ -361,6 +402,26 @@ class AuthRepository(
             handleFirestoreError(e, OperationType.CREATE, docRef.path)
             throw e
         }
+    }
+
+    suspend fun clearSessionAndSignOut(uid: String? = auth?.currentUser?.uid) {
+        val targetUid = uid.orEmpty()
+        val firestore = db
+        if (targetUid.isNotBlank() && firestore != null) {
+            try {
+                val docRef = firestore.collection("users").document(targetUid)
+                docRef.update(
+                    mapOf(
+                        "activeSessionToken" to "",
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            } catch (_: Exception) {
+                // Best-effort remote release; always finish local sign-out
+            }
+            clearLocalSessionToken(targetUid)
+        }
+        signOut()
     }
 
     fun signOut() {
