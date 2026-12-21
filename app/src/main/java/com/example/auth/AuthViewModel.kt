@@ -65,9 +65,15 @@ class AuthViewModel @JvmOverloads constructor(
             _uiState.value = if (result.isSuccess) {
                 _uiState.value.copy(isLoading = false, errorMessage = null)
             } else {
+                val rawErr = result.exceptionOrNull()?.localizedMessage ?: "Sign up failed."
+                val safeErr = if (rawErr == AuthRepository.SESSION_CONFLICT_MESSAGE) {
+                    AuthRepository.EMAIL_ALREADY_REGISTERED_MESSAGE
+                } else {
+                    rawErr
+                }
                 _uiState.value.copy(
                     isLoading = false,
-                    errorMessage = result.exceptionOrNull()?.localizedMessage ?: "Sign up failed."
+                    errorMessage = safeErr
                 )
             }
         }

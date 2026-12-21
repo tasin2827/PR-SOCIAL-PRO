@@ -122,7 +122,8 @@ private val AUTH_HERO_HEADLINES = listOf(
 @Composable
 fun AuthScreen(
     viewModel: AuthViewModel,
-    initialDeviceError: String? = null
+    initialDeviceError: String? = null,
+    onClearDeviceError: () -> Unit = {}
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     var isSignUpMode by rememberSaveable { mutableStateOf(true) }
@@ -302,7 +303,12 @@ fun AuthScreen(
                 )
                 Spacer(Modifier.height(14.dp))
 
-                val combinedError = uiState.errorMessage ?: initialDeviceError
+                val safeInitialError = if (isSignUpMode && initialDeviceError == com.example.auth.AuthRepository.SESSION_CONFLICT_MESSAGE) {
+                    null
+                } else {
+                    initialDeviceError
+                }
+                val combinedError = uiState.errorMessage ?: safeInitialError
                 AnimatedVisibility(visible = !combinedError.isNullOrBlank()) {
                     Box(
                         modifier = Modifier
@@ -467,6 +473,7 @@ fun AuthScreen(
                 ShimmerGradientButton(
                     text = if (isSignUpMode) "Create Account" else "Login",
                     onClick = {
+                        onClearDeviceError()
                         if (isSignUpMode) {
                             viewModel.signUp(name, email, password, confirmPassword, referralCode)
                         } else {
@@ -488,6 +495,7 @@ fun AuthScreen(
                     TextButton(
                         onClick = {
                             isSignUpMode = !isSignUpMode
+                            onClearDeviceError()
                             viewModel.clearMessages()
                         },
                         modifier = Modifier.testTag("auth_switch_mode_link")

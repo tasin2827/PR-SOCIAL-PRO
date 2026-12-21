@@ -313,7 +313,7 @@ private fun PRSocialAppRoot(
         }
     }
 
-    // Verify anti-clone, boundDeviceId, and Admin Ban whenever user session becomes active
+    // Verify active session lock and Admin Ban whenever an existing session becomes active
     LaunchedEffect(currentUser?.uid) {
         val uid = currentUser?.uid
         serverBanOverride = null
@@ -322,11 +322,15 @@ private fun PRSocialAppRoot(
             if (serverSec != null) {
                 serverBanOverride = serverSec
             }
-            val check = authRepo.verifyActiveDeviceLock()
-            if (check.isFailure) {
-                deviceGateError = check.exceptionOrNull()?.localizedMessage
-                if (AutomationForegroundService.isServiceRunning || service?.isAnyEngineRunning() == true) {
-                    onStopAutomation(deviceGateError ?: "Session invalidated")
+            if (!AuthRepository.isAuthFlowInProgress()) {
+                val check = authRepo.verifyActiveDeviceLock()
+                if (check.isFailure) {
+                    deviceGateError = check.exceptionOrNull()?.localizedMessage
+                    if (AutomationForegroundService.isServiceRunning || service?.isAnyEngineRunning() == true) {
+                        onStopAutomation(deviceGateError ?: "Session invalidated")
+                    }
+                } else {
+                    deviceGateError = null
                 }
             } else {
                 deviceGateError = null
@@ -359,12 +363,13 @@ private fun PRSocialAppRoot(
         }
     }
 
-    // Immediately stop automation & log out if activeSessionToken changes remotely
+    // Immediately stop automation & log out if activeSessionToken changes remotely to another device
     LaunchedEffect(liveSecurityStatus.activeSessionToken, liveSecurityStatus.fromServer, currentUser?.uid) {
+        if (AuthRepository.isAuthFlowInProgress()) return@LaunchedEffect
         val uid = currentUser?.uid ?: return@LaunchedEffect
         val remoteToken = liveSecurityStatus.activeSessionToken.trim()
         val localToken = authRepo.getLocalSessionToken(uid).trim()
-        if (liveSecurityStatus.fromServer && localToken.isNotBlank() && remoteToken != localToken) {
+        if (liveSecurityStatus.fromServer && localToken.isNotBlank() && remoteToken.isNotBlank() && remoteToken != localToken) {
             onStopAutomation("Session logged out remotely")
             authRepo.clearLocalSessionToken(uid)
             authRepo.signOut()
@@ -375,7 +380,11 @@ private fun PRSocialAppRoot(
     val user = currentUser
     if (user == null) {
         val authVm: AuthViewModel = viewModel()
-        AuthScreen(viewModel = authVm, initialDeviceError = deviceGateError)
+        AuthScreen(
+            viewModel = authVm,
+            initialDeviceError = deviceGateError,
+            onClearDeviceError = { deviceGateError = null }
+        )
     } else if (effectiveBlocked) {
         SuspendedAccountScreen(
             banReason = effectiveBanReason,

@@ -6,6 +6,7 @@ import com.example.data.OperationType
 import com.example.data.handleFirestoreError
 import com.example.security.DeviceSecurityHelper
 import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.FirebaseAuthUserCollisionException
 import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.auth.UserProfileChangeRequest
 import com.google.firebase.firestore.DocumentSnapshot
@@ -19,6 +20,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.tasks.await
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class UserSecurityStatus(
     val isBlocked: Boolean = false,
@@ -41,9 +43,14 @@ class AuthRepository(
     companion object {
         const val SESSION_CONFLICT_MESSAGE =
             "This account is already logged in on another device. To log in here, please log out from that device first."
+        const val EMAIL_ALREADY_REGISTERED_MESSAGE =
+            "Email already registered. Please Login."
         private const val PREFS_SESSION = "pr_social_active_session"
         private const val KEY_PREFIX_TOKEN = "session_token_"
         private const val ACTIVE_SESSION_TIMEOUT_MS = 24L * 60L * 60L * 1000L
+        private val authFlowActive = AtomicBoolean(false)
+
+        fun isAuthFlowInProgress(): Boolean = authFlowActive.get()
     }
 
     private val sessionPrefs = context.applicationContext
@@ -143,16 +150,19 @@ class AuthRepository(
             return Result.failure(IllegalArgumentException("Enter a valid email and password (min 6 chars)."))
         }
 
+        authFlowActive.set(true)
         return try {
             val result = firebaseAuth.signInWithEmailAndPassword(cleanEmail, password).await()
             val user = result.user ?: error("Authentication failed: user missing.")
             val hardwareId = DeviceSecurityHelper.getHardwareDeviceId(context)
-            verifyAndBindDevice(user, hardwareId)
+            verifyAndBindDevice(user, hardwareId, isFreshLogin = true)
             Result.success(user)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Result.failure(e)
+        } finally {
+            authFlowActive.set(false)
         }
     }
 
@@ -186,9 +196,13 @@ class AuthRepository(
         val normalizedReferral = referralCodeInput.trim().uppercase()
             .replace(Regex("[^A-Z0-9_-]"), "")
 
+        authFlowActive.set(true)
         return try {
             val result = firebaseAuth.createUserWithEmailAndPassword(cleanEmail, password).await()
             val user = result.user ?: error("Account creation failed.")
+            // Save local session token immediately BEFORE creating Firestore doc so listeners never collide
+            val freshSessionToken = UUID.randomUUID().toString()
+            saveLocalSessionToken(user.uid, freshSessionToken)
             try {
                 val profileUpdates = UserProfileChangeRequest.Builder()
                     .setDisplayName(cleanName)
@@ -199,15 +213,19 @@ class AuthRepository(
             }
             val referrerUid = resolveReferrerUid(normalizedReferral, user.uid)
             val hardwareId = DeviceSecurityHelper.getHardwareDeviceId(context)
-            createUserDocument(user, hardwareId, cleanName, referrerUid)
+            createUserDocument(user, hardwareId, cleanName, referrerUid, freshSessionToken)
             if (referrerUid != null) {
                 recordReferralSignup(referrerUid, user.uid, cleanEmail)
             }
             Result.success(user)
         } catch (e: CancellationException) {
             throw e
+        } catch (_: FirebaseAuthUserCollisionException) {
+            Result.failure(IllegalStateException(EMAIL_ALREADY_REGISTERED_MESSAGE))
         } catch (e: Exception) {
             Result.failure(e)
+        } finally {
+            authFlowActive.set(false)
         }
     }
 
@@ -266,6 +284,9 @@ class AuthRepository(
     }
 
     suspend fun verifyActiveDeviceLock(): Result<Unit> {
+        if (isAuthFlowInProgress()) {
+            return Result.success(Unit)
+        }
         val firebaseAuth = auth ?: return Result.failure(IllegalStateException(missingFirebaseMessage))
         val integrity = DeviceSecurityHelper.verifyAppIntegrity(context)
         if (!integrity.isSafe) {
@@ -326,10 +347,10 @@ class AuthRepository(
         val remoteToken = snap.getString("activeSessionToken").orEmpty().trim()
         val localToken = getLocalSessionToken(user.uid).trim()
         val updatedAtMs = snap.getTimestamp("updatedAt")?.toDate()?.time ?: 0L
-        val isWithinActiveWindow = updatedAtMs == 0L ||
+        val isWithinActiveWindow = updatedAtMs > 0L &&
             (System.currentTimeMillis() - updatedAtMs) <= ACTIVE_SESSION_TIMEOUT_MS
 
-        if (remoteToken.isNotBlank() && remoteToken != localToken && (isWithinActiveWindow || !isFreshLogin)) {
+        if (remoteToken.isNotBlank() && remoteToken != localToken && isWithinActiveWindow) {
             clearLocalSessionToken(user.uid)
             auth?.signOut()
             throw DeviceMismatchException(SESSION_CONFLICT_MESSAGE)
@@ -340,14 +361,21 @@ class AuthRepository(
         } else {
             UUID.randomUUID().toString()
         }
+        val previousLocalToken = localToken
+        // Persist local token BEFORE Firestore update so snapshot listeners never see a false conflict
+        saveLocalSessionToken(user.uid, newToken)
         val updates = buildMap<String, Any> {
             put("activeSessionToken", newToken)
             put("updatedAt", FieldValue.serverTimestamp())
         }
         try {
             docRef.update(updates).await()
-            saveLocalSessionToken(user.uid, newToken)
         } catch (e: Exception) {
+            if (previousLocalToken.isBlank()) {
+                clearLocalSessionToken(user.uid)
+            } else {
+                saveLocalSessionToken(user.uid, previousLocalToken)
+            }
             handleFirestoreError(e, OperationType.UPDATE, docRef.path)
             throw e
         }
@@ -357,11 +385,13 @@ class AuthRepository(
         user: FirebaseUser,
         hardwareId: String,
         displayName: String? = null,
-        referredBy: String? = null
+        referredBy: String? = null,
+        sessionTokenOverride: String? = null
     ) {
         val firestore = db ?: throw IllegalStateException(missingFirebaseMessage)
         val docRef = firestore.collection("users").document(user.uid)
-        val token = UUID.randomUUID().toString()
+        val token = sessionTokenOverride?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString()
+        saveLocalSessionToken(user.uid, token)
         val resolvedName = (displayName ?: user.displayName)?.trim()?.takeIf { it.isNotEmpty() }
         val generatedCode = com.example.wallet.WalletRepository.generateReferralCode(user.uid)
         val payload = buildMap<String, Any> {
@@ -386,7 +416,6 @@ class AuthRepository(
         }
         try {
             docRef.set(payload).await()
-            saveLocalSessionToken(user.uid, token)
             try {
                 firestore.collection("referral_codes").document(generatedCode).set(
                     mapOf(
@@ -399,29 +428,37 @@ class AuthRepository(
                 // Best-effort lookup doc
             }
         } catch (e: Exception) {
+            clearLocalSessionToken(user.uid)
             handleFirestoreError(e, OperationType.CREATE, docRef.path)
             throw e
         }
     }
 
+    suspend fun logout(uid: String? = auth?.currentUser?.uid) = clearSessionAndSignOut(uid)
+
     suspend fun clearSessionAndSignOut(uid: String? = auth?.currentUser?.uid) {
         val targetUid = uid.orEmpty()
         val firestore = db
-        if (targetUid.isNotBlank() && firestore != null) {
-            try {
-                val docRef = firestore.collection("users").document(targetUid)
-                docRef.update(
-                    mapOf(
-                        "activeSessionToken" to "",
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                ).await()
-            } catch (_: Exception) {
-                // Best-effort remote release; always finish local sign-out
+        authFlowActive.set(true)
+        try {
+            if (targetUid.isNotBlank() && firestore != null) {
+                try {
+                    val docRef = firestore.collection("users").document(targetUid)
+                    docRef.update(
+                        mapOf(
+                            "activeSessionToken" to "",
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    ).await()
+                } catch (_: Exception) {
+                    // Best-effort remote release; always finish local sign-out
+                }
+                clearLocalSessionToken(targetUid)
             }
-            clearLocalSessionToken(targetUid)
+            signOut()
+        } finally {
+            authFlowActive.set(false)
         }
-        signOut()
     }
 
     fun signOut() {
