@@ -1,6 +1,7 @@
 package com.example.auth
 
 import android.content.Context
+import android.util.Log
 import com.example.config.FirebaseBootstrap
 import com.example.data.OperationType
 import com.example.data.handleFirestoreError
@@ -15,10 +16,13 @@ import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.MetadataChanges
 import com.google.firebase.firestore.Source
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withContext
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -369,9 +373,15 @@ class AuthRepository(
 
         val remoteToken = snap.getString("activeSessionToken").orEmpty().trim()
         val localToken = getLocalSessionToken(user.uid).trim()
-        val updatedAtMs = snap.getTimestamp("updatedAt")?.toDate()?.time ?: 0L
-        val isWithinActiveWindow = updatedAtMs > 0L &&
-            (System.currentTimeMillis() - updatedAtMs) <= ACTIVE_SESSION_TIMEOUT_MS
+        val hasHeartbeatField = snap.contains("lastSessionHeartbeat")
+        val heartbeatTs = snap.getTimestamp("lastSessionHeartbeat")
+        val isWithinActiveWindow = if (hasHeartbeatField) {
+            val heartbeatMs = heartbeatTs?.toDate()?.time ?: 0L
+            heartbeatMs > 0L && (System.currentTimeMillis() - heartbeatMs) <= ACTIVE_SESSION_TIMEOUT_MS
+        } else {
+            val updatedAtMs = snap.getTimestamp("updatedAt")?.toDate()?.time ?: 0L
+            updatedAtMs > 0L && (System.currentTimeMillis() - updatedAtMs) <= ACTIVE_SESSION_TIMEOUT_MS
+        }
 
         if (remoteToken.isNotBlank() && remoteToken != localToken && isWithinActiveWindow) {
             clearLocalSessionToken(user.uid)
@@ -389,6 +399,7 @@ class AuthRepository(
         saveLocalSessionToken(user.uid, newToken)
         val updates = buildMap<String, Any> {
             put("activeSessionToken", newToken)
+            put("lastSessionHeartbeat", FieldValue.serverTimestamp())
             put("updatedAt", FieldValue.serverTimestamp())
         }
         try {
@@ -464,30 +475,30 @@ class AuthRepository(
 
     suspend fun logout(uid: String? = auth?.currentUser?.uid) = clearSessionAndSignOut(uid)
 
-    suspend fun clearSessionAndSignOut(uid: String? = auth?.currentUser?.uid) {
-        val targetUid = uid.orEmpty()
-        val firestore = db
-        authFlowActive.set(true)
-        try {
-            if (targetUid.isNotBlank() && firestore != null) {
-                try {
-                    val docRef = firestore.collection("users").document(targetUid)
-                    docRef.update(
-                        mapOf(
-                            "activeSessionToken" to "",
-                            "updatedAt" to FieldValue.serverTimestamp()
-                        )
-                    ).await()
-                } catch (_: Exception) {
-                    // Best-effort remote release; always finish local sign-out
+    suspend fun clearSessionAndSignOut(uid: String? = auth?.currentUser?.uid) =
+        withContext(NonCancellable + Dispatchers.IO) {
+            val targetUid = uid.orEmpty()
+            val firestore = db
+            authFlowActive.set(true)
+            try {
+                if (targetUid.isNotBlank() && firestore != null) {
+                    try {
+                        val docRef = firestore.collection("users").document(targetUid)
+                        docRef.update(
+                            "activeSessionToken", "",
+                            "lastSessionHeartbeat", null,
+                            "updatedAt", FieldValue.serverTimestamp()
+                        ).await()
+                    } catch (e: Exception) {
+                        Log.e("AuthRepository", "Failed to clear active session in Firestore", e)
+                    }
+                    clearLocalSessionToken(targetUid)
                 }
-                clearLocalSessionToken(targetUid)
+            } finally {
+                signOut()
+                authFlowActive.set(false)
             }
-            signOut()
-        } finally {
-            authFlowActive.set(false)
         }
-    }
 
     fun signOut() {
         try {

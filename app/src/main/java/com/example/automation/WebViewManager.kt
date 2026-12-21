@@ -124,13 +124,10 @@ class WebViewManager(private val context: Context) {
         }
     }
 
-    val activeLiveWebTab = MutableStateFlow(0) // 0 = IG Main, 1 = IG Viewer, 2 = X Main, 3 = X Viewer
+    val activeLiveWebTab = MutableStateFlow(0) // 0 = PR Social Main, 1 = Instagram Viewer
 
     private val _isIgViewerOpen = MutableStateFlow(false)
     val isIgViewerOpen: StateFlow<Boolean> = _isIgViewerOpen.asStateFlow()
-
-    private val _isTwViewerOpen = MutableStateFlow(false)
-    val isTwViewerOpen: StateFlow<Boolean> = _isTwViewerOpen.asStateFlow()
 
     private val _viewerVersion = MutableStateFlow(0)
     val viewerVersion: StateFlow<Int> = _viewerVersion.asStateFlow()
@@ -141,12 +138,6 @@ class WebViewManager(private val context: Context) {
     private val _viewerPageUrl = MutableStateFlow("about:blank")
     val viewerPageUrl: StateFlow<String> = _viewerPageUrl.asStateFlow()
 
-    private val _twMainPageUrl = MutableStateFlow(AppConfig.TASKS_URL)
-    val twMainPageUrl: StateFlow<String> = _twMainPageUrl.asStateFlow()
-
-    private val _twViewerPageUrl = MutableStateFlow("about:blank")
-    val twViewerPageUrl: StateFlow<String> = _twViewerPageUrl.asStateFlow()
-
     private val mainHandler = Handler(Looper.getMainLooper())
 
     @Volatile
@@ -154,20 +145,14 @@ class WebViewManager(private val context: Context) {
     @Volatile
     private var lastTapY: Float = -1f
 
-    var mainWebView: WebView = createConfiguredWebView(isMainTab = true, isTwitter = false)
+    var mainWebView: WebView = createConfiguredWebView(isMainTab = true)
         private set
-    var viewerWebView: WebView = createConfiguredWebView(isMainTab = false, isTwitter = false)
-        private set
-    var twMainWebView: WebView = createConfiguredWebView(isMainTab = true, isTwitter = true)
-        private set
-    var twViewerWebView: WebView = createConfiguredWebView(isMainTab = false, isTwitter = true)
+    var viewerWebView: WebView = createConfiguredWebView(isMainTab = false)
         private set
 
     init {
         mainWebView.loadUrl(AppConfig.TARGET_URL)
         viewerWebView.loadUrl("about:blank")
-        twMainWebView.loadUrl(AppConfig.TASKS_URL)
-        twViewerWebView.loadUrl("about:blank")
     }
 
     private inline fun runOnMain(crossinline block: () -> Unit) {
@@ -195,7 +180,7 @@ class WebViewManager(private val context: Context) {
     }
 
     @SuppressLint("SetJavaScriptEnabled")
-    private fun createConfiguredWebView(isMainTab: Boolean, isTwitter: Boolean = false): WebView {
+    private fun createConfiguredWebView(isMainTab: Boolean): WebView {
         return KeepAliveWebView(context).apply {
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -252,24 +237,19 @@ class WebViewManager(private val context: Context) {
                     request: WebResourceRequest?
                 ): Boolean {
                     val rawUrl = request?.url?.toString() ?: return false
-                    return handleUrlIntercept(view, rawUrl, isMainTab, isTwitter)
+                    return handleUrlIntercept(view, rawUrl, isMainTab)
                 }
 
                 @Deprecated("Deprecated in Java")
                 override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
                     val rawUrl = url ?: return false
-                    return handleUrlIntercept(view, rawUrl, isMainTab, isTwitter)
+                    return handleUrlIntercept(view, rawUrl, isMainTab)
                 }
 
                 override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
                     super.onPageStarted(view, url, favicon)
-                    if (isTwitter) {
-                        if (isMainTab) _twMainPageUrl.value = url.orEmpty()
-                        else if (!url.isNullOrBlank()) _twViewerPageUrl.value = url
-                    } else {
-                        if (isMainTab) _mainPageUrl.value = url.orEmpty()
-                        else if (!url.isNullOrBlank()) _viewerPageUrl.value = url
-                    }
+                    if (isMainTab) _mainPageUrl.value = url.orEmpty()
+                    else if (!url.isNullOrBlank()) _viewerPageUrl.value = url
                     if (!url.isNullOrBlank() && url != "about:blank") {
                         view?.evaluateJavascript(VISIBILITY_KEEP_ALIVE_JS, null)
                     }
@@ -277,13 +257,8 @@ class WebViewManager(private val context: Context) {
 
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
-                    if (isTwitter) {
-                        if (isMainTab) _twMainPageUrl.value = url.orEmpty()
-                        else _twViewerPageUrl.value = url.orEmpty()
-                    } else {
-                        if (isMainTab) _mainPageUrl.value = url.orEmpty()
-                        else _viewerPageUrl.value = url.orEmpty()
-                    }
+                    if (isMainTab) _mainPageUrl.value = url.orEmpty()
+                    else _viewerPageUrl.value = url.orEmpty()
                     if (!url.isNullOrBlank() && url != "about:blank") {
                         view?.evaluateJavascript(VISIBILITY_KEEP_ALIVE_JS, null)
                     }
@@ -294,13 +269,8 @@ class WebViewManager(private val context: Context) {
                     view: WebView?,
                     detail: RenderProcessGoneDetail?
                 ): Boolean {
-                    if (isTwitter) {
-                        if (isMainTab) recreateTwMainWebViewAfterCrash()
-                        else recreateTwViewerWebView(switchToMainTab = true)
-                    } else {
-                        if (isMainTab) recreateMainWebViewAfterCrash()
-                        else recreateViewerWebView(switchToMainTab = true)
-                    }
+                    if (isMainTab) recreateMainWebViewAfterCrash()
+                    else recreateViewerWebView(switchToMainTab = true)
                     return true
                 }
             }
@@ -313,25 +283,19 @@ class WebViewManager(private val context: Context) {
                     resultMsg: Message?
                 ): Boolean {
                     if (!isMainTab || resultMsg == null) return false
-                    val freshViewer = createConfiguredWebView(isMainTab = false, isTwitter = isTwitter).apply {
+                    val freshViewer = createConfiguredWebView(isMainTab = false).apply {
                         setBackgroundColor(Color.WHITE)
                     }
-                    val oldViewer = if (isTwitter) twViewerWebView else viewerWebView
+                    val oldViewer = viewerWebView
                     val parentContainer = oldViewer.parent as? ViewGroup
                     val preservedLp = oldViewer.layoutParams ?: FrameLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.MATCH_PARENT
                     )
 
-                    if (isTwitter) {
-                        twViewerWebView = freshViewer
-                        _isTwViewerOpen.value = true
-                        if (activeLiveWebTab.value == 2) activeLiveWebTab.value = 3
-                    } else {
-                        viewerWebView = freshViewer
-                        _isIgViewerOpen.value = true
-                        if (activeLiveWebTab.value == 0) activeLiveWebTab.value = 1
-                    }
+                    viewerWebView = freshViewer
+                    _isIgViewerOpen.value = true
+                    if (activeLiveWebTab.value == 0) activeLiveWebTab.value = 1
 
                     if (parentContainer != null) {
                         try {
@@ -366,27 +330,9 @@ class WebViewManager(private val context: Context) {
     private fun handleUrlIntercept(
         view: WebView?,
         rawUrl: String,
-        isMainTab: Boolean,
-        isTwitter: Boolean
+        isMainTab: Boolean
     ): Boolean {
         val lower = rawUrl.lowercase()
-
-        // CRITICAL: Never allow Android to launch external X/Twitter app via twitter:// or x:// or intent://
-        if (lower.startsWith("twitter://") || lower.startsWith("x://") ||
-            (lower.startsWith("intent://") && (lower.contains("twitter.com") || lower.contains("x.com") || isTwitter))
-        ) {
-            val converted = convertDeepLinkToTwitterHttps(rawUrl) ?: "https://x.com/"
-            if (isMainTab) {
-                loadInTwViewerTab(converted)
-            } else {
-                val targetView = view ?: twViewerWebView
-                targetView.setBackgroundColor(Color.WHITE)
-                targetView.loadUrl(converted)
-                _twViewerPageUrl.value = converted
-                _isTwViewerOpen.value = true
-            }
-            return true
-        }
 
         // CRITICAL: Never allow Android to launch external Instagram app via intent:// or instagram://
         if (lower.startsWith("intent://") || lower.startsWith("instagram://")) {
@@ -400,14 +346,6 @@ class WebViewManager(private val context: Context) {
                 _viewerPageUrl.value = converted
                 _isIgViewerOpen.value = true
             }
-            return true
-        }
-
-        // If main tab tries navigating directly to x.com / twitter.com, route to X viewer
-        if (isMainTab && (lower.contains("://x.com") || lower.contains("://www.x.com") ||
-                lower.contains("://mobile.x.com") || lower.contains("twitter.com"))
-        ) {
-            loadInTwViewerTab(rawUrl)
             return true
         }
 
@@ -429,38 +367,6 @@ class WebViewManager(private val context: Context) {
         }
 
         return false
-    }
-
-    private fun convertDeepLinkToTwitterHttps(rawUrl: String): String? {
-        return try {
-            val lower = rawUrl.lowercase()
-            if (lower.startsWith("intent://")) {
-                val fallbackMatch = Regex("S\\.browser_fallback_url=([^;]+)").find(rawUrl)
-                if (fallbackMatch != null) {
-                    val decoded = Uri.decode(fallbackMatch.groupValues[1])
-                    if (decoded.startsWith("http://", true) || decoded.startsWith("https://", true)) {
-                        return decoded
-                    }
-                }
-                val pathPart = rawUrl
-                    .removePrefix("intent://")
-                    .substringBefore("#Intent")
-                    .trimStart('/')
-                return if (pathPart.contains("x.com", true) || pathPart.contains("twitter.com", true)) {
-                    "https://$pathPart"
-                } else {
-                    "https://x.com/$pathPart"
-                }
-            }
-            val uri = Uri.parse(rawUrl)
-            val screenName = uri.getQueryParameter("screen_name")
-            if (!screenName.isNullOrBlank()) {
-                return "https://x.com/$screenName"
-            }
-            "https://x.com/"
-        } catch (_: Exception) {
-            "https://x.com/"
-        }
     }
 
     fun convertDeepLinkToInstagramHttps(rawUrl: String): String? {
@@ -578,75 +484,6 @@ class WebViewManager(private val context: Context) {
         }
     }
 
-    fun recreateTwViewerWebView(switchToMainTab: Boolean = true) {
-        runOnMain {
-            val oldViewer = twViewerWebView
-            val parentContainer = oldViewer.parent as? ViewGroup
-            val preservedLp = oldViewer.layoutParams ?: FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
-            val freshViewer = createConfiguredWebView(isMainTab = false, isTwitter = true).apply {
-                setBackgroundColor(Color.WHITE)
-            }
-            twViewerWebView = freshViewer
-            _twViewerPageUrl.value = "about:blank"
-            _isTwViewerOpen.value = false
-            if (switchToMainTab && activeLiveWebTab.value == 3) {
-                activeLiveWebTab.value = 2
-            }
-            if (parentContainer != null) {
-                try {
-                    parentContainer.removeView(oldViewer)
-                    parentContainer.addView(freshViewer, preservedLp)
-                    syncActiveTabPresentation(parentContainer)
-                } catch (_: Exception) {
-                }
-            }
-            _viewerVersion.value += 1
-            mainHandler.post {
-                try {
-                    (oldViewer.parent as? ViewGroup)?.removeView(oldViewer)
-                    oldViewer.destroy()
-                } catch (_: Exception) {
-                }
-            }
-        }
-    }
-
-    private fun recreateTwMainWebViewAfterCrash() {
-        runOnMain {
-            val oldMain = twMainWebView
-            val parentContainer = oldMain.parent as? ViewGroup
-            val preservedLp = oldMain.layoutParams ?: FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
-            val freshMain = createConfiguredWebView(isMainTab = true, isTwitter = true).apply {
-                setBackgroundColor(Color.WHITE)
-            }
-            twMainWebView = freshMain
-            _twMainPageUrl.value = AppConfig.TASKS_URL
-            if (parentContainer != null) {
-                try {
-                    parentContainer.removeView(oldMain)
-                    parentContainer.addView(freshMain, preservedLp)
-                    syncActiveTabPresentation(parentContainer)
-                } catch (_: Exception) {
-                }
-            }
-            _viewerVersion.value += 1
-            freshMain.loadUrl(AppConfig.TASKS_URL)
-            mainHandler.post {
-                try {
-                    (oldMain.parent as? ViewGroup)?.removeView(oldMain)
-                    oldMain.destroy()
-                } catch (_: Exception) {
-                }
-            }
-        }
-    }
-
     fun loadInMainTab(url: String) {
         mainHandler.post {
             mainWebView.setBackgroundColor(Color.WHITE)
@@ -692,75 +529,17 @@ class WebViewManager(private val context: Context) {
         }
     }
 
-    fun loadInTwMainTab(url: String) {
-        mainHandler.post {
-            twMainWebView.setBackgroundColor(Color.WHITE)
-            twMainWebView.onResume()
-            twMainWebView.resumeTimers()
-            twMainWebView.loadUrl(url)
-        }
+    fun openLoginTab(@Suppress("UNUSED_PARAMETER") platform: String = "IG") {
+        loadInViewerTab(AppConfig.INSTAGRAM_LOGIN_URL)
+        activeLiveWebTab.value = 1
     }
 
-    fun reloadTwMainTab() {
-        mainHandler.post {
-            twMainWebView.setBackgroundColor(Color.WHITE)
-            twMainWebView.onResume()
-            twMainWebView.resumeTimers()
-            twMainWebView.reload()
-        }
-    }
-
-    fun loadInTwViewerTab(url: String) {
-        mainHandler.post {
-            twViewerWebView.setBackgroundColor(Color.WHITE)
-            twViewerWebView.onResume()
-            twViewerWebView.resumeTimers()
-            twViewerWebView.loadUrl(url)
-            _twViewerPageUrl.value = url
-            val open = url.isNotBlank() && url != "about:blank"
-            _isTwViewerOpen.value = open
-            if (open && activeLiveWebTab.value == 2) {
-                activeLiveWebTab.value = 3
-            }
-        }
-    }
-
-    fun clearTwViewerTab() {
-        mainHandler.post {
-            twViewerWebView.setBackgroundColor(Color.WHITE)
-            twViewerWebView.loadUrl("about:blank")
-            _twViewerPageUrl.value = "about:blank"
-            _isTwViewerOpen.value = false
-            if (activeLiveWebTab.value == 3) {
-                activeLiveWebTab.value = 2
-            }
-        }
-    }
-
-    fun openLoginTab(platform: String) {
-        if (platform.equals("X", ignoreCase = true) || platform.equals("TWITTER", ignoreCase = true)) {
-            loadInTwViewerTab(AppConfig.TWITTER_LOGIN_URL)
-            activeLiveWebTab.value = 3
-        } else {
-            loadInViewerTab(AppConfig.INSTAGRAM_LOGIN_URL)
-            activeLiveWebTab.value = 1
-        }
-    }
-
-    fun closeViewerTab(platform: String) {
-        if (platform.equals("X", ignoreCase = true) || platform.equals("TWITTER", ignoreCase = true)) {
-            clearTwViewerTab()
-        } else {
-            clearViewerTab()
-        }
+    fun closeViewerTab(@Suppress("UNUSED_PARAMETER") platform: String = "IG") {
+        clearViewerTab()
     }
 
     suspend fun getViewerCurrentUrl(): String = withContext(Dispatchers.Main) {
         viewerWebView.url ?: _viewerPageUrl.value
-    }
-
-    suspend fun getTwViewerCurrentUrl(): String = withContext(Dispatchers.Main) {
-        twViewerWebView.url ?: _twViewerPageUrl.value
     }
 
     suspend fun evaluateJs(webView: WebView, script: String): String? =
@@ -1054,7 +833,7 @@ class WebViewManager(private val context: Context) {
         }
     }
 
-    fun allWebViews(): List<WebView> = listOf(mainWebView, viewerWebView, twMainWebView, twViewerWebView)
+    fun allWebViews(): List<WebView> = listOf(mainWebView, viewerWebView)
 
     fun attachToOverlayViewport(container: FrameLayout, widthPx: Int, heightPx: Int) {
         runOnMain {
@@ -1125,8 +904,6 @@ class WebViewManager(private val context: Context) {
         runOnMain {
             val activeView = when (activeLiveWebTab.value) {
                 1 -> viewerWebView
-                2 -> twMainWebView
-                3 -> twViewerWebView
                 else -> mainWebView
             }
             allWebViews().forEach { wv ->

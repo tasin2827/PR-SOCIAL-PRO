@@ -34,10 +34,7 @@ import androidx.core.content.ContextCompat
 import com.example.MainActivity
 import com.example.R
 import com.example.alarm.CaptchaAlarmManager
-import com.example.automation.AutomationPreferences
-import com.example.automation.ExecutionMode
 import com.example.automation.PrSocialEngine
-import com.example.automation.PrSocialTwitterEngine
 import com.example.automation.WebViewManager
 import com.example.config.FirebaseBootstrap
 import com.example.proxy.ProxyManager
@@ -85,8 +82,6 @@ class AutomationForegroundService : Service() {
     lateinit var alarmManager: CaptchaAlarmManager
         private set
     lateinit var engine: PrSocialEngine
-        private set
-    lateinit var twitterEngine: PrSocialTwitterEngine
         private set
 
     private var wakeLock: PowerManager.WakeLock? = null
@@ -153,7 +148,6 @@ class AutomationForegroundService : Service() {
         proxyManager = ProxyManager(this)
         alarmManager = CaptchaAlarmManager(this)
         engine = PrSocialEngine(this, webViewManager, alarmManager, serviceScope)
-        twitterEngine = PrSocialTwitterEngine(this, webViewManager, alarmManager, serviceScope)
 
         val firebaseAuth = safeFirebaseAuth()
         firebaseAuth?.addAuthStateListener(authStateListener)
@@ -240,22 +234,8 @@ class AutomationForegroundService : Service() {
                 return@launch
             }
             startHourCountdownUntil(isNonStop = isNonStop, endAtMs = endAtMs)
-            val mode = AutomationPreferences.getInstance(this@AutomationForegroundService).settings.value.executionMode
             launch(Dispatchers.Main) {
-                when (mode) {
-                    ExecutionMode.INSTAGRAM_ONLY -> {
-                        twitterEngine.stopEngine("IG-only mode active")
-                        engine.start()
-                    }
-                    ExecutionMode.TWITTER_ONLY -> {
-                        engine.stopEngine("X-only mode active")
-                        twitterEngine.start()
-                    }
-                    ExecutionMode.BOTH_PARALLEL -> {
-                        engine.start()
-                        twitterEngine.start()
-                    }
-                }
+                engine.start()
                 if (!isAppInForeground || !isScreenInteractive()) {
                     attachFullViewport1PxOverlayHost()
                 }
@@ -263,7 +243,7 @@ class AutomationForegroundService : Service() {
         }
     }
 
-    fun isAnyEngineRunning(): Boolean = engine.isRunning() || twitterEngine.isRunning()
+    fun isAnyEngineRunning(): Boolean = engine.isRunning()
 
     fun setAppForegroundState(inForeground: Boolean) {
         if (Looper.myLooper() != Looper.getMainLooper()) {
@@ -286,7 +266,6 @@ class AutomationForegroundService : Service() {
         countdownJob?.cancel()
         stopSilentMediaKeepAlive()
         engine.stopEngine(reason)
-        twitterEngine.stopEngine(reason)
         removeOverlayHost()
         releaseWakeLocks()
         isServiceRunning = false
@@ -294,14 +273,7 @@ class AutomationForegroundService : Service() {
         stopSelf()
     }
 
-    private fun buildCombinedStatusLine(): String {
-        val mode = AutomationPreferences.getInstance(this).settings.value.executionMode
-        return when (mode) {
-            ExecutionMode.INSTAGRAM_ONLY -> engine.state.value.stepText
-            ExecutionMode.TWITTER_ONLY -> twitterEngine.state.value.stepText
-            ExecutionMode.BOTH_PARALLEL -> "IG + X running in parallel"
-        }
-    }
+    private fun buildCombinedStatusLine(): String = engine.state.value.stepText
 
     private fun startHourCountdownUntil(isNonStop: Boolean, endAtMs: Long) {
         countdownJob?.cancel()

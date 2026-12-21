@@ -100,8 +100,6 @@ import coil.compose.AsyncImage
 import com.example.automation.AutomationPreferences
 import com.example.automation.AutomationUiState
 import com.example.automation.EngineStatus
-import com.example.automation.ExecutionMode
-import com.example.automation.TwitterEngineUiState
 import com.example.config.AppConfig
 import com.example.service.AutomationForegroundService
 import com.example.stats.StatsRepository
@@ -119,7 +117,6 @@ import com.example.ui.components.PrBrandBadge
 import com.example.ui.components.PulsingStatusDot
 import com.example.ui.components.ShimmerGradientButton
 import com.example.ui.components.StaggeredCardReveal
-import com.example.ui.components.TwitterXLogoBadge
 import com.example.ui.components.UserProfileAvatar
 import com.example.ui.theme.AmberWarning
 import com.example.ui.theme.ButtonBlueGlow
@@ -164,28 +161,12 @@ fun DashboardScreen(
     val humanTouchSettings by automationPrefs.settings.collectAsStateWithLifecycle()
 
     val fallbackEngineFlow = remember { MutableStateFlow(AutomationUiState()) }
-    val fallbackTwFlow = remember { MutableStateFlow(TwitterEngineUiState()) }
     val fallbackAlarmFlow = remember { MutableStateFlow(false) }
     val engineState by (service?.engine?.state ?: fallbackEngineFlow).collectAsStateWithLifecycle()
-    val twState by (service?.twitterEngine?.state ?: fallbackTwFlow).collectAsStateWithLifecycle()
     val isAlarmRinging by (service?.alarmManager?.isRinging ?: fallbackAlarmFlow).collectAsStateWithLifecycle()
-    val executionMode = humanTouchSettings.executionMode
-    val isEngineActive = engineState.status != EngineStatus.IDLE || twState.status != EngineStatus.IDLE
-    val combinedStatus = when {
-        engineState.status == EngineStatus.PAUSED_CAPTCHA || twState.status == EngineStatus.PAUSED_CAPTCHA ->
-            EngineStatus.PAUSED_CAPTCHA
-        engineState.status == EngineStatus.PAUSED_LOGIN || twState.status == EngineStatus.PAUSED_LOGIN ->
-            EngineStatus.PAUSED_LOGIN
-        engineState.status == EngineStatus.RUNNING || twState.status == EngineStatus.RUNNING ->
-            EngineStatus.RUNNING
-        else -> EngineStatus.IDLE
-    }
-    val combinedStepText = when {
-        !isEngineActive -> "Ready • ${executionMode.label}"
-        executionMode == ExecutionMode.BOTH_PARALLEL -> "IG: ${engineState.stepText}  |  X: ${twState.stepText}"
-        executionMode == ExecutionMode.TWITTER_ONLY -> "X: ${twState.stepText}"
-        else -> engineState.stepText
-    }
+    val isEngineActive = engineState.status != EngineStatus.IDLE
+    val combinedStatus = engineState.status
+    val combinedStepText = if (!isEngineActive) "Ready • Instagram Follow" else engineState.stepText
 
     val proxySummary = remember(state.syncDiagnostic) {
         val prefs = context.getSharedPreferences("pr_social_proxy_prefs", Context.MODE_PRIVATE)
@@ -530,16 +511,13 @@ fun DashboardScreen(
                                 )
                                 BentoStatTile(
                                     label = "Follows",
-                                    value = "${stats.todayTasks}",
+                                    value = "${stats.todayIgTasks}",
                                     valueColor = SunsetGold,
-                                    subtitle = "IG ${stats.todayIgTasks} • X ${stats.todayTwitterTasks}",
+                                    subtitle = "Instagram today",
                                     tabularValue = true,
                                     animateValue = true,
                                     leadingBadge = {
-                                        Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-                                            InstagramLogoBadge(size = 15.dp)
-                                            TwitterXLogoBadge(size = 15.dp)
-                                        }
+                                        InstagramLogoBadge(size = 15.dp)
                                     },
                                     modifier = Modifier.weight(1f)
                                 )
@@ -658,13 +636,7 @@ fun DashboardScreen(
                                 Spacer(Modifier.width(8.dp))
                                 Column {
                                     Text(
-                                        text = if (isEngineActive && executionMode == ExecutionMode.BOTH_PARALLEL && combinedStatus == EngineStatus.RUNNING) {
-                                            "Running (IG + X)"
-                                        } else if (isEngineActive && executionMode == ExecutionMode.TWITTER_ONLY && combinedStatus == EngineStatus.RUNNING) {
-                                            "Running (X)"
-                                        } else {
-                                            combinedStatus.label
-                                        },
+                                        text = combinedStatus.label,
                                         style = MaterialTheme.typography.titleMedium
                                     )
                                     Text(
@@ -731,79 +703,6 @@ fun DashboardScreen(
                         }
 
                         if (!isEngineActive) {
-                            Spacer(Modifier.height(12.dp))
-                            Text(
-                                text = "AUTOMATION MODE",
-                                style = MaterialTheme.typography.labelSmall.copy(color = TextMuted)
-                            )
-                            Spacer(Modifier.height(6.dp))
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .horizontalScroll(rememberScrollState()),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                ExecutionMode.entries.forEach { mode ->
-                                    val selected = executionMode == mode
-                                    val chipShape = RoundedCornerShape(12.dp)
-                                    val chipBorderColor by animateColorAsState(
-                                        targetValue = if (selected) ButtonBlueLight else ChipSlateBorder,
-                                        animationSpec = tween(200),
-                                        label = "mode_border_${mode.id}"
-                                    )
-                                    val chipTextColor by animateColorAsState(
-                                        targetValue = if (selected) Color.White else TextMuted,
-                                        animationSpec = tween(200),
-                                        label = "mode_text_${mode.id}"
-                                    )
-                                    val chipScale by animateFloatAsState(
-                                        targetValue = if (selected) 1.03f else 1.0f,
-                                        animationSpec = tween(180),
-                                        label = "mode_scale_${mode.id}"
-                                    )
-                                    Box(
-                                        modifier = Modifier
-                                            .testTag("mode_option_${mode.id}")
-                                            .graphicsLayer {
-                                                scaleX = chipScale
-                                                scaleY = chipScale
-                                            }
-                                            .heightIn(min = 48.dp)
-                                            .clip(chipShape)
-                                            .background(Color.Transparent, chipShape)
-                                            .border(
-                                                width = if (selected) 2.dp else 1.dp,
-                                                color = chipBorderColor,
-                                                shape = chipShape
-                                            )
-                                            .clickable { automationPrefs.setExecutionMode(mode) }
-                                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                        ) {
-                                            when (mode) {
-                                                ExecutionMode.INSTAGRAM_ONLY -> InstagramLogoBadge(size = 16.dp)
-                                                ExecutionMode.TWITTER_ONLY -> TwitterXLogoBadge(size = 16.dp)
-                                                ExecutionMode.BOTH_PARALLEL -> {
-                                                    InstagramLogoBadge(size = 15.dp)
-                                                    TwitterXLogoBadge(size = 15.dp)
-                                                }
-                                            }
-                                            Text(
-                                                text = mode.label,
-                                                style = MaterialTheme.typography.labelLarge.copy(
-                                                    color = chipTextColor,
-                                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
-                                                ),
-                                                maxLines = 1
-                                            )
-                                        }
-                                    }
-                                }
-                            }
                             Spacer(Modifier.height(12.dp))
                             Text(
                                 text = "RUN DURATION",
@@ -875,7 +774,7 @@ fun DashboardScreen(
                             when (combinedStatus) {
                                 EngineStatus.IDLE -> {
                                     ShimmerGradientButton(
-                                        text = "Start ${executionMode.shortLabel} (${if (stats.selectedHours < 0) "∞" else "${stats.selectedHours}H"})",
+                                        text = "Start (${if (stats.selectedHours < 0) "∞" else "${stats.selectedHours}H"})",
                                         icon = Icons.Filled.PlayArrow,
                                         onClick = { onStartRequested(stats.selectedHours) },
                                         modifier = Modifier.fillMaxWidth(),
@@ -888,7 +787,6 @@ fun DashboardScreen(
                                         icon = Icons.Filled.NotificationsOff,
                                         onClick = {
                                             service?.engine?.resumeAfterUserAction()
-                                            service?.twitterEngine?.resumeAfterUserAction()
                                         },
                                         modifier = Modifier.weight(1f),
                                         testTag = "resume_automation_button"
@@ -1337,7 +1235,6 @@ fun DashboardScreen(
                     text = "Stop Alarm & Resume",
                     onClick = {
                         service?.engine?.resumeAfterUserAction()
-                        service?.twitterEngine?.resumeAfterUserAction()
                     }
                 )
             }
