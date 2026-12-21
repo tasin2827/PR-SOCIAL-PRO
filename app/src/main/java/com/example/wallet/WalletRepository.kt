@@ -12,10 +12,12 @@ import com.example.data.handleFirestoreError
 import com.example.security.DeviceSecurityHelper
 import com.example.subscription.DynamicPaymentSettings
 import com.example.subscription.PaymentMethod
+import androidx.annotation.Keep
 import com.google.firebase.Timestamp
 import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.IgnoreExtraProperties
 import com.google.firebase.firestore.ListenerRegistration
 import com.google.firebase.firestore.Query
 import kotlinx.coroutines.CancellationException
@@ -28,6 +30,22 @@ import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.util.Locale
 import java.util.UUID
+
+@Keep
+@IgnoreExtraProperties
+data class ReferralCommissionRecord(
+    val id: String = "",
+    val type: String = "referral_bonus",
+    val requestId: String = "",
+    val referrerUid: String = "",
+    val referredUid: String = "",
+    val fromUserEmail: String = "",
+    val packageName: String = "",
+    val packagePriceBdt: Double = 0.0,
+    val percent: Double = 10.0,
+    val amountBdt: Double = 0.0,
+    val timestampMillis: Long = 0L
+)
 
 class WalletRepository(
     private val context: Context,
@@ -52,7 +70,10 @@ class WalletRepository(
                 referralCode = resolvedCode,
                 referredBy = snap.getString("referredBy")?.trim().orEmpty(),
                 walletBalanceBdt = readDouble(snap, "walletBalanceBdt", 0.0).coerceAtLeast(0.0),
-                referralEarningsBdt = readDouble(snap, "referralEarningsBdt", 0.0).coerceAtLeast(0.0),
+                referralEarningsBdt = maxOf(
+                    readDouble(snap, "totalReferralEarningsBdt", 0.0),
+                    readDouble(snap, "referralEarningsBdt", 0.0)
+                ).coerceAtLeast(0.0),
                 totalReferrals = (snap.getLong("totalReferrals") ?: 0L).toInt().coerceAtLeast(0)
             )
             trySend(profile)
@@ -98,46 +119,71 @@ class WalletRepository(
     fun observeReferralSettings(): Flow<ReferralSettings> = callbackFlow {
         val firestore = db
         if (firestore == null) {
-            trySend(ReferralSettings())
+            trySend(ReferralSettings(commissionPercent = DEFAULT_REFERRAL_COMMISSION_PERCENT))
             awaitClose { }
             return@callbackFlow
         }
-        val ref = firestore.collection("app_config").document("referral_settings")
-        val reg = ref.addSnapshotListener { snap, err ->
-            if (err != null) {
-                trySend(ReferralSettings())
-                return@addSnapshotListener
+        var primarySnap: DocumentSnapshot? = null
+        var fallbackSnap: DocumentSnapshot? = null
+
+        fun emitMerged() {
+            val activeSnap = when {
+                primarySnap != null && primarySnap!!.exists() -> primarySnap
+                fallbackSnap != null && fallbackSnap!!.exists() -> fallbackSnap
+                else -> null
             }
-            if (snap == null || !snap.exists()) {
-                trySend(ReferralSettings())
-                return@addSnapshotListener
+            if (activeSnap == null) {
+                trySend(ReferralSettings(commissionPercent = DEFAULT_REFERRAL_COMMISSION_PERCENT))
+                return
             }
+            val commissionPercent = when {
+                primarySnap != null && primarySnap!!.exists() && primarySnap!!.get("commissionPercent") != null ->
+                    readDouble(primarySnap!!, "commissionPercent", DEFAULT_REFERRAL_COMMISSION_PERCENT)
+                fallbackSnap != null && fallbackSnap!!.exists() && fallbackSnap!!.get("commissionPercent") != null ->
+                    readDouble(fallbackSnap!!, "commissionPercent", DEFAULT_REFERRAL_COMMISSION_PERCENT)
+                else -> DEFAULT_REFERRAL_COMMISSION_PERCENT
+            }.coerceIn(0.0, 50.0)
+
             trySend(
                 ReferralSettings(
-                    commissionPercent = readDouble(
-                        snap,
-                        "commissionPercent",
-                        AppConfig.DEFAULT_REFERRAL_COMMISSION_PERCENT
-                    ).coerceAtLeast(0.0),
+                    commissionPercent = commissionPercent,
                     fixedRewardBdt = readDouble(
-                        snap,
+                        activeSnap,
                         "fixedRewardBdt",
                         AppConfig.DEFAULT_REFERRAL_REWARD_BDT
                     ).coerceAtLeast(0.0),
                     minDepositBdt = readDouble(
-                        snap,
+                        activeSnap,
                         "minDepositBdt",
                         AppConfig.DEFAULT_MIN_DEPOSIT_BDT
                     ).coerceAtLeast(20.0),
                     minWithdrawBdt = readDouble(
-                        snap,
+                        activeSnap,
                         "minWithdrawBdt",
                         AppConfig.DEFAULT_MIN_WITHDRAW_BDT
                     ).coerceAtLeast(10.0)
                 )
             )
         }
-        awaitClose { reg.remove() }
+
+        val regPrimary = firestore.collection("app_config").document("referral_settings")
+            .addSnapshotListener { snap, err ->
+                if (err == null && snap != null) {
+                    primarySnap = snap
+                }
+                emitMerged()
+            }
+        val regFallback = firestore.collection("settings").document("referral")
+            .addSnapshotListener { snap, err ->
+                if (err == null && snap != null) {
+                    fallbackSnap = snap
+                }
+                emitMerged()
+            }
+        awaitClose {
+            regPrimary.remove()
+            regFallback.remove()
+        }
     }
 
     fun observePaymentSettings(): Flow<DynamicPaymentSettings> = callbackFlow {
@@ -187,16 +233,51 @@ class WalletRepository(
         val reg = query.addSnapshotListener { snap, err ->
             if (err != null || snap == null) return@addSnapshotListener
             val items = snap.documents.map { doc ->
+                val totalComm = maxOf(
+                    readDouble(doc, "totalCommissionsBdt", 0.0),
+                    readDouble(doc, "rewardAmountBdt", 0.0)
+                ).coerceAtLeast(0.0)
                 ReferralRecord(
                     id = doc.id,
                     referrerUid = doc.getString("referrerUid").orEmpty(),
                     referredUid = doc.getString("referredUid").orEmpty(),
                     referredEmail = doc.getString("referredEmail").orEmpty(),
-                    rewardCredited = doc.getBoolean("rewardCredited") == true,
-                    rewardAmountBdt = readDouble(doc, "rewardAmountBdt", 0.0),
+                    rewardCredited = (doc.getBoolean("rewardCredited") == true) || totalComm > 0.0,
+                    rewardAmountBdt = totalComm,
                     createdAtMillis = readTimeMs(doc, "createdAt")
                 )
             }.sortedByDescending { it.createdAtMillis }
+            trySend(items)
+        }
+        awaitClose { reg.remove() }
+    }
+
+    fun observeReferralCommissions(uid: String): Flow<List<ReferralCommissionRecord>> = callbackFlow {
+        val firestore = db
+        if (firestore == null || uid.isBlank()) {
+            trySend(emptyList())
+            awaitClose { }
+            return@callbackFlow
+        }
+        val query = firestore.collection("referral_commissions")
+            .whereEqualTo("referrerUid", uid)
+        val reg = query.addSnapshotListener { snap, err ->
+            if (err != null || snap == null) return@addSnapshotListener
+            val items = snap.documents.map { doc ->
+                ReferralCommissionRecord(
+                    id = doc.id,
+                    type = doc.getString("type").orEmpty().ifBlank { "referral_bonus" },
+                    requestId = doc.getString("requestId").orEmpty().ifBlank { doc.id },
+                    referrerUid = doc.getString("referrerUid").orEmpty(),
+                    referredUid = doc.getString("referredUid").orEmpty(),
+                    fromUserEmail = doc.getString("fromUserEmail").orEmpty(),
+                    packageName = doc.getString("packageName").orEmpty(),
+                    packagePriceBdt = readDouble(doc, "packagePriceBdt", 0.0),
+                    percent = readDouble(doc, "percent", DEFAULT_REFERRAL_COMMISSION_PERCENT),
+                    amountBdt = readDouble(doc, "amountBdt", 0.0),
+                    timestampMillis = readTimeMs(doc, "timestamp")
+                )
+            }.sortedByDescending { it.timestampMillis }
             trySend(items)
         }
         awaitClose { reg.remove() }
@@ -708,6 +789,8 @@ class WalletRepository(
     }
 
     companion object {
+        const val DEFAULT_REFERRAL_COMMISSION_PERCENT = 10.0
+
         fun generateReferralCode(uid: String): String {
             val clean = uid.replace(Regex("[^A-Za-z0-9]"), "").uppercase(Locale.US)
             return "PRS" + clean.take(6).padEnd(6, 'X')

@@ -22,6 +22,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
 import java.io.ByteArrayOutputStream
 import java.text.SimpleDateFormat
@@ -29,6 +30,8 @@ import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.round
 
 class SubscriptionRepository(
     private val context: Context,
@@ -36,6 +39,8 @@ class SubscriptionRepository(
     private val auth: FirebaseAuth? = FirebaseBootstrap.auth(context)
 ) {
     companion object {
+        const val DEFAULT_REFERRAL_COMMISSION_PERCENT = 10.0
+        private val inFlightCommissions = ConcurrentHashMap.newKeySet<String>()
         private val APPROVED_STATUSES = setOf(
             "approved", "accepted", "active", "verified", "completed", "success"
         )
@@ -191,6 +196,57 @@ class SubscriptionRepository(
         )
     }
 
+    suspend fun fetchReferralCommissionPercent(): Double {
+        val firestore = db ?: return DEFAULT_REFERRAL_COMMISSION_PERCENT
+        val primary = try {
+            firestore.collection("app_config").document("referral_settings").get(Source.SERVER).await()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            try {
+                firestore.collection("app_config").document("referral_settings").get().await()
+            } catch (_: Exception) {
+                null
+            }
+        }
+        val primaryRate = readOptionalDouble(primary, "commissionPercent")
+        if (primaryRate != null && primaryRate in 0.0..50.0) {
+            return primaryRate
+        }
+        val fallback = try {
+            firestore.collection("settings").document("referral").get(Source.SERVER).await()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            try {
+                firestore.collection("settings").document("referral").get().await()
+            } catch (_: Exception) {
+                null
+            }
+        }
+        val fallbackRate = readOptionalDouble(fallback, "commissionPercent")
+        if (fallbackRate != null && fallbackRate in 0.0..50.0) {
+            return fallbackRate
+        }
+        return DEFAULT_REFERRAL_COMMISSION_PERCENT
+    }
+
+    private fun readOptionalDouble(snap: DocumentSnapshot?, key: String): Double? {
+        if (snap == null || !snap.exists()) return null
+        return when (val v = snap.get(key)) {
+            is Number -> v.toDouble().takeIf { it.isFinite() }
+            is String -> v.trim().toDoubleOrNull()?.takeIf { it.isFinite() }
+            else -> null
+        }
+    }
+
+    private fun readDocDouble(snap: DocumentSnapshot, key: String, default: Double): Double {
+        return readOptionalDouble(snap, key) ?: default
+    }
+
+    private fun roundTwoDecimals(value: Double): Double =
+        round(value * 100.0) / 100.0
+
     fun observePackages(): Flow<Pair<List<SubscriptionPackage>, String>> = callbackFlow {
         val firestore = db
         if (firestore == null) {
@@ -261,9 +317,13 @@ class SubscriptionRepository(
                     handleFirestoreError(err, OperationType.LIST, "payment_requests")
                     return@addSnapshotListener
                 }
-                val list = snap?.documents.orEmpty().mapNotNull { parsePaymentRequest(it) }
+                val docs = snap?.documents.orEmpty()
+                val list = docs.mapNotNull { parsePaymentRequest(it) }
                     .sortedByDescending { it.createdAtMs }
                 trySend(list)
+                if (docs.isNotEmpty()) {
+                    launch { processPendingReferralCommissions(uid, docs) }
+                }
             }
         awaitClose { reg.remove() }
     }
@@ -271,6 +331,7 @@ class SubscriptionRepository(
     suspend fun fetchFallbackPaymentRequests(uid: String, email: String?): List<PaymentRequestRecord> {
         val firestore = db ?: return emptyList()
         val combined = linkedMapOf<String, PaymentRequestRecord>()
+        val rawDocs = linkedMapOf<String, DocumentSnapshot>()
         val queries = buildList {
             add(firestore.collection("payment_requests").whereEqualTo("uid", uid))
             add(firestore.collection("payment_requests").whereEqualTo("userId", uid))
@@ -282,6 +343,7 @@ class SubscriptionRepository(
             try {
                 val snap = q.get(Source.SERVER).await()
                 for (doc in snap.documents) {
+                    rawDocs[doc.id] = doc
                     parsePaymentRequest(doc)?.let { combined[it.id] = it }
                 }
             } catch (e: CancellationException) {
@@ -289,7 +351,134 @@ class SubscriptionRepository(
             } catch (_: Exception) {
             }
         }
+        if (rawDocs.isNotEmpty()) {
+            processPendingReferralCommissions(uid, rawDocs.values.toList())
+        }
         return combined.values.sortedByDescending { it.createdAtMs }
+    }
+
+    private suspend fun processPendingReferralCommissions(
+        currentUid: String,
+        docs: List<DocumentSnapshot>
+    ) {
+        val signedInUid = auth?.currentUser?.uid ?: return
+        if (signedInUid != currentUid) return
+        for (doc in docs) {
+            val category = doc.getString("requestCategory")?.trim().orEmpty()
+            if (category == "wallet_deposit") continue
+            val status = doc.getString("status")?.trim()?.lowercase().orEmpty()
+            if (status !in APPROVED_STATUSES) continue
+            if (doc.getBoolean("commissionCredited") == true) continue
+            val referrerUid = doc.getString("referredBy")?.trim().orEmpty()
+            if (referrerUid.isEmpty() || referrerUid == signedInUid) continue
+            val reqUid = doc.getString("uid")?.trim().orEmpty()
+            if (reqUid != signedInUid) continue
+            creditReferralCommissionIfPending(doc.id, signedInUid)
+        }
+    }
+
+    suspend fun creditReferralCommissionIfPending(requestId: String, buyerUid: String): Result<Boolean> {
+        val firestore = db ?: return Result.failure(IllegalStateException("Firebase not initialized."))
+        if (requestId.isBlank() || buyerUid.isBlank()) return Result.success(false)
+        if (!inFlightCommissions.add(requestId)) return Result.success(false)
+
+        val reqRef = firestore.collection("payment_requests").document(requestId)
+        val commissionRef = firestore.collection("referral_commissions").document(requestId)
+        val referralRef = firestore.collection("referrals").document(buyerUid)
+
+        return try {
+            val credited = firestore.runTransaction { tx ->
+                // All reads MUST execute before any writes in a Firestore transaction
+                val reqSnap = tx.get(reqRef)
+                if (!reqSnap.exists()) return@runTransaction false
+                val commissionSnap = tx.get(commissionRef)
+                if (commissionSnap.exists()) return@runTransaction false
+                val referralSnap = tx.get(referralRef)
+
+                val status = reqSnap.getString("status")?.trim()?.lowercase().orEmpty()
+                val category = reqSnap.getString("requestCategory")?.trim().orEmpty()
+                val alreadyCredited = reqSnap.getBoolean("commissionCredited") == true
+                val reqUid = reqSnap.getString("uid")?.trim().orEmpty()
+                val referrerUid = reqSnap.getString("referredBy")?.trim().orEmpty()
+
+                if (category == "wallet_deposit" ||
+                    status !in APPROVED_STATUSES ||
+                    alreadyCredited ||
+                    reqUid != buyerUid ||
+                    referrerUid.isEmpty() ||
+                    referrerUid == buyerUid
+                ) {
+                    return@runTransaction false
+                }
+
+                val pkgPriceBdt = readDocDouble(reqSnap, "amountBdt", readDocDouble(reqSnap, "amount", 0.0))
+                val percent = readDocDouble(reqSnap, "commissionPercent", DEFAULT_REFERRAL_COMMISSION_PERCENT)
+                    .coerceIn(0.0, 50.0)
+                val storedCommission = readDocDouble(reqSnap, "commissionAmountBdt", 0.0)
+                val commissionBdt = roundTwoDecimals(
+                    if (storedCommission > 0.0) storedCommission else pkgPriceBdt * (percent / 100.0)
+                )
+                if (commissionBdt <= 0.0) return@runTransaction false
+
+                val buyerEmail = reqSnap.getString("userEmail")?.trim().orEmpty()
+                val packageName = reqSnap.getString("packageName")?.trim().orEmpty().ifBlank { "Package" }
+                val referrerRef = firestore.collection("users").document(referrerUid)
+
+                tx.set(
+                    commissionRef,
+                    mapOf(
+                        "type" to "referral_bonus",
+                        "requestId" to requestId,
+                        "referrerUid" to referrerUid,
+                        "referredUid" to buyerUid,
+                        "fromUserEmail" to buyerEmail,
+                        "packageName" to packageName,
+                        "packagePriceBdt" to pkgPriceBdt,
+                        "percent" to percent,
+                        "amountBdt" to commissionBdt,
+                        "timestamp" to FieldValue.serverTimestamp()
+                    )
+                )
+                tx.update(
+                    reqRef,
+                    mapOf(
+                        "commissionCredited" to true,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                )
+                tx.update(
+                    referrerRef,
+                    mapOf(
+                        "walletBalanceBdt" to FieldValue.increment(commissionBdt),
+                        "totalReferralEarningsBdt" to FieldValue.increment(commissionBdt),
+                        "referralEarningsBdt" to FieldValue.increment(commissionBdt),
+                        "lastCommissionReqId" to requestId,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                )
+                if (referralSnap.exists()) {
+                    tx.update(
+                        referralRef,
+                        mapOf(
+                            "totalCommissionsBdt" to FieldValue.increment(commissionBdt),
+                            "rewardAmountBdt" to FieldValue.increment(commissionBdt),
+                            "rewardCredited" to true,
+                            "lastCommissionReqId" to requestId,
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    )
+                }
+                true
+            }.await()
+            Result.success(credited)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, commissionRef.path)
+            Result.failure(e)
+        } finally {
+            inFlightCommissions.remove(requestId)
+        }
     }
 
     suspend fun selfHealApprovedPlan(
@@ -452,6 +641,25 @@ class SubscriptionRepository(
                 return Result.failure(IllegalStateException("This Transaction ID has already been submitted."))
             }
 
+            // Read permanent referrer link so every package purchase/renewal rewards the referrer
+            val buyerSnap = try {
+                firestore.collection("users").document(uid).get(Source.SERVER).await()
+            } catch (_: Exception) {
+                try {
+                    firestore.collection("users").document(uid).get().await()
+                } catch (_: Exception) {
+                    null
+                }
+            }
+            val referrerUid = buyerSnap?.getString("referredBy")?.trim().orEmpty()
+            val hasValidReferrer = referrerUid.isNotEmpty() && referrerUid != uid
+            val commissionPercent = if (hasValidReferrer) fetchReferralCommissionPercent() else 0.0
+            val commissionBdt = if (hasValidReferrer) {
+                roundTwoDecimals(pkg.priceBdt * (commissionPercent / 100.0))
+            } else {
+                0.0
+            }
+
             val reqPayload = buildMap<String, Any> {
                 put("uid", uid)
                 put("userId", uid)
@@ -468,6 +676,12 @@ class SubscriptionRepository(
                 put("trxId", rawTrx.take(80))
                 if (!screenshotBase64.isNullOrBlank()) {
                     put("screenshotBase64", screenshotBase64)
+                }
+                if (hasValidReferrer) {
+                    put("referredBy", referrerUid)
+                    put("commissionPercent", commissionPercent)
+                    put("commissionAmountBdt", commissionBdt)
+                    put("commissionCredited", false)
                 }
                 put("status", "pending")
                 put("deviceId", deviceId)

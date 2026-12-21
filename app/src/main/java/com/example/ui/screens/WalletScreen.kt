@@ -100,8 +100,11 @@ import com.example.ui.theme.TabularNumericStyle
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
+import com.example.config.FirebaseBootstrap
 import com.example.wallet.IgShopCategory
 import com.example.wallet.PurchasedIgAccount
+import com.example.wallet.ReferralCommissionRecord
+import com.example.wallet.WalletRepository
 import com.example.wallet.WalletViewModel
 import com.example.wallet.formatBdtAmount
 import java.text.SimpleDateFormat
@@ -117,6 +120,11 @@ fun WalletScreen(
     val uiState by walletViewModel.uiState.collectAsStateWithLifecycle()
     val profile = uiState.profile
     val refCfg = uiState.referralSettings
+    val currentUid = remember { FirebaseBootstrap.auth(context)?.currentUser?.uid.orEmpty() }
+    val walletRepo = remember(context) { WalletRepository(context.applicationContext) }
+    val referralCommissions by remember(currentUid, walletRepo) {
+        walletRepo.observeReferralCommissions(currentUid)
+    }.collectAsStateWithLifecycle(initialValue = emptyList())
 
     var showDepositSheet by remember { mutableStateOf(false) }
     var showWithdrawSheet by remember { mutableStateOf(false) }
@@ -285,7 +293,7 @@ fun WalletScreen(
                             Column(modifier = Modifier.weight(1f)) {
                                 Text("Refer & Earn", style = MaterialTheme.typography.titleMedium)
                                 Text(
-                                    text = "Earn ${formatBdtAmount(refCfg.fixedRewardBdt)} reward (${refCfg.commissionPercent.toInt()}% commission) on friend's first approved deposit",
+                                    text = "Earn ${formatPercentLabel(refCfg.commissionPercent)}% instant cash into your wallet every time your referred friends purchase or renew any package!",
                                     style = MaterialTheme.typography.bodySmall.copy(color = TextSecondary)
                                 )
                             }
@@ -499,6 +507,19 @@ fun WalletScreen(
                 }
                 items(uiState.purchasedAccounts, key = { it.id }) { acc ->
                     PurchasedAccountCard(account = acc, context = context)
+                }
+            }
+
+            // Recent Wallet Activity (Referral Commissions)
+            if (referralCommissions.isNotEmpty()) {
+                item {
+                    Text(
+                        text = "Recent Wallet Activity",
+                        style = MaterialTheme.typography.headlineSmall
+                    )
+                }
+                items(referralCommissions.take(20), key = { "comm_${it.id}" }) { comm ->
+                    ReferralCommissionCard(record = comm)
                 }
             }
 
@@ -1095,6 +1116,68 @@ private fun CredentialCopyRow(
                 modifier = Modifier.size(20.dp)
             )
         }
+    }
+}
+
+@Composable
+private fun ReferralCommissionCard(
+    record: ReferralCommissionRecord
+) {
+    val dateLabel = remember(record.timestampMillis) {
+        if (record.timestampMillis <= 0L) "" else {
+            SimpleDateFormat("dd MMM, hh:mm a", Locale.US).format(Date(record.timestampMillis))
+        }
+    }
+    ObsidianCard(contentPadding = PaddingValues(12.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Referral Bonus (${formatPercentLabel(record.percent)}%)",
+                    style = MaterialTheme.typography.labelLarge
+                )
+                Text(
+                    text = "From ${record.fromUserEmail.ifBlank { "referred user" }} • Package ${formatPlainBdt(record.packagePriceBdt)} ৳",
+                    style = MaterialTheme.typography.bodySmall.copy(color = TextSecondary),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (dateLabel.isNotBlank()) {
+                    Text(
+                        text = dateLabel,
+                        style = MaterialTheme.typography.labelSmall.copy(color = TextMuted)
+                    )
+                }
+            }
+            Spacer(Modifier.width(10.dp))
+            Text(
+                text = "+৳${formatPlainBdt(record.amountBdt)}",
+                style = MaterialTheme.typography.titleMedium.copy(
+                    color = EmeraldActive,
+                    fontWeight = FontWeight.Bold,
+                    fontFeatureSettings = TabularNumericStyle.fontFeatureSettings
+                )
+            )
+        }
+    }
+}
+
+private fun formatPercentLabel(percent: Double): String {
+    return if (percent % 1.0 == 0.0) {
+        percent.toLong().toString()
+    } else {
+        String.format(Locale.US, "%.2f", percent).trimEnd('0').trimEnd('.')
+    }
+}
+
+private fun formatPlainBdt(amount: Double): String {
+    return if (amount % 1.0 == 0.0) {
+        amount.toLong().toString()
+    } else {
+        String.format(Locale.US, "%.2f", amount)
     }
 }
 

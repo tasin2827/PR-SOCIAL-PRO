@@ -212,10 +212,11 @@ class AuthRepository(
                 // Non-fatal if profile update fails; Firestore still stores displayName
             }
             val referrerUid = resolveReferrerUid(normalizedReferral, user.uid)
+            val linkedCode = if (referrerUid != null) normalizedReferral else null
             val hardwareId = DeviceSecurityHelper.getHardwareDeviceId(context)
-            createUserDocument(user, hardwareId, cleanName, referrerUid, freshSessionToken)
+            createUserDocument(user, hardwareId, cleanName, referrerUid, linkedCode, freshSessionToken)
             if (referrerUid != null) {
-                recordReferralSignup(referrerUid, user.uid, cleanEmail)
+                recordReferralSignup(referrerUid, user.uid, cleanEmail, normalizedReferral)
             }
             Result.success(user)
         } catch (e: CancellationException) {
@@ -230,12 +231,29 @@ class AuthRepository(
     }
 
     private suspend fun resolveReferrerUid(code: String, selfUid: String): String? {
-        if (code.length < 4) return null
+        val cleanCode = code.trim().uppercase()
+        if (cleanCode.length < 4) return null
         val firestore = db ?: return null
-        return try {
-            val snap = firestore.collection("referral_codes").document(code).get().await()
+        // 1) Fast, privacy-preserving lookup via dedicated referral_codes/{code} index
+        try {
+            val snap = firestore.collection("referral_codes").document(cleanCode).get().await()
             val ownerUid = snap.getString("uid")?.trim().orEmpty()
-            if (snap.exists() && ownerUid.isNotEmpty() && ownerUid != selfUid) ownerUid else null
+            if (snap.exists() && ownerUid.isNotEmpty() && ownerUid != selfUid) return ownerUid
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // Fall through to users query fallback
+        }
+        // 2) Fallback query on users collection where referralCode matches
+        return try {
+            val querySnap = firestore.collection("users")
+                .whereEqualTo("referralCode", cleanCode)
+                .limit(1)
+                .get()
+                .await()
+            val doc = querySnap.documents.firstOrNull()
+            val ownerUid = doc?.getString("uid")?.trim().orEmpty().ifBlank { doc?.id.orEmpty() }
+            if (ownerUid.isNotEmpty() && ownerUid != selfUid) ownerUid else null
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
@@ -246,19 +264,24 @@ class AuthRepository(
     private suspend fun recordReferralSignup(
         referrerUid: String,
         newUid: String,
-        newEmail: String
+        newEmail: String,
+        referredByCode: String
     ) {
         val firestore = db ?: return
         try {
             firestore.collection("referrals").document(newUid).set(
-                mapOf(
-                    "referrerUid" to referrerUid,
-                    "referredUid" to newUid,
-                    "referredEmail" to newEmail,
-                    "rewardCredited" to false,
-                    "rewardAmountBdt" to 0.0,
-                    "createdAt" to FieldValue.serverTimestamp()
-                )
+                buildMap<String, Any> {
+                    put("referrerUid", referrerUid)
+                    put("referredUid", newUid)
+                    put("referredEmail", newEmail)
+                    if (referredByCode.isNotBlank()) {
+                        put("referredByCode", referredByCode)
+                    }
+                    put("totalCommissionsBdt", 0.0)
+                    put("rewardCredited", false)
+                    put("rewardAmountBdt", 0.0)
+                    put("createdAt", FieldValue.serverTimestamp())
+                }
             ).await()
         } catch (e: CancellationException) {
             throw e
@@ -386,6 +409,7 @@ class AuthRepository(
         hardwareId: String,
         displayName: String? = null,
         referredBy: String? = null,
+        referredByCode: String? = null,
         sessionTokenOverride: String? = null
     ) {
         val firestore = db ?: throw IllegalStateException(missingFirebaseMessage)
@@ -407,8 +431,12 @@ class AuthRepository(
             put("referralCode", generatedCode)
             if (!referredBy.isNullOrBlank()) {
                 put("referredBy", referredBy)
+                if (!referredByCode.isNullOrBlank()) {
+                    put("referredByCode", referredByCode.trim().uppercase())
+                }
             }
             put("walletBalanceBdt", 0.0)
+            put("totalReferralEarningsBdt", 0.0)
             put("referralEarningsBdt", 0.0)
             put("totalReferrals", 0)
             put("createdAt", FieldValue.serverTimestamp())

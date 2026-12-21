@@ -54,8 +54,11 @@ service cloud.firestore {
              (!('approvedRequestId' in data) || (data.approvedRequestId is string && data.approvedRequestId.size() <= 128)) &&
              (!('referralCode' in data) || (data.referralCode is string && data.referralCode.size() <= 32)) &&
              (!('referredBy' in data) || (data.referredBy is string && data.referredBy.size() <= 128)) &&
+             (!('referredByCode' in data) || (data.referredByCode is string && data.referredByCode.size() <= 32)) &&
              (!('walletBalanceBdt' in data) || ((data.walletBalanceBdt is int || data.walletBalanceBdt is float) && data.walletBalanceBdt >= 0)) &&
+             (!('totalReferralEarningsBdt' in data) || ((data.totalReferralEarningsBdt is int || data.totalReferralEarningsBdt is float) && data.totalReferralEarningsBdt >= 0)) &&
              (!('referralEarningsBdt' in data) || ((data.referralEarningsBdt is int || data.referralEarningsBdt is float) && data.referralEarningsBdt >= 0)) &&
+             (!('lastCommissionReqId' in data) || (data.lastCommissionReqId is string && data.lastCommissionReqId.size() <= 128)) &&
              (!('totalReferrals' in data) || (data.totalReferrals is int && data.totalReferrals >= 0));
     }
 
@@ -87,10 +90,75 @@ service cloud.firestore {
              data.trxId is string && data.trxId.size() >= 3 && data.trxId.size() <= 80 &&
              (!('screenshotBase64' in data) || (data.screenshotBase64 is string && data.screenshotBase64.size() <= 240000)) &&
              (!('requestCategory' in data) || (data.requestCategory is string && data.requestCategory in ['subscription', 'wallet_deposit'])) &&
+             (!('referredBy' in data) || (data.referredBy is string && data.referredBy.size() <= 128)) &&
+             (!('commissionPercent' in data) || ((data.commissionPercent is int || data.commissionPercent is float) && data.commissionPercent >= 0 && data.commissionPercent <= 50)) &&
+             (!('commissionAmountBdt' in data) || ((data.commissionAmountBdt is int || data.commissionAmountBdt is float) && data.commissionAmountBdt >= 0 && data.commissionAmountBdt <= data.amountBdt * 0.5 + 0.01)) &&
+             (!('commissionCredited' in data) || (data.commissionCredited is bool)) &&
              data.status is string && data.status.size() <= 40 &&
              data.deviceId is string && data.deviceId.size() >= 1 && data.deviceId.size() <= 128 &&
              data.createdAt is timestamp && data.createdAt <= request.time &&
              data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidReferralCommissionCreate(reqId) {
+      let data = incoming();
+      let req = get(/databases/$(database)/documents/payment_requests/$(reqId)).data;
+      let reqAfter = getAfter(/databases/$(database)/documents/payment_requests/$(reqId)).data;
+      return isSignedIn() &&
+             !exists(/databases/$(database)/documents/referral_commissions/$(reqId)) &&
+             data.type == 'referral_bonus' &&
+             data.requestId == reqId &&
+             data.referredUid == request.auth.uid &&
+             data.referrerUid is string &&
+             data.referrerUid.size() >= 1 &&
+             data.referrerUid != request.auth.uid &&
+             data.fromUserEmail is string && data.fromUserEmail.size() <= 160 &&
+             data.packageName is string && data.packageName.size() <= 120 &&
+             (data.packagePriceBdt is int || data.packagePriceBdt is float) && data.packagePriceBdt >= 0 &&
+             (data.percent is int || data.percent is float) && data.percent >= 0 && data.percent <= 50 &&
+             (data.amountBdt is int || data.amountBdt is float) && data.amountBdt > 0 &&
+             data.timestamp is timestamp && data.timestamp <= request.time &&
+             req.uid == request.auth.uid &&
+             req.referredBy == data.referrerUid &&
+             isApprovedStatus(req.status) &&
+             (!('commissionCredited' in req) || req.commissionCredited == false) &&
+             (!('requestCategory' in req) || req.requestCategory != 'wallet_deposit') &&
+             (
+               ('commissionAmountBdt' in req && data.amountBdt >= req.commissionAmountBdt - 0.01 && data.amountBdt <= req.commissionAmountBdt + 0.01) ||
+               (!('commissionAmountBdt' in req) && data.amountBdt <= req.amountBdt * 0.5 + 0.01)
+             ) &&
+             reqAfter.commissionCredited == true;
+    }
+
+    function isValidReferralBalanceIncrement(userId) {
+      let reqId = incoming().lastCommissionReqId;
+      let req = get(/databases/$(database)/documents/payment_requests/$(reqId)).data;
+      let reqAfter = getAfter(/databases/$(database)/documents/payment_requests/$(reqId)).data;
+      let commAfter = getAfter(/databases/$(database)/documents/referral_commissions/$(reqId)).data;
+      let prevBal = ('walletBalanceBdt' in existing()) ? existing().walletBalanceBdt : 0;
+      let prevTotalEarn = ('totalReferralEarningsBdt' in existing()) ? existing().totalReferralEarningsBdt : 0;
+      let prevEarn = ('referralEarningsBdt' in existing()) ? existing().referralEarningsBdt : 0;
+      let balDelta = incoming().walletBalanceBdt - prevBal;
+      let totalEarnDelta = incoming().totalReferralEarningsBdt - prevTotalEarn;
+      let earnDelta = incoming().referralEarningsBdt - prevEarn;
+      return isSignedIn() &&
+             request.auth.uid != userId &&
+             'lastCommissionReqId' in incoming() &&
+             isValidId(reqId) &&
+             !exists(/databases/$(database)/documents/referral_commissions/$(reqId)) &&
+             existsAfter(/databases/$(database)/documents/referral_commissions/$(reqId)) &&
+             req.uid == request.auth.uid &&
+             req.referredBy == userId &&
+             isApprovedStatus(req.status) &&
+             (!('commissionCredited' in req) || req.commissionCredited == false) &&
+             (!('requestCategory' in req) || req.requestCategory != 'wallet_deposit') &&
+             reqAfter.commissionCredited == true &&
+             commAfter.amountBdt > 0 &&
+             balDelta >= commAfter.amountBdt - 0.01 && balDelta <= commAfter.amountBdt + 0.01 &&
+             totalEarnDelta >= commAfter.amountBdt - 0.01 && totalEarnDelta <= commAfter.amountBdt + 0.01 &&
+             earnDelta >= commAfter.amountBdt - 0.01 && earnDelta <= commAfter.amountBdt + 0.01 &&
+             incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+             incoming().diff(existing()).affectedKeys().hasOnly(['walletBalanceBdt', 'totalReferralEarningsBdt', 'referralEarningsBdt', 'lastCommissionReqId', 'updatedAt']);
     }
 
     match /admins/{adminId} {
@@ -105,8 +173,9 @@ service cloud.firestore {
       allow create: if isOwner(userId) && isValidId(userId) &&
                        incoming().uid == request.auth.uid &&
                        incoming().keys().hasAll(['uid', 'email', 'boundDeviceId', 'activeSessionToken', 'hasUsedTrial', 'planStatus', 'createdAt', 'updatedAt']) &&
-                       incoming().keys().hasOnly(['uid', 'displayName', 'email', 'boundDeviceId', 'activeSessionToken', 'hasUsedTrial', 'planStatus', 'planType', 'activePackageName', 'planExpiresAt', 'expiresAt', 'referralCode', 'referredBy', 'walletBalanceBdt', 'referralEarningsBdt', 'totalReferrals', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['uid', 'displayName', 'email', 'boundDeviceId', 'activeSessionToken', 'hasUsedTrial', 'planStatus', 'planType', 'activePackageName', 'planExpiresAt', 'expiresAt', 'referralCode', 'referredBy', 'referredByCode', 'walletBalanceBdt', 'totalReferralEarningsBdt', 'referralEarningsBdt', 'totalReferrals', 'createdAt', 'updatedAt']) &&
                        (!('walletBalanceBdt' in incoming()) || incoming().walletBalanceBdt == 0) &&
+                       (!('totalReferralEarningsBdt' in incoming()) || incoming().totalReferralEarningsBdt == 0) &&
                        (!('referralEarningsBdt' in incoming()) || incoming().referralEarningsBdt == 0) &&
                        (!('totalReferrals' in incoming()) || incoming().totalReferrals == 0) &&
                        (
@@ -181,7 +250,9 @@ service cloud.firestore {
               incoming().diff(existing()).affectedKeys().hasOnly(['walletBalanceBdt', 'updatedAt'])
             )
           )
-        )
+        ) ||
+        // Action 7: Atomic recurring referral commission increment backed by approved payment_request
+        isValidReferralBalanceIncrement(userId)
       );
 
       allow delete: if false;
@@ -267,9 +338,24 @@ service cloud.firestore {
                        incoming().userId == request.auth.uid &&
                        incoming().status == 'pending' &&
                        incoming().keys().hasAll(['uid', 'userId', 'userEmail', 'packageId', 'packageName', 'amountBdt', 'durationDays', 'method', 'senderNumber', 'trxId', 'status', 'deviceId', 'createdAt', 'updatedAt']) &&
-                       incoming().keys().hasOnly(['uid', 'userId', 'userEmail', 'packageId', 'packageName', 'amountBdt', 'durationDays', 'method', 'senderNumber', 'senderBinanceId', 'trxId', 'screenshotBase64', 'requestCategory', 'status', 'deviceId', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['uid', 'userId', 'userEmail', 'packageId', 'packageName', 'amountBdt', 'durationDays', 'method', 'senderNumber', 'senderBinanceId', 'trxId', 'screenshotBase64', 'requestCategory', 'referredBy', 'commissionPercent', 'commissionAmountBdt', 'commissionCredited', 'status', 'deviceId', 'createdAt', 'updatedAt']) &&
+                       (!('commissionCredited' in incoming()) || incoming().commissionCredited == false) &&
+                       (!('referredBy' in incoming()) || incoming().referredBy != request.auth.uid) &&
                        isValidPaymentRequest(incoming());
-      allow update: if isValidId(requestId) && isAdmin() && isValidPaymentRequest(incoming());
+      allow update: if isValidId(requestId) && isValidPaymentRequest(incoming()) && (
+                       isAdmin() ||
+                       (
+                         existing().uid == request.auth.uid &&
+                         isApprovedStatus(existing().status) &&
+                         (!('commissionCredited' in existing()) || existing().commissionCredited == false) &&
+                         (!('requestCategory' in existing()) || existing().requestCategory != 'wallet_deposit') &&
+                         'referredBy' in existing() && existing().referredBy is string && existing().referredBy.size() >= 1 &&
+                         incoming().commissionCredited == true &&
+                         incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['commissionCredited', 'updatedAt']) &&
+                         existsAfter(/databases/$(database)/documents/referral_commissions/$(requestId))
+                       )
+                     );
       allow delete: if false;
     }
 
@@ -309,8 +395,29 @@ service cloud.firestore {
                        incoming().referredUid == request.auth.uid &&
                        incoming().referrerUid is string &&
                        incoming().referrerUid != request.auth.uid &&
-                       incoming().rewardCredited == false &&
+                       (!('totalCommissionsBdt' in incoming()) || incoming().totalCommissionsBdt == 0) &&
+                       (!('rewardCredited' in incoming()) || incoming().rewardCredited == false) &&
+                       (!('rewardAmountBdt' in incoming()) || incoming().rewardAmountBdt == 0) &&
                        incoming().createdAt is timestamp && incoming().createdAt <= request.time;
+      allow update: if isValidId(referredUid) && (
+                       isAdmin() ||
+                       (
+                         isOwner(referredUid) &&
+                         incoming().referredUid == existing().referredUid &&
+                         incoming().referrerUid == existing().referrerUid &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['totalCommissionsBdt', 'rewardCredited', 'rewardAmountBdt', 'lastCommissionReqId', 'updatedAt']) &&
+                         isValidId(incoming().lastCommissionReqId) &&
+                         !exists(/databases/$(database)/documents/referral_commissions/$(incoming().lastCommissionReqId)) &&
+                         existsAfter(/databases/$(database)/documents/referral_commissions/$(incoming().lastCommissionReqId))
+                       )
+                     );
+      allow delete: if false;
+    }
+
+    match /referral_commissions/{reqId} {
+      allow get: if isSignedIn() && (existing().referrerUid == request.auth.uid || existing().referredUid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().referrerUid == request.auth.uid || existing().referredUid == request.auth.uid || isAdmin());
+      allow create: if isValidId(reqId) && isValidReferralCommissionCreate(reqId);
       allow update, delete: if isAdmin();
     }
 
