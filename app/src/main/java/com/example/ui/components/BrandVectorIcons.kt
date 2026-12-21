@@ -95,6 +95,45 @@ fun InstagramLogoBadge(
 }
 
 /**
+ * Crisp black X (Twitter) logo badge.
+ */
+@Composable
+fun TwitterXLogoBadge(
+    size: Dp = 24.dp,
+    modifier: Modifier = Modifier
+) {
+    val shape = RoundedCornerShape(size * 0.28f)
+    Box(
+        modifier = modifier
+            .size(size)
+            .clip(shape)
+            .background(Color(0xFF0F1419))
+            .border(1.dp, Color.White.copy(alpha = 0.28f), shape),
+        contentAlignment = Alignment.Center
+    ) {
+        Canvas(modifier = Modifier.size(size * 0.56f)) {
+            val w = this.size.width
+            val h = this.size.height
+            val stroke = (w * 0.14f).coerceAtLeast(1.5f)
+            drawLine(
+                color = Color.White,
+                start = Offset(w * 0.16f, h * 0.14f),
+                end = Offset(w * 0.84f, h * 0.86f),
+                strokeWidth = stroke,
+                cap = StrokeCap.Round
+            )
+            drawLine(
+                color = Color.White,
+                start = Offset(w * 0.84f, h * 0.14f),
+                end = Offset(w * 0.16f, h * 0.86f),
+                strokeWidth = stroke,
+                cap = StrokeCap.Round
+            )
+        }
+    }
+}
+
+/**
  * Crisp PR Social Pro monogram square badge.
  */
 @Composable

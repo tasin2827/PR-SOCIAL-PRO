@@ -44,7 +44,6 @@ import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Sync
-import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -81,7 +80,6 @@ import com.example.proxy.ProxyMode
 import com.example.proxy.UpstreamProxyType
 import com.example.service.AutomationForegroundService
 import com.example.stats.StatsRepository
-import com.example.ui.components.AlarmSpeakerBadge
 import com.example.ui.components.AnimatedDialogEntrance
 import com.example.ui.components.ObsidianCard
 import com.example.ui.components.ProxyShieldBadge
@@ -127,7 +125,6 @@ fun ProxySettingsScreen(
     }
 
     val proxyState by service.proxyManager.state.collectAsStateWithLifecycle()
-    val isAlarmRinging by service.alarmManager.isRinging.collectAsStateWithLifecycle()
 
     var showNordCountryDialog by remember { mutableStateOf(false) }
     var countrySearch by remember { mutableStateOf("") }
@@ -445,39 +442,8 @@ fun ProxySettingsScreen(
                 }
             }
 
-            // Captcha Alarm Volume & Anti-Ban Delay Sliders
+            // Anti-Ban Follow Delay Slider (Captcha Alarm UI removed per request)
             ObsidianCard {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    AlarmSpeakerBadge(size = 34.dp)
-                    Spacer(Modifier.width(10.dp))
-                    Text(
-                        text = "Captcha / Block Alarm Volume: ${(stats.alarmVolume * 100).roundToInt()}%",
-                        style = MaterialTheme.typography.titleMedium
-                    )
-                }
-                Slider(
-                    value = stats.alarmVolume,
-                    onValueChange = { v ->
-                        statsRepo.setAlarmVolume(v)
-                        service.alarmManager.updateVolume(v)
-                    },
-                    valueRange = 0f..1f,
-                    colors = SliderDefaults.colors(
-                        thumbColor = SunsetOrange,
-                        activeTrackColor = SunsetOrange
-                    )
-                )
-                ShimmerGradientButton(
-                    text = if (isAlarmRinging) "Stop Test Alarm" else "Test Captcha Alarm",
-                    onClick = {
-                        if (isAlarmRinging) service.alarmManager.stopAlarm()
-                        else service.alarmManager.startAlarm()
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                    testTag = "test_alarm_button"
-                )
-
-                Spacer(Modifier.height(14.dp))
                 Text(
                     text = "Anti-Ban Follow Delay: ${stats.antiBanDelaySec}s (+jitter)",
                     style = MaterialTheme.typography.titleMedium

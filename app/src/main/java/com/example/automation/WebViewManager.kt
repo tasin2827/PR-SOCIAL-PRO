@@ -124,7 +124,13 @@ class WebViewManager(private val context: Context) {
         }
     }
 
-    val activeLiveWebTab = MutableStateFlow(0) // 0 = Tab 1 (PR Social), 1 = Tab 2 (Instagram)
+    val activeLiveWebTab = MutableStateFlow(0) // 0 = IG Main, 1 = IG Viewer, 2 = X Main, 3 = X Viewer
+
+    private val _isIgViewerOpen = MutableStateFlow(false)
+    val isIgViewerOpen: StateFlow<Boolean> = _isIgViewerOpen.asStateFlow()
+
+    private val _isTwViewerOpen = MutableStateFlow(false)
+    val isTwViewerOpen: StateFlow<Boolean> = _isTwViewerOpen.asStateFlow()
 
     private val _viewerVersion = MutableStateFlow(0)
     val viewerVersion: StateFlow<Int> = _viewerVersion.asStateFlow()
@@ -132,8 +138,14 @@ class WebViewManager(private val context: Context) {
     private val _mainPageUrl = MutableStateFlow(AppConfig.TARGET_URL)
     val mainPageUrl: StateFlow<String> = _mainPageUrl.asStateFlow()
 
-    private val _viewerPageUrl = MutableStateFlow(AppConfig.INSTAGRAM_LOGIN_URL)
+    private val _viewerPageUrl = MutableStateFlow("about:blank")
     val viewerPageUrl: StateFlow<String> = _viewerPageUrl.asStateFlow()
+
+    private val _twMainPageUrl = MutableStateFlow(AppConfig.TASKS_URL)
+    val twMainPageUrl: StateFlow<String> = _twMainPageUrl.asStateFlow()
+
+    private val _twViewerPageUrl = MutableStateFlow("about:blank")
+    val twViewerPageUrl: StateFlow<String> = _twViewerPageUrl.asStateFlow()
 
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -142,14 +154,20 @@ class WebViewManager(private val context: Context) {
     @Volatile
     private var lastTapY: Float = -1f
 
-    var mainWebView: WebView = createConfiguredWebView(isMainTab = true)
+    var mainWebView: WebView = createConfiguredWebView(isMainTab = true, isTwitter = false)
         private set
-    var viewerWebView: WebView = createConfiguredWebView(isMainTab = false)
+    var viewerWebView: WebView = createConfiguredWebView(isMainTab = false, isTwitter = false)
+        private set
+    var twMainWebView: WebView = createConfiguredWebView(isMainTab = true, isTwitter = true)
+        private set
+    var twViewerWebView: WebView = createConfiguredWebView(isMainTab = false, isTwitter = true)
         private set
 
     init {
         mainWebView.loadUrl(AppConfig.TARGET_URL)
-        viewerWebView.loadUrl(AppConfig.INSTAGRAM_LOGIN_URL)
+        viewerWebView.loadUrl("about:blank")
+        twMainWebView.loadUrl(AppConfig.TASKS_URL)
+        twViewerWebView.loadUrl("about:blank")
     }
 
     private inline fun runOnMain(crossinline block: () -> Unit) {
@@ -177,7 +195,7 @@ class WebViewManager(private val context: Context) {
     }
 
     @SuppressLint("SetJavaScriptEnabled")
-    private fun createConfiguredWebView(isMainTab: Boolean): WebView {
+    private fun createConfiguredWebView(isMainTab: Boolean, isTwitter: Boolean = false): WebView {
         return KeepAliveWebView(context).apply {
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -234,21 +252,23 @@ class WebViewManager(private val context: Context) {
                     request: WebResourceRequest?
                 ): Boolean {
                     val rawUrl = request?.url?.toString() ?: return false
-                    return handleUrlIntercept(view, rawUrl, isMainTab)
+                    return handleUrlIntercept(view, rawUrl, isMainTab, isTwitter)
                 }
 
                 @Deprecated("Deprecated in Java")
                 override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
                     val rawUrl = url ?: return false
-                    return handleUrlIntercept(view, rawUrl, isMainTab)
+                    return handleUrlIntercept(view, rawUrl, isMainTab, isTwitter)
                 }
 
                 override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
                     super.onPageStarted(view, url, favicon)
-                    if (isMainTab) {
-                        _mainPageUrl.value = url.orEmpty()
-                    } else if (!url.isNullOrBlank()) {
-                        _viewerPageUrl.value = url
+                    if (isTwitter) {
+                        if (isMainTab) _twMainPageUrl.value = url.orEmpty()
+                        else if (!url.isNullOrBlank()) _twViewerPageUrl.value = url
+                    } else {
+                        if (isMainTab) _mainPageUrl.value = url.orEmpty()
+                        else if (!url.isNullOrBlank()) _viewerPageUrl.value = url
                     }
                     if (!url.isNullOrBlank() && url != "about:blank") {
                         view?.evaluateJavascript(VISIBILITY_KEEP_ALIVE_JS, null)
@@ -257,10 +277,12 @@ class WebViewManager(private val context: Context) {
 
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
-                    if (isMainTab) {
-                        _mainPageUrl.value = url.orEmpty()
+                    if (isTwitter) {
+                        if (isMainTab) _twMainPageUrl.value = url.orEmpty()
+                        else _twViewerPageUrl.value = url.orEmpty()
                     } else {
-                        _viewerPageUrl.value = url.orEmpty()
+                        if (isMainTab) _mainPageUrl.value = url.orEmpty()
+                        else _viewerPageUrl.value = url.orEmpty()
                     }
                     if (!url.isNullOrBlank() && url != "about:blank") {
                         view?.evaluateJavascript(VISIBILITY_KEEP_ALIVE_JS, null)
@@ -272,10 +294,12 @@ class WebViewManager(private val context: Context) {
                     view: WebView?,
                     detail: RenderProcessGoneDetail?
                 ): Boolean {
-                    if (isMainTab) {
-                        recreateMainWebViewAfterCrash()
+                    if (isTwitter) {
+                        if (isMainTab) recreateTwMainWebViewAfterCrash()
+                        else recreateTwViewerWebView(switchToMainTab = true)
                     } else {
-                        recreateViewerWebView(switchToMainTab = true)
+                        if (isMainTab) recreateMainWebViewAfterCrash()
+                        else recreateViewerWebView(switchToMainTab = true)
                     }
                     return true
                 }
@@ -289,18 +313,25 @@ class WebViewManager(private val context: Context) {
                     resultMsg: Message?
                 ): Boolean {
                     if (!isMainTab || resultMsg == null) return false
-                    val freshViewer = createConfiguredWebView(isMainTab = false).apply {
+                    val freshViewer = createConfiguredWebView(isMainTab = false, isTwitter = isTwitter).apply {
                         setBackgroundColor(Color.WHITE)
                     }
-                    val oldViewer = viewerWebView
+                    val oldViewer = if (isTwitter) twViewerWebView else viewerWebView
                     val parentContainer = oldViewer.parent as? ViewGroup
                     val preservedLp = oldViewer.layoutParams ?: FrameLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.MATCH_PARENT
                     )
 
-                    viewerWebView = freshViewer
-                    activeLiveWebTab.value = 1
+                    if (isTwitter) {
+                        twViewerWebView = freshViewer
+                        _isTwViewerOpen.value = true
+                        if (activeLiveWebTab.value == 2) activeLiveWebTab.value = 3
+                    } else {
+                        viewerWebView = freshViewer
+                        _isIgViewerOpen.value = true
+                        if (activeLiveWebTab.value == 0) activeLiveWebTab.value = 1
+                    }
 
                     if (parentContainer != null) {
                         try {
@@ -332,8 +363,30 @@ class WebViewManager(private val context: Context) {
         }
     }
 
-    private fun handleUrlIntercept(view: WebView?, rawUrl: String, isMainTab: Boolean): Boolean {
+    private fun handleUrlIntercept(
+        view: WebView?,
+        rawUrl: String,
+        isMainTab: Boolean,
+        isTwitter: Boolean
+    ): Boolean {
         val lower = rawUrl.lowercase()
+
+        // CRITICAL: Never allow Android to launch external X/Twitter app via twitter:// or x:// or intent://
+        if (lower.startsWith("twitter://") || lower.startsWith("x://") ||
+            (lower.startsWith("intent://") && (lower.contains("twitter.com") || lower.contains("x.com") || isTwitter))
+        ) {
+            val converted = convertDeepLinkToTwitterHttps(rawUrl) ?: "https://x.com/"
+            if (isMainTab) {
+                loadInTwViewerTab(converted)
+            } else {
+                val targetView = view ?: twViewerWebView
+                targetView.setBackgroundColor(Color.WHITE)
+                targetView.loadUrl(converted)
+                _twViewerPageUrl.value = converted
+                _isTwViewerOpen.value = true
+            }
+            return true
+        }
 
         // CRITICAL: Never allow Android to launch external Instagram app via intent:// or instagram://
         if (lower.startsWith("intent://") || lower.startsWith("instagram://")) {
@@ -345,11 +398,20 @@ class WebViewManager(private val context: Context) {
                 targetView.setBackgroundColor(Color.WHITE)
                 targetView.loadUrl(converted)
                 _viewerPageUrl.value = converted
+                _isIgViewerOpen.value = true
             }
             return true
         }
 
-        // If main tab tries navigating directly to instagram.com, route it to Tab 2 viewerWebView
+        // If main tab tries navigating directly to x.com / twitter.com, route to X viewer
+        if (isMainTab && (lower.contains("://x.com") || lower.contains("://www.x.com") ||
+                lower.contains("://mobile.x.com") || lower.contains("twitter.com"))
+        ) {
+            loadInTwViewerTab(rawUrl)
+            return true
+        }
+
+        // If main tab tries navigating directly to instagram.com, route it to IG viewer
         if (isMainTab && (lower.contains("instagram.com") || lower.contains("instagr.am"))) {
             loadInViewerTab(rawUrl)
             return true
@@ -367,6 +429,38 @@ class WebViewManager(private val context: Context) {
         }
 
         return false
+    }
+
+    private fun convertDeepLinkToTwitterHttps(rawUrl: String): String? {
+        return try {
+            val lower = rawUrl.lowercase()
+            if (lower.startsWith("intent://")) {
+                val fallbackMatch = Regex("S\\.browser_fallback_url=([^;]+)").find(rawUrl)
+                if (fallbackMatch != null) {
+                    val decoded = Uri.decode(fallbackMatch.groupValues[1])
+                    if (decoded.startsWith("http://", true) || decoded.startsWith("https://", true)) {
+                        return decoded
+                    }
+                }
+                val pathPart = rawUrl
+                    .removePrefix("intent://")
+                    .substringBefore("#Intent")
+                    .trimStart('/')
+                return if (pathPart.contains("x.com", true) || pathPart.contains("twitter.com", true)) {
+                    "https://$pathPart"
+                } else {
+                    "https://x.com/$pathPart"
+                }
+            }
+            val uri = Uri.parse(rawUrl)
+            val screenName = uri.getQueryParameter("screen_name")
+            if (!screenName.isNullOrBlank()) {
+                return "https://x.com/$screenName"
+            }
+            "https://x.com/"
+        } catch (_: Exception) {
+            "https://x.com/"
+        }
     }
 
     fun convertDeepLinkToInstagramHttps(rawUrl: String): String? {
@@ -484,6 +578,75 @@ class WebViewManager(private val context: Context) {
         }
     }
 
+    fun recreateTwViewerWebView(switchToMainTab: Boolean = true) {
+        runOnMain {
+            val oldViewer = twViewerWebView
+            val parentContainer = oldViewer.parent as? ViewGroup
+            val preservedLp = oldViewer.layoutParams ?: FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            val freshViewer = createConfiguredWebView(isMainTab = false, isTwitter = true).apply {
+                setBackgroundColor(Color.WHITE)
+            }
+            twViewerWebView = freshViewer
+            _twViewerPageUrl.value = "about:blank"
+            _isTwViewerOpen.value = false
+            if (switchToMainTab && activeLiveWebTab.value == 3) {
+                activeLiveWebTab.value = 2
+            }
+            if (parentContainer != null) {
+                try {
+                    parentContainer.removeView(oldViewer)
+                    parentContainer.addView(freshViewer, preservedLp)
+                    syncActiveTabPresentation(parentContainer)
+                } catch (_: Exception) {
+                }
+            }
+            _viewerVersion.value += 1
+            mainHandler.post {
+                try {
+                    (oldViewer.parent as? ViewGroup)?.removeView(oldViewer)
+                    oldViewer.destroy()
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
+    private fun recreateTwMainWebViewAfterCrash() {
+        runOnMain {
+            val oldMain = twMainWebView
+            val parentContainer = oldMain.parent as? ViewGroup
+            val preservedLp = oldMain.layoutParams ?: FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            val freshMain = createConfiguredWebView(isMainTab = true, isTwitter = true).apply {
+                setBackgroundColor(Color.WHITE)
+            }
+            twMainWebView = freshMain
+            _twMainPageUrl.value = AppConfig.TASKS_URL
+            if (parentContainer != null) {
+                try {
+                    parentContainer.removeView(oldMain)
+                    parentContainer.addView(freshMain, preservedLp)
+                    syncActiveTabPresentation(parentContainer)
+                } catch (_: Exception) {
+                }
+            }
+            _viewerVersion.value += 1
+            freshMain.loadUrl(AppConfig.TASKS_URL)
+            mainHandler.post {
+                try {
+                    (oldMain.parent as? ViewGroup)?.removeView(oldMain)
+                    oldMain.destroy()
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
     fun loadInMainTab(url: String) {
         mainHandler.post {
             mainWebView.setBackgroundColor(Color.WHITE)
@@ -509,6 +672,7 @@ class WebViewManager(private val context: Context) {
             viewerWebView.resumeTimers()
             viewerWebView.loadUrl(url)
             _viewerPageUrl.value = url
+            _isIgViewerOpen.value = url.isNotBlank() && url != "about:blank"
         }
     }
 
@@ -517,11 +681,78 @@ class WebViewManager(private val context: Context) {
             viewerWebView.setBackgroundColor(Color.WHITE)
             viewerWebView.loadUrl("about:blank")
             _viewerPageUrl.value = "about:blank"
+            _isIgViewerOpen.value = false
+            if (activeLiveWebTab.value == 1) {
+                activeLiveWebTab.value = 0
+            }
+        }
+    }
+
+    fun loadInTwMainTab(url: String) {
+        mainHandler.post {
+            twMainWebView.setBackgroundColor(Color.WHITE)
+            twMainWebView.onResume()
+            twMainWebView.resumeTimers()
+            twMainWebView.loadUrl(url)
+        }
+    }
+
+    fun reloadTwMainTab() {
+        mainHandler.post {
+            twMainWebView.setBackgroundColor(Color.WHITE)
+            twMainWebView.onResume()
+            twMainWebView.resumeTimers()
+            twMainWebView.reload()
+        }
+    }
+
+    fun loadInTwViewerTab(url: String) {
+        mainHandler.post {
+            twViewerWebView.setBackgroundColor(Color.WHITE)
+            twViewerWebView.onResume()
+            twViewerWebView.resumeTimers()
+            twViewerWebView.loadUrl(url)
+            _twViewerPageUrl.value = url
+            _isTwViewerOpen.value = url.isNotBlank() && url != "about:blank"
+        }
+    }
+
+    fun clearTwViewerTab() {
+        mainHandler.post {
+            twViewerWebView.setBackgroundColor(Color.WHITE)
+            twViewerWebView.loadUrl("about:blank")
+            _twViewerPageUrl.value = "about:blank"
+            _isTwViewerOpen.value = false
+            if (activeLiveWebTab.value == 3) {
+                activeLiveWebTab.value = 2
+            }
+        }
+    }
+
+    fun openLoginTab(platform: String) {
+        if (platform.equals("X", ignoreCase = true) || platform.equals("TWITTER", ignoreCase = true)) {
+            loadInTwViewerTab(AppConfig.TWITTER_LOGIN_URL)
+            activeLiveWebTab.value = 3
+        } else {
+            loadInViewerTab(AppConfig.INSTAGRAM_LOGIN_URL)
+            activeLiveWebTab.value = 1
+        }
+    }
+
+    fun closeViewerTab(platform: String) {
+        if (platform.equals("X", ignoreCase = true) || platform.equals("TWITTER", ignoreCase = true)) {
+            clearTwViewerTab()
+        } else {
+            clearViewerTab()
         }
     }
 
     suspend fun getViewerCurrentUrl(): String = withContext(Dispatchers.Main) {
         viewerWebView.url ?: _viewerPageUrl.value
+    }
+
+    suspend fun getTwViewerCurrentUrl(): String = withContext(Dispatchers.Main) {
+        twViewerWebView.url ?: _twViewerPageUrl.value
     }
 
     suspend fun evaluateJs(webView: WebView, script: String): String? =
@@ -815,23 +1046,20 @@ class WebViewManager(private val context: Context) {
         }
     }
 
+    fun allWebViews(): List<WebView> = listOf(mainWebView, viewerWebView, twMainWebView, twViewerWebView)
+
     fun attachToOverlayViewport(container: FrameLayout, widthPx: Int, heightPx: Int) {
         runOnMain {
-            try {
-                (mainWebView.parent as? ViewGroup)?.removeView(mainWebView)
-            } catch (_: Exception) {
-            }
-            try {
-                (viewerWebView.parent as? ViewGroup)?.removeView(viewerWebView)
-            } catch (_: Exception) {
+            allWebViews().forEach { wv ->
+                try { (wv.parent as? ViewGroup)?.removeView(wv) } catch (_: Exception) {}
             }
             try {
                 container.removeAllViews()
-                container.addView(mainWebView, FrameLayout.LayoutParams(widthPx, heightPx))
-                container.addView(viewerWebView, FrameLayout.LayoutParams(widthPx, heightPx))
+                allWebViews().forEach { wv ->
+                    container.addView(wv, FrameLayout.LayoutParams(widthPx, heightPx))
+                }
                 syncActiveTabPresentation(container)
-                ensureSized(mainWebView, widthPx, heightPx)
-                ensureSized(viewerWebView, widthPx, heightPx)
+                allWebViews().forEach { wv -> ensureSized(wv, widthPx, heightPx) }
                 keepWebViewsAwake()
             } catch (_: Exception) {
             }
@@ -840,25 +1068,17 @@ class WebViewManager(private val context: Context) {
 
     fun detachFromOverlayViewport(expectedParent: ViewGroup? = null) {
         runOnMain {
-            try {
-                if (expectedParent == null || mainWebView.parent === expectedParent) {
-                    (mainWebView.parent as? ViewGroup)?.removeView(mainWebView)
-                    mainWebView.layoutParams = FrameLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT
-                    )
+            allWebViews().forEach { wv ->
+                try {
+                    if (expectedParent == null || wv.parent === expectedParent) {
+                        (wv.parent as? ViewGroup)?.removeView(wv)
+                        wv.layoutParams = FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT
+                        )
+                    }
+                } catch (_: Exception) {
                 }
-            } catch (_: Exception) {
-            }
-            try {
-                if (expectedParent == null || viewerWebView.parent === expectedParent) {
-                    (viewerWebView.parent as? ViewGroup)?.removeView(viewerWebView)
-                    viewerWebView.layoutParams = FrameLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT
-                    )
-                }
-            } catch (_: Exception) {
             }
             if (com.example.service.AutomationForegroundService.isServiceRunning) {
                 ensureSizedIfDetached()
@@ -872,11 +1092,10 @@ class WebViewManager(private val context: Context) {
             val dm = context.resources.displayMetrics
             val w = dm.widthPixels.coerceAtLeast(720)
             val h = dm.heightPixels.coerceAtLeast(1280)
-            if (mainWebView.width <= 0 || mainWebView.height <= 0) {
-                ensureSized(mainWebView, w, h)
-            }
-            if (viewerWebView.width <= 0 || viewerWebView.height <= 0) {
-                ensureSized(viewerWebView, w, h)
+            allWebViews().forEach { wv ->
+                if (wv.width <= 0 || wv.height <= 0) {
+                    ensureSized(wv, w, h)
+                }
             }
         }
     }
@@ -896,26 +1115,31 @@ class WebViewManager(private val context: Context) {
 
     fun syncActiveTabPresentation(container: ViewGroup? = mainWebView.parent as? ViewGroup) {
         runOnMain {
-            val activeTab = activeLiveWebTab.value
-            val activeView = if (activeTab == 0) mainWebView else viewerWebView
-            val inactiveView = if (activeTab == 0) viewerWebView else mainWebView
-
-            inactiveView.setBackgroundColor(Color.WHITE)
-            inactiveView.visibility = View.VISIBLE
-            inactiveView.alpha = 0f
-            inactiveView.translationX = 10000f
-            inactiveView.isClickable = false
-            inactiveView.isFocusable = false
-            inactiveView.isFocusableInTouchMode = false
-
-            activeView.setBackgroundColor(Color.WHITE)
-            activeView.visibility = View.VISIBLE
-            activeView.alpha = 1f
-            activeView.translationX = 0f
-            activeView.isClickable = true
-            activeView.isFocusable = true
-            activeView.isFocusableInTouchMode = true
-
+            val activeView = when (activeLiveWebTab.value) {
+                1 -> viewerWebView
+                2 -> twMainWebView
+                3 -> twViewerWebView
+                else -> mainWebView
+            }
+            allWebViews().forEach { wv ->
+                if (wv === activeView) {
+                    wv.setBackgroundColor(Color.WHITE)
+                    wv.visibility = View.VISIBLE
+                    wv.alpha = 1f
+                    wv.translationX = 0f
+                    wv.isClickable = true
+                    wv.isFocusable = true
+                    wv.isFocusableInTouchMode = true
+                } else {
+                    wv.setBackgroundColor(Color.WHITE)
+                    wv.visibility = View.VISIBLE
+                    wv.alpha = 0f
+                    wv.translationX = 10000f
+                    wv.isClickable = false
+                    wv.isFocusable = false
+                    wv.isFocusableInTouchMode = false
+                }
+            }
             if (container != null && activeView.parent === container &&
                 container.getChildAt(container.childCount - 1) !== activeView
             ) {
@@ -927,39 +1151,29 @@ class WebViewManager(private val context: Context) {
     fun keepWebViewsAwake() {
         runOnMain {
             ensureSizedIfDetached()
-            try {
-                mainWebView.visibility = View.VISIBLE
-                if (mainWebView.windowVisibility != View.VISIBLE) {
-                    mainWebView.dispatchWindowVisibilityChanged(View.VISIBLE)
+            allWebViews().forEach { wv ->
+                try {
+                    wv.visibility = View.VISIBLE
+                    if (wv.windowVisibility != View.VISIBLE) {
+                        wv.dispatchWindowVisibilityChanged(View.VISIBLE)
+                    }
+                    wv.onResume()
+                    wv.resumeTimers()
+                    val url = wv.url
+                    if (!url.isNullOrBlank() && url != "about:blank") {
+                        wv.evaluateJavascript(VISIBILITY_KEEP_ALIVE_JS, null)
+                    }
+                } catch (_: Exception) {
                 }
-                mainWebView.onResume()
-                mainWebView.resumeTimers()
-                val url = mainWebView.url
-                if (!url.isNullOrBlank() && url != "about:blank") {
-                    mainWebView.evaluateJavascript(VISIBILITY_KEEP_ALIVE_JS, null)
-                }
-            } catch (_: Exception) {
-            }
-            try {
-                viewerWebView.visibility = View.VISIBLE
-                if (viewerWebView.windowVisibility != View.VISIBLE) {
-                    viewerWebView.dispatchWindowVisibilityChanged(View.VISIBLE)
-                }
-                viewerWebView.onResume()
-                viewerWebView.resumeTimers()
-                val url = viewerWebView.url
-                if (!url.isNullOrBlank() && url != "about:blank") {
-                    viewerWebView.evaluateJavascript(VISIBILITY_KEEP_ALIVE_JS, null)
-                }
-            } catch (_: Exception) {
             }
         }
     }
 
     fun destroy() {
         runOnMain {
-            try { mainWebView.destroy() } catch (_: Exception) {}
-            try { viewerWebView.destroy() } catch (_: Exception) {}
+            allWebViews().forEach { wv ->
+                try { wv.destroy() } catch (_: Exception) {}
+            }
         }
     }
 }

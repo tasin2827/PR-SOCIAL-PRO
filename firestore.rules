@@ -51,7 +51,12 @@ service cloud.firestore {
              (!('expiresAt' in data) || data.expiresAt is timestamp || data.expiresAt is int) &&
              (!('redeemedCode' in data) || (data.redeemedCode is string && data.redeemedCode.size() <= 128)) &&
              (!('activatedByCode' in data) || (data.activatedByCode is string && data.activatedByCode.size() <= 128)) &&
-             (!('approvedRequestId' in data) || (data.approvedRequestId is string && data.approvedRequestId.size() <= 128));
+             (!('approvedRequestId' in data) || (data.approvedRequestId is string && data.approvedRequestId.size() <= 128)) &&
+             (!('referralCode' in data) || (data.referralCode is string && data.referralCode.size() <= 32)) &&
+             (!('referredBy' in data) || (data.referredBy is string && data.referredBy.size() <= 128)) &&
+             (!('walletBalanceBdt' in data) || ((data.walletBalanceBdt is int || data.walletBalanceBdt is float) && data.walletBalanceBdt >= 0)) &&
+             (!('referralEarningsBdt' in data) || ((data.referralEarningsBdt is int || data.referralEarningsBdt is float) && data.referralEarningsBdt >= 0)) &&
+             (!('totalReferrals' in data) || (data.totalReferrals is int && data.totalReferrals >= 0));
     }
 
     function isValidActivationCodeDoc(code) {
@@ -81,6 +86,7 @@ service cloud.firestore {
              (!('senderBinanceId' in data) || (data.senderBinanceId is string && data.senderBinanceId.size() >= 3 && data.senderBinanceId.size() <= 80)) &&
              data.trxId is string && data.trxId.size() >= 3 && data.trxId.size() <= 80 &&
              (!('screenshotBase64' in data) || (data.screenshotBase64 is string && data.screenshotBase64.size() <= 240000)) &&
+             (!('requestCategory' in data) || (data.requestCategory is string && data.requestCategory in ['subscription', 'wallet_deposit'])) &&
              data.status is string && data.status.size() <= 40 &&
              data.deviceId is string && data.deviceId.size() >= 1 && data.deviceId.size() <= 128 &&
              data.createdAt is timestamp && data.createdAt <= request.time &&
@@ -99,7 +105,10 @@ service cloud.firestore {
       allow create: if isOwner(userId) && isValidId(userId) &&
                        incoming().uid == request.auth.uid &&
                        incoming().keys().hasAll(['uid', 'email', 'boundDeviceId', 'activeSessionToken', 'hasUsedTrial', 'planStatus', 'createdAt', 'updatedAt']) &&
-                       incoming().keys().hasOnly(['uid', 'displayName', 'email', 'boundDeviceId', 'activeSessionToken', 'hasUsedTrial', 'planStatus', 'planType', 'activePackageName', 'planExpiresAt', 'expiresAt', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['uid', 'displayName', 'email', 'boundDeviceId', 'activeSessionToken', 'hasUsedTrial', 'planStatus', 'planType', 'activePackageName', 'planExpiresAt', 'expiresAt', 'referralCode', 'referredBy', 'walletBalanceBdt', 'referralEarningsBdt', 'totalReferrals', 'createdAt', 'updatedAt']) &&
+                       (!('walletBalanceBdt' in incoming()) || incoming().walletBalanceBdt == 0) &&
+                       (!('referralEarningsBdt' in incoming()) || incoming().referralEarningsBdt == 0) &&
+                       (!('totalReferrals' in incoming()) || incoming().totalReferrals == 0) &&
                        (
                          (incoming().hasUsedTrial == false && incoming().planStatus == 'free') ||
                          (
@@ -157,6 +166,19 @@ service cloud.firestore {
               incoming().diff(existing()).affectedKeys().hasOnly(['planStatus', 'planType', 'activePackageName', 'planExpiresAt', 'expiresAt', 'approvedRequestId', 'updatedAt']) &&
               get(/databases/$(database)/documents/payment_requests/$(incoming().approvedRequestId)).data.uid == request.auth.uid &&
               isApprovedStatus(get(/databases/$(database)/documents/payment_requests/$(incoming().approvedRequestId)).data.status)
+            ) ||
+            // Action 5: Backfill referralCode on legacy user account (once only)
+            (
+              !('referralCode' in existing()) &&
+              'referralCode' in incoming() &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['referralCode', 'updatedAt'])
+            ) ||
+            // Action 6: Atomic wallet balance deduction for Withdraw or IG ID purchase (never allows increase)
+            (
+              'walletBalanceBdt' in existing() &&
+              incoming().walletBalanceBdt >= 0 &&
+              incoming().walletBalanceBdt < existing().walletBalanceBdt &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['walletBalanceBdt', 'updatedAt'])
             )
           )
         )
@@ -166,6 +188,15 @@ service cloud.firestore {
 
       match /meta/{metaId} {
         allow read, write: if isOwner(userId) || isAdmin();
+      }
+
+      match /purchased_igs/{orderId} {
+        allow get, list: if isOwner(userId) || isAdmin();
+        allow create: if isOwner(userId) && isValidId(orderId) &&
+                         incoming().uid == request.auth.uid &&
+                         incoming().priceBdt >= 0 &&
+                         incoming().purchasedAt is timestamp && incoming().purchasedAt <= request.time;
+        allow update, delete: if isAdmin();
       }
     }
 
@@ -236,7 +267,7 @@ service cloud.firestore {
                        incoming().userId == request.auth.uid &&
                        incoming().status == 'pending' &&
                        incoming().keys().hasAll(['uid', 'userId', 'userEmail', 'packageId', 'packageName', 'amountBdt', 'durationDays', 'method', 'senderNumber', 'trxId', 'status', 'deviceId', 'createdAt', 'updatedAt']) &&
-                       incoming().keys().hasOnly(['uid', 'userId', 'userEmail', 'packageId', 'packageName', 'amountBdt', 'durationDays', 'method', 'senderNumber', 'senderBinanceId', 'trxId', 'screenshotBase64', 'status', 'deviceId', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['uid', 'userId', 'userEmail', 'packageId', 'packageName', 'amountBdt', 'durationDays', 'method', 'senderNumber', 'senderBinanceId', 'trxId', 'screenshotBase64', 'requestCategory', 'status', 'deviceId', 'createdAt', 'updatedAt']) &&
                        isValidPaymentRequest(incoming());
       allow update: if isValidId(requestId) && isAdmin() && isValidPaymentRequest(incoming());
       allow delete: if false;
@@ -258,6 +289,78 @@ service cloud.firestore {
                            incoming().diff(existing()).affectedKeys().hasOnly(['usedCount', 'active', 'isActive', 'isUsed', 'usedByUid', 'usedAt'])
                          )
                        );
+    }
+
+    match /referral_codes/{code} {
+      allow get: if isSignedIn() && isValidId(code);
+      allow list: if false;
+      allow create: if isSignedIn() && isValidId(code) &&
+                       !exists(/databases/$(database)/documents/referral_codes/$(code)) &&
+                       incoming().code == code &&
+                       incoming().uid == request.auth.uid &&
+                       incoming().createdAt is timestamp && incoming().createdAt <= request.time;
+      allow update, delete: if isAdmin();
+    }
+
+    match /referrals/{referredUid} {
+      allow get: if isSignedIn() && (isOwner(referredUid) || existing().referrerUid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().referrerUid == request.auth.uid || existing().referredUid == request.auth.uid || isAdmin());
+      allow create: if isOwner(referredUid) && isValidId(referredUid) &&
+                       incoming().referredUid == request.auth.uid &&
+                       incoming().referrerUid is string &&
+                       incoming().referrerUid != request.auth.uid &&
+                       incoming().rewardCredited == false &&
+                       incoming().createdAt is timestamp && incoming().createdAt <= request.time;
+      allow update, delete: if isAdmin();
+    }
+
+    match /wallet_deposits/{depositId} {
+      allow get: if isValidId(depositId) && isSignedIn() && (existing().uid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().uid == request.auth.uid || isAdmin());
+      allow create: if isSignedIn() && isValidId(depositId) &&
+                       incoming().uid == request.auth.uid &&
+                       incoming().status == 'pending' &&
+                       (incoming().amountBdt is int || incoming().amountBdt is float) && incoming().amountBdt >= 20 &&
+                       incoming().method in ['nagad', 'bkash', 'binance'] &&
+                       incoming().trxId is string && incoming().trxId.size() >= 3 && incoming().trxId.size() <= 80 &&
+                       (!('screenshotBase64' in incoming()) || (incoming().screenshotBase64 is string && incoming().screenshotBase64.size() <= 240000)) &&
+                       incoming().createdAt is timestamp && incoming().createdAt <= request.time;
+      allow update: if isValidId(depositId) && isAdmin();
+      allow delete: if false;
+    }
+
+    match /withdrawal_requests/{reqId} {
+      allow get: if isValidId(reqId) && isSignedIn() && (existing().uid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().uid == request.auth.uid || isAdmin());
+      allow create: if isSignedIn() && isValidId(reqId) &&
+                       incoming().uid == request.auth.uid &&
+                       incoming().status == 'pending' &&
+                       (incoming().amountBdt is int || incoming().amountBdt is float) && incoming().amountBdt > 0 &&
+                       incoming().method in ['nagad', 'bkash', 'binance'] &&
+                       incoming().receiverAccount is string && incoming().receiverAccount.size() >= 3 && incoming().receiverAccount.size() <= 100 &&
+                       incoming().createdAt is timestamp && incoming().createdAt <= request.time;
+      allow update: if isValidId(reqId) && isAdmin();
+      allow delete: if false;
+    }
+
+    match /ig_shop_categories/{catId} {
+      allow get, list: if isSignedIn();
+      allow create, update, delete: if isAdmin();
+    }
+
+    match /ig_stock/{stockId} {
+      allow get: if isSignedIn() && (existing().status == 'available' || existing().soldToUid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().status == 'available' || existing().soldToUid == request.auth.uid || isAdmin());
+      allow create, delete: if isAdmin();
+      allow update: if isSignedIn() && isValidId(stockId) && (
+        isAdmin() || (
+          existing().status == 'available' &&
+          incoming().status == 'sold' &&
+          incoming().soldToUid == request.auth.uid &&
+          incoming().soldAt is timestamp && incoming().soldAt <= request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'soldToUid', 'soldAt'])
+        )
+      );
     }
   }
 }

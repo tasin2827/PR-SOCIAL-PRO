@@ -219,7 +219,17 @@ object PrSocialJsScripts {
                 if (rRect.top < 110 || rRect.height < 32 || rRect.height > 320 || rRect.width < 140) continue;
                 var rTxt = (rEl.innerText || '').replace(/\s+/g, ' ').trim();
                 var rTxtL = rTxt.toLowerCase();
-                if (rTxtL.indexOf('follow on instagram') !== -1 &&
+                var isNonFollowIg = rTxtL.indexOf('comment') !== -1 ||
+                    rTxtL.indexOf('like on instagram') !== -1 ||
+                    rTxtL.indexOf('like ') === 0 ||
+                    rTxtL.indexOf('reel') !== -1 ||
+                    rTxtL.indexOf('story') !== -1 ||
+                    rTxtL.indexOf('share') !== -1 ||
+                    rTxtL.indexOf('repost') !== -1 ||
+                    rTxtL.indexOf('higher pay') !== -1 ||
+                    rTxtL.indexOf('level a opens') !== -1;
+                if (!isNonFollowIg &&
+                    rTxtL.indexOf('follow on instagram') !== -1 &&
                     (rTxt.indexOf('$0.') !== -1 || rTxtL.indexOf('left') !== -1 || rTxt.indexOf('@') !== -1) &&
                     rTxt.length < 260) {
                     hasVisibleIgRowsBelow = true;
@@ -902,7 +912,16 @@ object PrSocialJsScripts {
                 if (rr.top < 110 || rr.height < 32 || rr.height > 320 || rr.width < 140) continue;
                 var rt = (row.innerText || '').replace(/\s+/g, ' ').trim();
                 var rtl = rt.toLowerCase();
-                if (rtl.indexOf('follow on instagram') !== -1 &&
+                var isBadIg = rtl.indexOf('comment') !== -1 ||
+                    rtl.indexOf('like on instagram') !== -1 ||
+                    rtl.indexOf('reel') !== -1 ||
+                    rtl.indexOf('story') !== -1 ||
+                    rtl.indexOf('share') !== -1 ||
+                    rtl.indexOf('repost') !== -1 ||
+                    rtl.indexOf('higher pay') !== -1 ||
+                    rtl.indexOf('level a opens') !== -1;
+                if (!isBadIg &&
+                    rtl.indexOf('follow on instagram') !== -1 &&
                     (rt.indexOf('$') !== -1 || rtl.indexOf('left') !== -1 || rt.indexOf('@') !== -1) &&
                     rt.length < 300) {
                     return true;
@@ -1101,6 +1120,18 @@ object PrSocialJsScripts {
                 var txt = (el.innerText || '').replace(/\s+/g, ' ').trim();
                 var txtL = txt.toLowerCase();
                 if (/tasks?\s*[•·]\s*@/.test(txtL) || txtL.indexOf('top reward') !== -1 || txtL.indexOf('task in progress') !== -1 || txtL.indexOf('all networks') !== -1) continue;
+                var isNonFollowTask = txtL.indexOf('comment') !== -1 ||
+                    txtL.indexOf('custom comment') !== -1 ||
+                    txtL.indexOf('like on instagram') !== -1 ||
+                    txtL.indexOf('like a ') !== -1 ||
+                    txtL.indexOf('reel') !== -1 ||
+                    txtL.indexOf('story') !== -1 ||
+                    txtL.indexOf('share') !== -1 ||
+                    txtL.indexOf('repost') !== -1 ||
+                    txtL.indexOf('save post') !== -1 ||
+                    txtL.indexOf('higher pay') !== -1 ||
+                    txtL.indexOf('level a opens') !== -1;
+                if (isNonFollowTask) continue;
                 if (txtL.indexOf('follow on instagram') !== -1 && (txt.indexOf('$') !== -1 || txtL.indexOf('left') !== -1 || txt.indexOf('@') !== -1) && txt.length < 300) {
                     var occ = txtL.split('follow on instagram').length - 1;
                     if (occ > 1) continue;

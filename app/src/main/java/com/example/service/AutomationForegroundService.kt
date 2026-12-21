@@ -34,7 +34,10 @@ import androidx.core.content.ContextCompat
 import com.example.MainActivity
 import com.example.R
 import com.example.alarm.CaptchaAlarmManager
+import com.example.automation.AutomationPreferences
+import com.example.automation.ExecutionMode
 import com.example.automation.PrSocialEngine
+import com.example.automation.PrSocialTwitterEngine
 import com.example.automation.WebViewManager
 import com.example.config.FirebaseBootstrap
 import com.example.proxy.ProxyManager
@@ -82,6 +85,8 @@ class AutomationForegroundService : Service() {
     lateinit var alarmManager: CaptchaAlarmManager
         private set
     lateinit var engine: PrSocialEngine
+        private set
+    lateinit var twitterEngine: PrSocialTwitterEngine
         private set
 
     private var wakeLock: PowerManager.WakeLock? = null
@@ -148,6 +153,7 @@ class AutomationForegroundService : Service() {
         proxyManager = ProxyManager(this)
         alarmManager = CaptchaAlarmManager(this)
         engine = PrSocialEngine(this, webViewManager, alarmManager, serviceScope)
+        twitterEngine = PrSocialTwitterEngine(this, webViewManager, alarmManager, serviceScope)
 
         val firebaseAuth = safeFirebaseAuth()
         firebaseAuth?.addAuthStateListener(authStateListener)
@@ -234,14 +240,30 @@ class AutomationForegroundService : Service() {
                 return@launch
             }
             startHourCountdownUntil(isNonStop = isNonStop, endAtMs = endAtMs)
+            val mode = AutomationPreferences.getInstance(this@AutomationForegroundService).settings.value.executionMode
             launch(Dispatchers.Main) {
-                engine.start()
+                when (mode) {
+                    ExecutionMode.INSTAGRAM_ONLY -> {
+                        twitterEngine.stopEngine("IG-only mode active")
+                        engine.start()
+                    }
+                    ExecutionMode.TWITTER_ONLY -> {
+                        engine.stopEngine("X-only mode active")
+                        twitterEngine.start()
+                    }
+                    ExecutionMode.BOTH_PARALLEL -> {
+                        engine.start()
+                        twitterEngine.start()
+                    }
+                }
                 if (!isAppInForeground || !isScreenInteractive()) {
                     attachFullViewport1PxOverlayHost()
                 }
             }
         }
     }
+
+    fun isAnyEngineRunning(): Boolean = engine.isRunning() || twitterEngine.isRunning()
 
     fun setAppForegroundState(inForeground: Boolean) {
         if (Looper.myLooper() != Looper.getMainLooper()) {
@@ -252,7 +274,7 @@ class AutomationForegroundService : Service() {
         val screenOn = isScreenInteractive()
         if (inForeground && screenOn) {
             removeOverlayHost()
-        } else if (engine.isRunning() || isServiceRunning) {
+        } else if (isAnyEngineRunning() || isServiceRunning) {
             acquireWakeLocks()
             startSilentMediaKeepAlive()
             attachFullViewport1PxOverlayHost()
@@ -264,6 +286,7 @@ class AutomationForegroundService : Service() {
         countdownJob?.cancel()
         stopSilentMediaKeepAlive()
         engine.stopEngine(reason)
+        twitterEngine.stopEngine(reason)
         removeOverlayHost()
         releaseWakeLocks()
         isServiceRunning = false
@@ -271,16 +294,25 @@ class AutomationForegroundService : Service() {
         stopSelf()
     }
 
+    private fun buildCombinedStatusLine(): String {
+        val mode = AutomationPreferences.getInstance(this).settings.value.executionMode
+        return when (mode) {
+            ExecutionMode.INSTAGRAM_ONLY -> engine.state.value.stepText
+            ExecutionMode.TWITTER_ONLY -> twitterEngine.state.value.stepText
+            ExecutionMode.BOTH_PARALLEL -> "IG + X running in parallel"
+        }
+    }
+
     private fun startHourCountdownUntil(isNonStop: Boolean, endAtMs: Long) {
         countdownJob?.cancel()
         if (isNonStop) {
             engine.updateCountdownState(0L, isNonStop = true)
-            updateNotification("Running 24/7 Non-Stop • ${engine.state.value.stepText}")
+            updateNotification("Running 24/7 Non-Stop • ${buildCombinedStatusLine()}")
             countdownJob = serviceScope.launch {
                 while (true) {
                     delay(5_000L)
                     if (!isServiceRunning) break
-                    updateNotification("Running 24/7 Non-Stop • ${engine.state.value.stepText}")
+                    updateNotification("Running 24/7 Non-Stop • ${buildCombinedStatusLine()}")
                 }
             }
             return
@@ -290,8 +322,7 @@ class AutomationForegroundService : Service() {
             while (true) {
                 val left = (endAtMs - System.currentTimeMillis()).coerceAtLeast(0L)
                 engine.updateCountdownState(left, isNonStop = false)
-                val status = engine.state.value
-                updateNotification("${formatDuration(left)} left • ${status.stepText}")
+                updateNotification("${formatDuration(left)} left • ${buildCombinedStatusLine()}")
                 if (left <= 0L) {
                     launch(Dispatchers.Main) {
                         stopAutomationAndService("Selected run timer completed")
@@ -334,7 +365,7 @@ class AutomationForegroundService : Service() {
             override fun onReceive(context: Context?, intent: Intent?) {
                 when (intent?.action) {
                     Intent.ACTION_SCREEN_OFF -> {
-                        if (engine.isRunning() || isServiceRunning) {
+                        if (isAnyEngineRunning() || isServiceRunning) {
                             acquireWakeLocks()
                             mainHandler.post {
                                 attachFullViewport1PxOverlayHost()
@@ -345,7 +376,7 @@ class AutomationForegroundService : Service() {
                     Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> {
                         if (isAppInForeground && isScreenInteractive()) {
                             mainHandler.post { removeOverlayHost() }
-                        } else if (engine.isRunning() || isServiceRunning) {
+                        } else if (isAnyEngineRunning() || isServiceRunning) {
                             acquireWakeLocks()
                             mainHandler.post {
                                 attachFullViewport1PxOverlayHost()
@@ -449,7 +480,7 @@ class AutomationForegroundService : Service() {
             verifiedStatus = status
             verifiedExpiresAtMs = expMs
 
-            if (!engine.isRunning() && !isServiceRunning) return@addSnapshotListener
+            if (!isAnyEngineRunning() && !isServiceRunning) return@addSnapshotListener
 
             val isAdminRevoked = status in setOf("none", "revoked", "free") && expMs <= 0L
             val currentServerNow = trueServerNowMs()
@@ -467,7 +498,7 @@ class AutomationForegroundService : Service() {
         expiryCheckJob = serviceScope.launch {
             while (true) {
                 delay(30_000L)
-                if (!engine.isRunning()) continue
+                if (!isAnyEngineRunning()) continue
                 if (!hasVerifiedServerTime) {
                     syncVerifiedServerOffset(uid)
                 }
@@ -582,16 +613,14 @@ class AutomationForegroundService : Service() {
         timerKeepAliveJob = serviceScope.launch(Dispatchers.Main) {
             while (true) {
                 try {
-                    if (engine.isRunning() || isServiceRunning) {
+                    if (isAnyEngineRunning() || isServiceRunning) {
                         acquireWakeLocks()
                         startSilentMediaKeepAlive()
                         if (!isAppInForeground || !isScreenInteractive()) {
                             val vp = overlayViewport
                             if (overlayRoot == null || vp == null) {
                                 attachFullViewport1PxOverlayHost()
-                            } else if (webViewManager.mainWebView.parent !== vp ||
-                                webViewManager.viewerWebView.parent !== vp
-                            ) {
+                            } else if (webViewManager.allWebViews().any { it.parent !== vp }) {
                                 webViewManager.attachToOverlayViewport(vp, overlayScreenW, overlayScreenH)
                             }
                         }

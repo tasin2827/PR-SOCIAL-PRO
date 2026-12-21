@@ -5,6 +5,7 @@ object AppConfig {
     const val TARGET_URL = "https://pr.social/?ref=c5c6d50d"
     const val TASKS_URL = "https://pr.social/tasks"
     const val INSTAGRAM_LOGIN_URL = "https://www.instagram.com/accounts/login/"
+    const val TWITTER_LOGIN_URL = "https://x.com/i/flow/login"
     const val TELEGRAM_TRIAL_URL = "https://t.me/autoearn25"
     const val TELEGRAM_GROUP_URL = "https://t.me/autoearn25"
     const val DEVELOPER_WHATSAPP_URL = "https://wa.me/8801586121973"
@@ -16,6 +17,10 @@ object AppConfig {
     const val BINANCE_PAY_ID = "919132377"
 
     const val BDT_PER_USD = 125.0
+    const val DEFAULT_MIN_DEPOSIT_BDT = 20.0
+    const val DEFAULT_MIN_WITHDRAW_BDT = 50.0
+    const val DEFAULT_REFERRAL_REWARD_BDT = 15.0
+    const val DEFAULT_REFERRAL_COMMISSION_PERCENT = 20.0
     const val TRIAL_DURATION_MS = 4L * 60L * 60L * 1000L
     const val TRIAL_MIN_RETURN_MS = 1000L
     const val MAX_SCREENSHOT_BYTES = 145 * 1024

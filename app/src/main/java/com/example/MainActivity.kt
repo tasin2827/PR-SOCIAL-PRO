@@ -49,7 +49,11 @@ import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
+import android.app.Application
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AccountBalanceWallet
 import androidx.compose.material.icons.filled.BarChart
 import androidx.compose.material.icons.filled.Dashboard
 import androidx.compose.material.icons.filled.Lock
@@ -120,6 +124,8 @@ import com.example.ui.screens.AutomationScreen
 import com.example.ui.screens.DailyStatsScreen
 import com.example.ui.screens.DashboardScreen
 import com.example.ui.screens.ProxySettingsScreen
+import com.example.ui.screens.WalletScreen
+import com.example.wallet.WalletViewModel
 import com.example.ui.theme.ButtonBlueGlow
 import com.example.ui.theme.ButtonBlueLight
 import com.example.ui.theme.CrimsonError
@@ -318,7 +324,7 @@ private fun PRSocialAppRoot(
             val check = authRepo.verifyActiveDeviceLock()
             if (check.isFailure) {
                 deviceGateError = check.exceptionOrNull()?.localizedMessage
-                if (AutomationForegroundService.isServiceRunning || service?.engine?.isRunning() == true) {
+                if (AutomationForegroundService.isServiceRunning || service?.isAnyEngineRunning() == true) {
                     onStopAutomation(deviceGateError ?: "Session invalidated")
                 }
             } else {
@@ -347,7 +353,7 @@ private fun PRSocialAppRoot(
 
     // Immediately stop foreground engine if real-time listener detects Admin Ban
     LaunchedEffect(effectiveBlocked, service) {
-        if (effectiveBlocked && (AutomationForegroundService.isServiceRunning || service?.engine?.isRunning() == true)) {
+        if (effectiveBlocked && (AutomationForegroundService.isServiceRunning || service?.isAnyEngineRunning() == true)) {
             onStopAutomation("Account blocked by Admin")
         }
     }
@@ -476,6 +482,21 @@ private fun MainAuthenticatedShell(
 ) {
     val context = LocalContext.current
     val subViewModel: SubscriptionViewModel = viewModel(key = uid)
+    val walletViewModel: WalletViewModel = viewModel(
+        key = "wallet_$uid",
+        factory = remember(uid, email, context.applicationContext) {
+            object : ViewModelProvider.Factory {
+                @Suppress("UNCHECKED_CAST")
+                override fun <T : ViewModel> create(modelClass: Class<T>): T {
+                    return WalletViewModel(
+                        application = context.applicationContext as Application,
+                        uid = uid,
+                        userEmail = email
+                    ) as T
+                }
+            }
+        }
+    )
     val subState by subViewModel.state.collectAsStateWithLifecycle()
     val isSyncBusy by subViewModel.isBusy.collectAsStateWithLifecycle()
     val statsRepo = remember { StatsRepository.getInstance(context.applicationContext) }
@@ -548,7 +569,7 @@ private fun MainAuthenticatedShell(
 
     // Keep 24/7 engine alive in background if user presses Back while running
     BackHandler {
-        if (AutomationForegroundService.isServiceRunning || service?.engine?.isRunning() == true) {
+        if (AutomationForegroundService.isServiceRunning || service?.isAnyEngineRunning() == true) {
             onMoveToBack()
         } else if (selectedTab != 0) {
             selectedTab = 0
@@ -564,7 +585,8 @@ private fun MainAuthenticatedShell(
             if (subState.isPlanActive) Icons.Filled.PlayCircle else Icons.Filled.Lock,
             "nav_automation"
         ),
-        Triple("Daily Stats", Icons.Filled.BarChart, "nav_stats"),
+        Triple("Wallet", Icons.Filled.AccountBalanceWallet, "nav_wallet"),
+        Triple("Stats", Icons.Filled.BarChart, "nav_stats"),
         Triple("Settings", Icons.Filled.Settings, "nav_settings")
     )
 
@@ -884,8 +906,9 @@ private fun MainAuthenticatedShell(
                         onStopRequested = { onStopAutomation("Stopped by user") },
                         onRequirePlan = { selectedTab = 0 }
                     )
-                    2 -> DailyStatsScreen(statsRepo = statsRepo)
-                    3 -> ProxySettingsScreen(
+                    2 -> WalletScreen(walletViewModel = walletViewModel)
+                    3 -> DailyStatsScreen(statsRepo = statsRepo)
+                    4 -> ProxySettingsScreen(
                         service = service,
                         statsRepo = statsRepo,
                         onSignOut = onSignOut
@@ -927,27 +950,17 @@ private fun HiddenBackgroundWebViewHost(
         },
         update = { container ->
             if (service.overlayActive.value) return@AndroidView
-            val main = webViewManager.mainWebView
-            val viewer = webViewManager.viewerWebView
-            if (main.parent !== container) {
-                (main.parent as? ViewGroup)?.removeView(main)
-                container.addView(
-                    main,
-                    FrameLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT
+            webViewManager.allWebViews().forEach { wv ->
+                if (wv.parent !== container) {
+                    (wv.parent as? ViewGroup)?.removeView(wv)
+                    container.addView(
+                        wv,
+                        FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT
+                        )
                     )
-                )
-            }
-            if (viewer.parent !== container) {
-                (viewer.parent as? ViewGroup)?.removeView(viewer)
-                container.addView(
-                    viewer,
-                    FrameLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT
-                    )
-                )
+                }
             }
             webViewManager.syncActiveTabPresentation(container)
             @Suppress("UNUSED_EXPRESSION")

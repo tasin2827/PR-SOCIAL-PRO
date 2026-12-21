@@ -52,11 +52,33 @@ enum class AutomationSpeed(
     }
 }
 
+enum class ExecutionMode(
+    val id: String,
+    val label: String,
+    val shortLabel: String
+) {
+    INSTAGRAM_ONLY("INSTAGRAM_ONLY", "Instagram Only", "IG"),
+    TWITTER_ONLY("TWITTER_ONLY", "Twitter (X) Only", "X"),
+    BOTH_PARALLEL("BOTH_PARALLEL", "Both (Parallel)", "IG + X");
+
+    val runsInstagram: Boolean
+        get() = this == INSTAGRAM_ONLY || this == BOTH_PARALLEL
+
+    val runsTwitter: Boolean
+        get() = this == TWITTER_ONLY || this == BOTH_PARALLEL
+
+    companion object {
+        fun fromId(raw: String?): ExecutionMode =
+            entries.firstOrNull { it.id == raw } ?: INSTAGRAM_ONLY
+    }
+}
+
 data class HumanTouchUiSettings(
     val humanTouchEnabled: Boolean = true,
     val hourlyFollowLimit: Int = 30, // -1 = Unlimited
     val smartIgCooldownEnabled: Boolean = true,
     val speed: AutomationSpeed = AutomationSpeed.FAST,
+    val executionMode: ExecutionMode = ExecutionMode.INSTAGRAM_ONLY,
     val recentFollowsLastHour: Int = 0
 )
 
@@ -77,6 +99,7 @@ class AutomationPreferences private constructor(context: Context) {
         private const val KEY_HOURLY_LIMIT = "hourly_follow_limit"
         private const val KEY_SMART_IG_COOLDOWN = "smart_ig_cooldown_enabled"
         private const val KEY_SPEED = "automation_speed"
+        private const val KEY_EXECUTION_MODE = "execution_mode"
         private const val KEY_FOLLOW_TIMESTAMPS = "follow_timestamps_ms"
         private const val ONE_HOUR_MS = 3_600_000L
 
@@ -107,6 +130,7 @@ class AutomationPreferences private constructor(context: Context) {
             hourlyFollowLimit = prefs.getInt(KEY_HOURLY_LIMIT, 30),
             smartIgCooldownEnabled = prefs.getBoolean(KEY_SMART_IG_COOLDOWN, true),
             speed = AutomationSpeed.fromId(prefs.getString(KEY_SPEED, AutomationSpeed.FAST.id)),
+            executionMode = ExecutionMode.fromId(prefs.getString(KEY_EXECUTION_MODE, ExecutionMode.INSTAGRAM_ONLY.id)),
             recentFollowsLastHour = followTimestamps.size
         )
     }
@@ -128,6 +152,11 @@ class AutomationPreferences private constructor(context: Context) {
 
     fun setSpeed(speed: AutomationSpeed) {
         prefs.edit().putString(KEY_SPEED, speed.id).apply()
+        refreshState()
+    }
+
+    fun setExecutionMode(mode: ExecutionMode) {
+        prefs.edit().putString(KEY_EXECUTION_MODE, mode.id).apply()
         refreshState()
     }
 
@@ -195,6 +224,7 @@ class AutomationPreferences private constructor(context: Context) {
             hourlyFollowLimit = prefs.getInt(KEY_HOURLY_LIMIT, 30),
             smartIgCooldownEnabled = prefs.getBoolean(KEY_SMART_IG_COOLDOWN, true),
             speed = AutomationSpeed.fromId(prefs.getString(KEY_SPEED, AutomationSpeed.FAST.id)),
+            executionMode = ExecutionMode.fromId(prefs.getString(KEY_EXECUTION_MODE, ExecutionMode.INSTAGRAM_ONLY.id)),
             recentFollowsLastHour = count
         )
     }

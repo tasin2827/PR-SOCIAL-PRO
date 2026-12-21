@@ -51,11 +51,17 @@ class AuthViewModel @JvmOverloads constructor(
         }
     }
 
-    fun signUp(name: String, email: String, password: String, confirmPassword: String) {
+    fun signUp(
+        name: String,
+        email: String,
+        password: String,
+        confirmPassword: String,
+        referralCode: String = ""
+    ) {
         if (_uiState.value.isLoading) return
         _uiState.value = _uiState.value.copy(isLoading = true, errorMessage = null, infoMessage = null)
         viewModelScope.launch {
-            val result = repository.signUp(name, email, password, confirmPassword)
+            val result = repository.signUp(name, email, password, confirmPassword, referralCode)
             _uiState.value = if (result.isSuccess) {
                 _uiState.value.copy(isLoading = false, errorMessage = null)
             } else {

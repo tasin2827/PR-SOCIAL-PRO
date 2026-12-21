@@ -21,15 +21,20 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Dashboard
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.FullscreenExit
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Login
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -40,13 +45,20 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.automation.AutomationPreferences
 import com.example.automation.EngineStatus
+import com.example.automation.ExecutionMode
 import com.example.automation.WebViewManager
 import com.example.config.AppConfig
 import com.example.service.AutomationForegroundService
@@ -57,10 +69,14 @@ import com.example.ui.components.ObsidianCard
 import com.example.ui.components.PrBrandBadge
 import com.example.ui.components.PulsingStatusDot
 import com.example.ui.components.ShimmerGradientButton
+import com.example.ui.components.TwitterXLogoBadge
 import com.example.ui.theme.AmberWarning
+import com.example.ui.theme.ButtonBlueGlow
+import com.example.ui.theme.ButtonBlueLight
 import com.example.ui.theme.CrimsonError
 import com.example.ui.theme.EmeraldActive
 import com.example.ui.theme.ObsidianBackground
+import com.example.ui.theme.ObsidianCardElevated
 import com.example.ui.theme.ObsidianCardSolid
 import com.example.ui.theme.SunsetBorderBrush
 import com.example.ui.theme.SunsetGold
@@ -114,7 +130,7 @@ fun AutomationScreen(
                         )
                     }
                     Text(
-                        text = "🔒 Plan Required",
+                        text = "Plan Required",
                         style = MaterialTheme.typography.headlineSmall,
                         textAlign = TextAlign.Center
                     )
@@ -150,18 +166,24 @@ fun AutomationScreen(
     }
 
     val engineState by service.engine.state.collectAsStateWithLifecycle()
+    val twState by service.twitterEngine.state.collectAsStateWithLifecycle()
+    val prefsState by remember { AutomationPreferences.getInstance(service.applicationContext) }.settings.collectAsStateWithLifecycle()
     val isAlarmRinging by service.alarmManager.isRinging.collectAsStateWithLifecycle()
     val activeTab by service.webViewManager.activeLiveWebTab.collectAsStateWithLifecycle()
+    val isIgViewerOpen by service.webViewManager.isIgViewerOpen.collectAsStateWithLifecycle()
+    val isTwViewerOpen by service.webViewManager.isTwViewerOpen.collectAsStateWithLifecycle()
     val viewerVersion by service.webViewManager.viewerVersion.collectAsStateWithLifecycle()
     val overlayActive by service.overlayActive.collectAsStateWithLifecycle()
 
     var isFullscreen by remember { mutableStateOf(false) }
+    var showLoginMenu by remember { mutableStateOf(false) }
 
     BackHandler(enabled = isFullscreen) {
         isFullscreen = false
     }
 
-    val isRunningOrPaused = engineState.status != EngineStatus.IDLE
+    val isRunningOrPaused = engineState.status != EngineStatus.IDLE || twState.status != EngineStatus.IDLE
+    val mode = prefsState.executionMode
 
     Column(
         modifier = Modifier
@@ -171,7 +193,6 @@ fun AutomationScreen(
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         if (!isFullscreen) {
-            // Compact Status Pill (controls live on Dashboard)
             ObsidianCard(
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                 animateSize = false
@@ -185,28 +206,39 @@ fun AutomationScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier.weight(1f)
                     ) {
-                        val dotColor = when (engineState.status) {
+                        val combinedStatus = when {
+                            engineState.status == EngineStatus.PAUSED_CAPTCHA || twState.status == EngineStatus.PAUSED_CAPTCHA -> EngineStatus.PAUSED_CAPTCHA
+                            engineState.status == EngineStatus.PAUSED_LOGIN || twState.status == EngineStatus.PAUSED_LOGIN -> EngineStatus.PAUSED_LOGIN
+                            engineState.status == EngineStatus.RUNNING || twState.status == EngineStatus.RUNNING -> EngineStatus.RUNNING
+                            else -> EngineStatus.IDLE
+                        }
+                        val dotColor = when (combinedStatus) {
                             EngineStatus.RUNNING -> EmeraldActive
                             EngineStatus.PAUSED_LOGIN, EngineStatus.PAUSED_CAPTCHA -> CrimsonError
                             EngineStatus.IDLE -> AmberWarning
                         }
                         PulsingStatusDot(
                             color = dotColor,
-                            active = engineState.status == EngineStatus.RUNNING
+                            active = combinedStatus == EngineStatus.RUNNING
                         )
                         Spacer(Modifier.width(8.dp))
                         PrBrandBadge(size = 20.dp)
                         Spacer(Modifier.width(8.dp))
                         Column {
                             Text(
-                                text = engineState.status.label,
+                                text = "${mode.shortLabel} • ${combinedStatus.label}",
                                 style = MaterialTheme.typography.labelLarge.copy(color = TextPrimary),
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
+                            val liveStep = when (mode) {
+                                ExecutionMode.TWITTER_ONLY -> twState.stepText
+                                ExecutionMode.INSTAGRAM_ONLY -> engineState.stepText
+                                ExecutionMode.BOTH_PARALLEL -> "IG: ${engineState.stepText} | X: ${twState.stepText}"
+                            }
                             Text(
-                                text = engineState.stepText,
-                                style = MaterialTheme.typography.bodyMedium.copy(color = TextSecondary),
+                                text = liveStep,
+                                style = MaterialTheme.typography.bodySmall.copy(color = TextSecondary),
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
@@ -237,66 +269,130 @@ fun AutomationScreen(
             }
         }
 
-        // Live Web Controls Bar (Tab 1: PR Social | Tab 2: Instagram | Home | Reload | Fullscreen)
+        // Dynamic Browser-Like Tab Strip (NO permanent static Instagram/X viewer tab!)
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            ShimmerGradientButton(
-                text = if (activeTab == 0) "• PR Social" else "PR Social",
-                leadingBadge = { PrBrandBadge(size = 16.dp) },
-                onClick = { service.webViewManager.activeLiveWebTab.value = 0 },
-                modifier = Modifier.weight(1f),
-                minHeight = 42.dp,
-                testTag = "live_web_tab_1"
-            )
-            ShimmerGradientButton(
-                text = if (activeTab == 1) "• Instagram" else "Instagram",
-                leadingBadge = { InstagramLogoBadge(size = 16.dp) },
-                onClick = {
-                    val prevTab = service.webViewManager.activeLiveWebTab.value
-                    service.webViewManager.activeLiveWebTab.value = 1
-                    val currentUrl = service.webViewManager.viewerWebView.url
-                    val isBlank = currentUrl.isNullOrBlank() || currentUrl == "about:blank"
-                    if (isBlank || (prevTab != 1 && !service.engine.isRunning())) {
-                        service.webViewManager.loadInViewerTab(AppConfig.INSTAGRAM_LOGIN_URL)
-                    }
-                },
-                modifier = Modifier.weight(1f),
-                minHeight = 42.dp,
-                testTag = "live_web_tab_2"
-            )
+            if (mode.runsInstagram || !mode.runsTwitter) {
+                DynamicBrowserTabPill(
+                    label = if (mode == ExecutionMode.BOTH_PARALLEL) "PR (IG)" else "PR Social",
+                    selected = activeTab == 0,
+                    closable = false,
+                    badge = { PrBrandBadge(size = 16.dp) },
+                    onSelect = { service.webViewManager.activeLiveWebTab.value = 0 },
+                    onClose = {},
+                    testTag = "live_web_tab_ig_main"
+                )
+            }
+            if (isIgViewerOpen) {
+                DynamicBrowserTabPill(
+                    label = "Instagram",
+                    selected = activeTab == 1,
+                    closable = true,
+                    badge = { InstagramLogoBadge(size = 16.dp) },
+                    onSelect = { service.webViewManager.activeLiveWebTab.value = 1 },
+                    onClose = { service.webViewManager.closeViewerTab("IG") },
+                    testTag = "live_web_tab_ig_viewer"
+                )
+            }
+            if (mode.runsTwitter) {
+                DynamicBrowserTabPill(
+                    label = "PR (X)",
+                    selected = activeTab == 2,
+                    closable = false,
+                    badge = { PrBrandBadge(size = 16.dp) },
+                    onSelect = { service.webViewManager.activeLiveWebTab.value = 2 },
+                    onClose = {},
+                    testTag = "live_web_tab_x_main"
+                )
+            }
+            if (isTwViewerOpen) {
+                DynamicBrowserTabPill(
+                    label = "X",
+                    selected = activeTab == 3,
+                    closable = true,
+                    badge = { TwitterXLogoBadge(size = 16.dp) },
+                    onSelect = { service.webViewManager.activeLiveWebTab.value = 3 },
+                    onClose = { service.webViewManager.closeViewerTab("X") },
+                    testTag = "live_web_tab_x_viewer"
+                )
+            }
+
+            // Compact Login Helper Menu (opens IG or X login dynamically only when tapped)
+            Box {
+                ShimmerGradientButton(
+                    text = "IG / X Login",
+                    icon = Icons.Filled.Login,
+                    onClick = { showLoginMenu = true },
+                    minHeight = 40.dp,
+                    testTag = "live_web_login_helper"
+                )
+                DropdownMenu(
+                    expanded = showLoginMenu,
+                    onDismissRequest = { showLoginMenu = false },
+                    containerColor = ObsidianCardElevated
+                ) {
+                    DropdownMenuItem(
+                        text = { Text("Instagram Login", color = TextPrimary) },
+                        leadingIcon = { InstagramLogoBadge(size = 18.dp) },
+                        onClick = {
+                            showLoginMenu = false
+                            service.webViewManager.openLoginTab("IG")
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Twitter (X) Login", color = TextPrimary) },
+                        leadingIcon = { TwitterXLogoBadge(size = 18.dp) },
+                        onClick = {
+                            showLoginMenu = false
+                            service.webViewManager.openLoginTab("X")
+                        }
+                    )
+                }
+            }
+
             ShimmerGradientButton(
                 text = "",
                 icon = Icons.Filled.Home,
                 onClick = {
-                    if (activeTab == 0) service.webViewManager.loadInMainTab(AppConfig.TARGET_URL)
-                    else service.webViewManager.loadInViewerTab(AppConfig.INSTAGRAM_LOGIN_URL)
+                    when (activeTab) {
+                        1 -> service.webViewManager.loadInViewerTab(AppConfig.INSTAGRAM_LOGIN_URL)
+                        2 -> service.webViewManager.loadInTwMainTab(AppConfig.TASKS_URL)
+                        3 -> service.webViewManager.loadInTwViewerTab(AppConfig.TWITTER_LOGIN_URL)
+                        else -> service.webViewManager.loadInMainTab(AppConfig.TARGET_URL)
+                    }
                 },
-                minHeight = 42.dp,
+                minHeight = 40.dp,
                 testTag = "live_web_home"
             )
             ShimmerGradientButton(
                 text = "",
                 icon = Icons.Filled.Refresh,
                 onClick = {
-                    if (activeTab == 0) service.webViewManager.mainWebView.reload()
-                    else service.webViewManager.viewerWebView.reload()
+                    when (activeTab) {
+                        1 -> service.webViewManager.viewerWebView.reload()
+                        2 -> service.webViewManager.twMainWebView.reload()
+                        3 -> service.webViewManager.twViewerWebView.reload()
+                        else -> service.webViewManager.mainWebView.reload()
+                    }
                 },
-                minHeight = 42.dp,
+                minHeight = 40.dp,
                 testTag = "live_web_reload"
             )
             ShimmerGradientButton(
                 text = "",
                 icon = if (isFullscreen) Icons.Filled.FullscreenExit else Icons.Filled.Fullscreen,
                 onClick = { isFullscreen = !isFullscreen },
-                minHeight = 42.dp,
+                minHeight = 40.dp,
                 testTag = "live_web_fullscreen"
             )
         }
 
-        // Strictly isolated Zero-Blink PersistentWebViewHost
+        // Strictly isolated Zero-Blink PersistentWebViewHost (all 4 WebViews)
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -315,6 +411,7 @@ fun AutomationScreen(
     }
 
     if (isAlarmRinging) {
+        val alertText = if (twState.status == EngineStatus.PAUSED_CAPTCHA) twState.stepText else engineState.stepText
         AlertDialog(
             onDismissRequest = {},
             containerColor = ObsidianCardSolid,
@@ -322,25 +419,75 @@ fun AutomationScreen(
             title = { Text("Action Required / Captcha Alert", color = TextPrimary) },
             text = {
                 Text(
-                    engineState.stepText,
+                    alertText,
                     style = MaterialTheme.typography.bodyMedium.copy(color = TextPrimary)
                 )
             },
             confirmButton = {
                 ShimmerGradientButton(
                     text = "Stop Alarm & Resume",
-                    onClick = { service.engine.resumeAfterUserAction() }
+                    onClick = {
+                        service.engine.resumeAfterUserAction()
+                        service.twitterEngine.resumeAfterUserAction()
+                    }
                 )
             }
         )
     }
 }
 
-/**
- * Isolated Zero-Blink WebView Host.
- * Receives ONLY activeTab & viewerVersion so 1-second timer updates NEVER trigger recomposition.
- * Uses alpha + bringChildToFront (NEVER View.GONE or removeAllViews).
- */
+@Composable
+private fun DynamicBrowserTabPill(
+    label: String,
+    selected: Boolean,
+    closable: Boolean,
+    badge: @Composable () -> Unit,
+    onSelect: () -> Unit,
+    onClose: () -> Unit,
+    testTag: String
+) {
+    val shape = RoundedCornerShape(10.dp)
+    Row(
+        modifier = Modifier
+            .clip(shape)
+            .background(if (selected) ButtonBlueLight.copy(alpha = 0.24f) else ObsidianCardSolid)
+            .border(
+                width = if (selected) 1.5.dp else 1.dp,
+                color = if (selected) ButtonBlueGlow else ButtonBlueLight.copy(alpha = 0.30f),
+                shape = shape
+            )
+            .clickable(onClick = onSelect)
+            .padding(start = 10.dp, end = if (closable) 2.dp else 10.dp)
+            .height(40.dp)
+            .testTag(testTag),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        badge()
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelLarge.copy(
+                color = if (selected) Color.White else TextSecondary,
+                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+            ),
+            maxLines = 1
+        )
+        if (closable) {
+            IconButton(
+                onClick = onClose,
+                modifier = Modifier.size(32.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Close,
+                    contentDescription = "Close $label tab",
+                    tint = TextSecondary,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+        }
+    }
+}
+
 @Composable
 fun PersistentWebViewHost(
     webViewManager: WebViewManager,
@@ -353,81 +500,41 @@ fun PersistentWebViewHost(
         modifier = modifier,
         factory = { ctx ->
             FrameLayout(ctx).apply {
-                val main = webViewManager.mainWebView
-                val viewer = webViewManager.viewerWebView
-                (main.parent as? ViewGroup)?.removeView(main)
-                (viewer.parent as? ViewGroup)?.removeView(viewer)
-                addView(
-                    main,
-                    FrameLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT
+                webViewManager.allWebViews().forEach { wv ->
+                    (wv.parent as? ViewGroup)?.removeView(wv)
+                    addView(
+                        wv,
+                        FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT
+                        )
                     )
-                )
-                addView(
-                    viewer,
-                    FrameLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT
-                    )
-                )
+                }
             }
         },
         update = { container ->
-            val main = webViewManager.mainWebView
-            val viewer = webViewManager.viewerWebView
-
-            // Re-attach viewer only if onCreateWindow replaced it (viewerVersion bumped)
-            if (viewer.parent !== container) {
-                (viewer.parent as? ViewGroup)?.removeView(viewer)
-                // Remove stale previous viewer views while keeping mainWebView untouched
-                for (i in container.childCount - 1 downTo 0) {
-                    val child = container.getChildAt(i)
-                    if (child !== main) container.removeViewAt(i)
+            val expected = webViewManager.allWebViews()
+            expected.forEach { wv ->
+                if (wv.parent !== container) {
+                    (wv.parent as? ViewGroup)?.removeView(wv)
+                    container.addView(
+                        wv,
+                        FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT
+                        )
+                    )
                 }
-                container.addView(
-                    viewer,
-                    FrameLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT
-                    )
-                )
             }
-            if (main.parent !== container) {
-                (main.parent as? ViewGroup)?.removeView(main)
-                container.addView(
-                    main,
-                    FrameLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT
-                    )
-                )
+            for (i in container.childCount - 1 downTo 0) {
+                val child = container.getChildAt(i)
+                if (expected.none { it === child }) {
+                    container.removeViewAt(i)
+                }
             }
-
-            val activeView = if (activeTab == 0) main else viewer
-            val inactiveView = if (activeTab == 0) viewer else main
-
-            inactiveView.alpha = 0f
-            inactiveView.translationX = 10000f
-            inactiveView.isClickable = false
-            inactiveView.isFocusable = false
-            inactiveView.isFocusableInTouchMode = false
-
-            activeView.visibility = View.VISIBLE
-            activeView.alpha = 1f
-            activeView.translationX = 0f
-            activeView.isClickable = true
-            activeView.isFocusable = true
-            activeView.isFocusableInTouchMode = true
-
-            val prevTab = container.tag as? Int
-            if (prevTab != activeTab || container.getChildAt(container.childCount - 1) !== activeView) {
-                container.bringChildToFront(activeView)
-                container.tag = activeTab
-                activeView.requestFocus()
-            }
-
-            // Read viewerVersion and overlayActive so Compose re-attaches cleanly after backgrounding
+            webViewManager.syncActiveTabPresentation(container)
+            @Suppress("UNUSED_EXPRESSION")
+            activeTab
             @Suppress("UNUSED_EXPRESSION")
             viewerVersion
             @Suppress("UNUSED_EXPRESSION")

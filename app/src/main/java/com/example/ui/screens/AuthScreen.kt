@@ -38,6 +38,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CardGiftcard
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Email
 import androidx.compose.material.icons.filled.Lock
@@ -129,6 +130,7 @@ fun AuthScreen(
     var email by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var confirmPassword by remember { mutableStateOf("") }
+    var referralCode by remember { mutableStateOf("") }
     var showPassword by remember { mutableStateOf(false) }
     var showConfirmPassword by remember { mutableStateOf(false) }
     var showForgotDialog by remember { mutableStateOf(false) }
@@ -424,6 +426,19 @@ fun AuthScreen(
                                 .fillMaxWidth()
                                 .testTag("auth_confirm_password_input")
                         )
+                        Spacer(Modifier.height(12.dp))
+                        OutlinedTextField(
+                            value = referralCode,
+                            onValueChange = { referralCode = it.uppercase().take(20); viewModel.clearMessages() },
+                            label = { Text("Referral Code (Optional)") },
+                            leadingIcon = { Icon(Icons.Filled.CardGiftcard, contentDescription = null, tint = SunsetOrange) },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii),
+                            singleLine = true,
+                            colors = fieldColors,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("auth_referral_code_input")
+                        )
                     }
                 }
 
@@ -453,7 +468,7 @@ fun AuthScreen(
                     text = if (isSignUpMode) "Create Account" else "Login",
                     onClick = {
                         if (isSignUpMode) {
-                            viewModel.signUp(name, email, password, confirmPassword)
+                            viewModel.signUp(name, email, password, confirmPassword, referralCode)
                         } else {
                             viewModel.login(email, password)
                         }
