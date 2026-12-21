@@ -43,6 +43,11 @@ class PrSocialEngine(
     private val alarmManager: CaptchaAlarmManager,
     private val scope: CoroutineScope
 ) {
+    companion object {
+        private val STRICT_FOLLOW_REGEX = Regex("""\bfollow on instagram\b""", RegexOption.IGNORE_CASE)
+        private val FORBIDDEN_TASK_REGEX = Regex("""\b(comment|custom comment|like|коммент|лайк)\b""", RegexOption.IGNORE_CASE)
+    }
+
     private val statsRepo = StatsRepository.getInstance(context)
     private val prefsRepo = AutomationPreferences.getInstance(context)
     private val diagPrefs = context.getSharedPreferences("pr_social_engine_diag", Context.MODE_PRIVATE)
@@ -357,14 +362,17 @@ class PrSocialEngine(
                             continue
                         }
                         val recheck = inspectMain()
-                        if (mainInfo.isEndOfList || (recheck != null && (recheck.isEndOfList || recheck.headerTaskCount > 0))) {
+                        val onlyNonFollowOnPage = mainInfo.skippedNonFollowCount > 0 || (recheck?.skippedNonFollowCount ?: 0) > 0
+                        if (!onlyNonFollowOnPage && (mainInfo.isEndOfList || (recheck != null && recheck.isEndOfList))) {
                             performFullTaskListReload("End of list reached -> refreshing pr.social/tasks...")
                             continue
                         }
-                        updateStep("No Instagram tasks available — waiting 45s to reload...")
-                        statsRepo.appendLog("0 Instagram tasks left; reloading in 45s")
-                        delay(AppConfig.EMPTY_TASK_RELOAD_DELAY_MS)
-                        performFullTaskListReload("Reloading pr.social/tasks...")
+                        val waitMsg = if (onlyNonFollowOnPage) {
+                            "Only Comment/Like tasks on page — waiting 45s to reload..."
+                        } else {
+                            "No Instagram Follow tasks available — waiting 45s to reload..."
+                        }
+                        waitEmptyListReloadDelay(waitMsg, onlyNonFollowOnPage)
                         continue
                     }
                 }
@@ -397,6 +405,11 @@ class PrSocialEngine(
                         performFullTaskListReload("All page tasks skipped -> refreshing pr.social/tasks...")
                         continue
                     }
+                    val skippedBad = scrollJson?.optInt("skippedNonFollowRows", 0) ?: 0
+                    if (skippedBad > 0 || mainInfo.skippedNonFollowCount > 0) {
+                        waitEmptyListReloadDelay("Only Comment/Like tasks on page — waiting 45s to reload...", true)
+                        continue
+                    }
                     delay(400L)
                     continue
                 }
@@ -420,7 +433,15 @@ class PrSocialEngine(
                 val elH = measureJson.optDouble("height", 0.0).toFloat()
                 val innerW = measureJson.optDouble("innerWidth", 0.0).toFloat()
                 val innerH = measureJson.optDouble("innerHeight", 0.0).toFloat()
-                val rowText = measureJson.optString("text", "Follow on Instagram")
+                val rowText = measureJson.optString("text", "")
+                if (!STRICT_FOLLOW_REGEX.containsMatchIn(rowText) ||
+                    FORBIDDEN_TASK_REGEX.containsMatchIn(rowText) ||
+                    rowText.contains("comment", ignoreCase = true) ||
+                    rowText.contains("like", ignoreCase = true)
+                ) {
+                    statsRepo.appendLog("[PR SKIP] Blocked non-Follow task row: $rowText")
+                    continue
+                }
 
                 val foundMsg = "[PR] Found task: $rowText at (${cx.toInt()}, ${cy.toInt()})"
                 Log.d("PrSocialEngine", foundMsg)
@@ -502,6 +523,28 @@ class PrSocialEngine(
             if (current.modalState == "another_in_progress") {
                 takenNextAttempts = 0
                 handleAnotherTaskInProgressModal()
+                return
+            }
+            if (current.isForbiddenTask && (current.modalState == "start_ready" || current.modalState == "in_progress")) {
+                takenNextAttempts = 0
+                if (current.modalUsername.isNotBlank()) {
+                    markUsernameSkipped(current.modalUsername)
+                }
+                updateStep("Skipping non-Follow (Comment/Like) task...")
+                statsRepo.appendLog("[PR SKIP] Ignored non-Follow (Comment/Like) task modal (${current.modalUsername.ifBlank { "task" }})")
+                tapElementViaJsCoords(
+                    webViewManager.mainWebView,
+                    PrSocialJsScripts.FIND_MODAL_CLOSE_COORDS
+                )
+                delay(postClickDelayMs())
+                val afterClose = inspectMain()
+                if (afterClose != null && afterClose.modalState != "none") {
+                    webViewManager.evaluateJs(
+                        webViewManager.mainWebView,
+                        PrSocialJsScripts.CLICK_MODAL_CLOSE_FALLBACK
+                    )
+                    delay(postClickDelayMs())
+                }
                 return
             }
             if (current.modalState == "all_taken") {
@@ -640,6 +683,19 @@ class PrSocialEngine(
 
     // STATE 4 & STATE 5: Follow on Tab 2 -> Return to Tab 1 -> Check my follow -> Next task
     private suspend fun handleInProgressTask(info: MainPageInfo, fromContinueBanner: Boolean = false) {
+        if (info.isForbiddenTask) {
+            if (info.modalUsername.isNotBlank()) {
+                markUsernameSkipped(info.modalUsername)
+            }
+            updateStep("Closing non-Follow (Comment/Like) task...")
+            statsRepo.appendLog("[PR SKIP] Refused in-progress non-Follow (Comment/Like) task (${info.modalUsername.ifBlank { "task" }})")
+            tapElementViaJsCoords(
+                webViewManager.mainWebView,
+                PrSocialJsScripts.FIND_MODAL_CLOSE_COORDS
+            )
+            delay(postClickDelayMs())
+            return
+        }
         takenNextAttempts = 0
         val handle = info.modalUsername.ifBlank { "Instagram user" }
         _state.value = _state.value.copy(currentTargetHandle = handle)
@@ -1390,6 +1446,22 @@ class PrSocialEngine(
         return true
     }
 
+    private suspend fun waitEmptyListReloadDelay(statusMessage: String, onlyNonFollow: Boolean) {
+        val totalSec = (AppConfig.EMPTY_TASK_RELOAD_DELAY_MS / 1000L).toInt().coerceAtLeast(1)
+        statsRepo.appendLog(
+            if (onlyNonFollow) "0 valid Follow tasks (only Comment/Like tasks found); reloading in ${totalSec}s"
+            else "0 Instagram Follow tasks left; reloading in ${totalSec}s"
+        )
+        for (remSec in totalSec downTo 1) {
+            if (!scope.isActive || _state.value.status != EngineStatus.RUNNING || !isEngineActiveFlag) return
+            lastActivityMs = System.currentTimeMillis()
+            updateStep("$statusMessage (${remSec}s)")
+            delay(1000L)
+        }
+        if (!scope.isActive || _state.value.status != EngineStatus.RUNNING || !isEngineActiveFlag) return
+        performFullTaskListReload("Reloading pr.social/tasks...")
+    }
+
     private suspend fun performFullTaskListReload(reason: String) {
         skippedUsernames.clear()
         wrongCategoryIndices.clear()
@@ -1469,8 +1541,10 @@ class PrSocialEngine(
                 isInstagramSelected = j.optBoolean("isInstagramSelected"),
                 headerTaskCount = j.optInt("headerTaskCount", 0),
                 taskCount = j.optInt("taskCount", 0),
+                skippedNonFollowCount = j.optInt("skippedNonFollowCount", 0),
                 isEndOfList = j.optBoolean("isEndOfList", false),
                 modalState = j.optString("modalState", "none"),
+                isForbiddenTask = j.optBoolean("isForbiddenTask", false),
                 modalReward = j.optString("modalReward"),
                 modalUsername = j.optString("modalUsername"),
                 modalIgUrl = j.optString("modalIgUrl")
@@ -1605,8 +1679,10 @@ class PrSocialEngine(
         val isInstagramSelected: Boolean,
         val headerTaskCount: Int,
         val taskCount: Int,
+        val skippedNonFollowCount: Int,
         val isEndOfList: Boolean,
         val modalState: String,
+        val isForbiddenTask: Boolean,
         val modalReward: String,
         val modalUsername: String,
         val modalIgUrl: String

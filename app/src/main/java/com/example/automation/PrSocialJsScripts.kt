@@ -2,6 +2,128 @@ package com.example.automation
 
 object PrSocialJsScripts {
 
+    private const val IG_TASK_FILTER_HELPER_JS = """
+        var STRICT_FOLLOW_WHITELIST_RE = /\bfollow on instagram\b/i;
+        var STRICT_FORBIDDEN_TASK_RE = /\b(comment|custom comment|like|коммент|лайк)\b/i;
+        var FORBIDDEN_ICON_ATTR_RE = /(comment|message-circle|message-square|chat|speech|bubble|heart|thumb|like)/i;
+
+        function isForbiddenTaskText(rawText) {
+            if (!rawText) return false;
+            var txtL = rawText.toLowerCase();
+            if (STRICT_FORBIDDEN_TASK_RE.test(txtL)) return true;
+            return txtL.indexOf('comment') !== -1 ||
+                txtL.indexOf('custom comment') !== -1 ||
+                txtL.indexOf('like') !== -1 ||
+                txtL.indexOf('коммент') !== -1 ||
+                txtL.indexOf('лайк') !== -1 ||
+                txtL.indexOf('reel') !== -1 ||
+                txtL.indexOf('story') !== -1 ||
+                txtL.indexOf('share') !== -1 ||
+                txtL.indexOf('repost') !== -1 ||
+                txtL.indexOf('save post') !== -1 ||
+                txtL.indexOf('higher pay') !== -1 ||
+                txtL.indexOf('level a opens') !== -1;
+        }
+
+        function isForbiddenModalText(rawText) {
+            if (!rawText) return false;
+            var txtL = rawText.toLowerCase();
+            if (STRICT_FORBIDDEN_TASK_RE.test(txtL)) return true;
+            return txtL.indexOf('comment on instagram') !== -1 ||
+                txtL.indexOf('like on instagram') !== -1 ||
+                txtL.indexOf('custom comment') !== -1 ||
+                txtL.indexOf('leave a comment') !== -1 ||
+                txtL.indexOf('write a comment') !== -1 ||
+                txtL.indexOf('add a comment') !== -1 ||
+                txtL.indexOf('post a comment') !== -1 ||
+                txtL.indexOf('like the post') !== -1 ||
+                txtL.indexOf('like this post') !== -1 ||
+                txtL.indexOf('like a post') !== -1;
+        }
+
+        function hasForbiddenTaskIconBadge(el) {
+            if (!el || !el.querySelectorAll) return false;
+            var icons = el.querySelectorAll('svg, img, i, span[data-lucide], span[data-icon]');
+            for (var ic = 0; ic < icons.length; ic++) {
+                var nd = icons[ic];
+                var meta = (
+                    (nd.getAttribute('data-lucide') || '') + ' ' +
+                    (nd.getAttribute('data-icon') || '') + ' ' +
+                    (nd.getAttribute('aria-label') || '') + ' ' +
+                    (nd.getAttribute('title') || '') + ' ' +
+                    (nd.getAttribute('alt') || '') + ' ' +
+                    (nd.getAttribute('src') || '') + ' ' +
+                    ((nd.className && typeof nd.className === 'string') ? nd.className : (nd.className && nd.className.baseVal ? nd.className.baseVal : ''))
+                ).toLowerCase();
+                if (FORBIDDEN_ICON_ATTR_RE.test(meta)) return true;
+                if ((nd.tagName || '').toLowerCase() === 'svg') {
+                    var ir = nd.getBoundingClientRect();
+                    if (ir.width > 30 || ir.height > 30) continue; // Ignore main IG camera logo
+                    if (nd.querySelector('linearGradient, radialGradient')) continue;
+                    var hasCircle = !!nd.querySelector('circle');
+                    var hasLine = !!nd.querySelector('line');
+                    var hasRect = !!nd.querySelector('rect');
+                    if (hasCircle && hasLine) continue; // Legitimate user+ follower badge
+                    if (!hasCircle && !hasLine && !hasRect) {
+                        var paths = nd.querySelectorAll('path');
+                        for (var pi = 0; pi < paths.length; pi++) {
+                            var pd = (paths[pi].getAttribute('d') || '').toLowerCase();
+                            // Classic Lucide/Material heart & comment bubble path signatures
+                            if (pd.indexOf('m19 14') !== -1 ||
+                                pd.indexOf('m20.84') !== -1 ||
+                                pd.indexOf('m12 21.35') !== -1 ||
+                                pd.indexOf('m21 15a2') !== -1 ||
+                                pd.indexOf('m21 11.5') !== -1 ||
+                                pd.indexOf('m7.9 20') !== -1 ||
+                                pd.indexOf('m2.992 16.342') !== -1 ||
+                                pd.indexOf('m2 9.5a5.5') !== -1) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            return false;
+        }
+
+        function isStrictInstagramFollowRow(el, normalizedText) {
+            if (!el || !normalizedText) return false;
+            if (normalizedText.length >= 300) return false;
+            var txtL = normalizedText.toLowerCase();
+            if (/tasks?\s*[•·]\s*@/.test(txtL) ||
+                txtL.indexOf('top reward') !== -1 ||
+                txtL.indexOf('task in progress') !== -1 ||
+                txtL.indexOf('all networks') !== -1) {
+                return false;
+            }
+            if (!STRICT_FOLLOW_WHITELIST_RE.test(normalizedText)) return false;
+            if (isForbiddenTaskText(txtL)) return false;
+            if (txtL.split('follow on instagram').length - 1 !== 1) return false;
+            if (normalizedText.indexOf('$') === -1 && txtL.indexOf('left') === -1 && normalizedText.indexOf('@') === -1) return false;
+            if (hasForbiddenTaskIconBadge(el)) return false;
+            return true;
+        }
+
+        function isForbiddenInstagramTaskRow(el, normalizedText) {
+            if (!el || !normalizedText) return false;
+            if (normalizedText.length >= 300) return false;
+            var txtL = normalizedText.toLowerCase();
+            if (/tasks?\s*[•·]\s*@/.test(txtL) ||
+                txtL.indexOf('top reward') !== -1 ||
+                txtL.indexOf('task in progress') !== -1 ||
+                txtL.indexOf('all networks') !== -1 ||
+                txtL.indexOf('higher pay') !== -1 ||
+                txtL.indexOf('level a opens') !== -1) {
+                return false;
+            }
+            var hasMeta = normalizedText.indexOf('$') !== -1 || txtL.indexOf('left') !== -1 || normalizedText.indexOf('@') !== -1;
+            if (!hasMeta) return false;
+            var isIgRow = txtL.indexOf('instagram') !== -1;
+            return (isIgRow && (isForbiddenTaskText(txtL) || hasForbiddenTaskIconBadge(el))) ||
+                (txtL.indexOf('follow on instagram') !== -1 && (isForbiddenTaskText(txtL) || hasForbiddenTaskIconBadge(el)));
+        }
+    """
+
     private const val VISIBILITY_HELPER_JS = """
         function isElVisible(el) {
             if (!el) return false;
@@ -114,6 +236,7 @@ object PrSocialJsScripts {
     val INSPECT_MAIN_PAGE = """
         (function() {
             $VISIBILITY_HELPER_JS
+            $IG_TASK_FILTER_HELPER_JS
             $FIND_CONTINUE_BUTTON_HELPER_JS
             $CATEGORY_STRIP_HELPER_JS
             var url = window.location.href || '';
@@ -218,20 +341,7 @@ object PrSocialJsScripts {
                 var rRect = rEl.getBoundingClientRect();
                 if (rRect.top < 110 || rRect.height < 32 || rRect.height > 320 || rRect.width < 140) continue;
                 var rTxt = (rEl.innerText || '').replace(/\s+/g, ' ').trim();
-                var rTxtL = rTxt.toLowerCase();
-                var isNonFollowIg = rTxtL.indexOf('comment') !== -1 ||
-                    rTxtL.indexOf('like on instagram') !== -1 ||
-                    rTxtL.indexOf('like ') === 0 ||
-                    rTxtL.indexOf('reel') !== -1 ||
-                    rTxtL.indexOf('story') !== -1 ||
-                    rTxtL.indexOf('share') !== -1 ||
-                    rTxtL.indexOf('repost') !== -1 ||
-                    rTxtL.indexOf('higher pay') !== -1 ||
-                    rTxtL.indexOf('level a opens') !== -1;
-                if (!isNonFollowIg &&
-                    rTxtL.indexOf('follow on instagram') !== -1 &&
-                    (rTxt.indexOf('$0.') !== -1 || rTxtL.indexOf('left') !== -1 || rTxt.indexOf('@') !== -1) &&
-                    rTxt.length < 260) {
+                if (isStrictInstagramFollowRow(rEl, rTxt)) {
                     hasVisibleIgRowsBelow = true;
                     break;
                 }
@@ -395,9 +505,11 @@ object PrSocialJsScripts {
                 }
             }
 
-            // Count ALL visible task rows regardless of viewport scroll position (NEVER exclude rect.top >= innerHeight)
+            // Count ONLY strict Follow on Instagram tasks (never Comment/Like tasks or forbidden icon badges)
             var taskCount = 0;
+            var skippedNonFollowCount = 0;
             var seenTops = [];
+            var seenBadTops = [];
             var allEls = document.querySelectorAll('div, a, button, li, article');
             for (var j = 0; j < allEls.length; j++) {
                 var row = allEls[j];
@@ -408,9 +520,7 @@ object PrSocialJsScripts {
                 var rr = row.getBoundingClientRect();
                 if (rr.width < 140 || rr.height < 32 || rr.height > 320) continue;
                 var txt = (row.innerText || '').replace(/\s+/g, ' ').trim();
-                var txtL = txt.toLowerCase();
-                if (/tasks?\s*[•·]\s*@/.test(txtL) || txtL.indexOf('top reward') !== -1 || txtL.indexOf('task in progress') !== -1 || txtL.indexOf('all networks') !== -1) continue;
-                if (txtL.indexOf('follow on instagram') !== -1 && (txt.indexOf('$') !== -1 || txtL.indexOf('left') !== -1 || txt.indexOf('@') !== -1) && txt.length < 300) {
+                if (isStrictInstagramFollowRow(row, txt)) {
                     var dup = false;
                     for (var s = 0; s < seenTops.length; s++) {
                         if (Math.abs(seenTops[s] - rr.top) < 12) { dup = true; break; }
@@ -418,6 +528,15 @@ object PrSocialJsScripts {
                     if (!dup) {
                         seenTops.push(rr.top);
                         taskCount++;
+                    }
+                } else if (isForbiddenInstagramTaskRow(row, txt)) {
+                    var badDup = false;
+                    for (var bs = 0; bs < seenBadTops.length; bs++) {
+                        if (Math.abs(seenBadTops[bs] - rr.top) < 12) { badDup = true; break; }
+                    }
+                    if (!badDup) {
+                        seenBadTops.push(rr.top);
+                        skippedNonFollowCount++;
                     }
                 }
             }
@@ -450,6 +569,9 @@ object PrSocialJsScripts {
 
             var hasTaskInProgressBanner = (isOnTasks && modalState === 'none') ? !!findContinueButton(false) : false;
 
+            var isForbiddenTask = (modalState === 'start_ready' || modalState === 'in_progress') &&
+                (!STRICT_FOLLOW_WHITELIST_RE.test(modalText) || isForbiddenModalText(modalText));
+
             return JSON.stringify({
                 url: url,
                 isLogin: isLogin,
@@ -463,8 +585,10 @@ object PrSocialJsScripts {
                 isInstagramSelected: isInstagramSelected,
                 headerTaskCount: headerTaskCount,
                 taskCount: taskCount,
+                skippedNonFollowCount: skippedNonFollowCount,
                 isEndOfList: isEndOfList,
                 modalState: modalState,
+                isForbiddenTask: isForbiddenTask,
                 modalReward: modalReward,
                 modalUsername: modalUsername,
                 modalIgUrl: modalIgUrl
@@ -912,8 +1036,11 @@ object PrSocialJsScripts {
                 if (rr.top < 110 || rr.height < 32 || rr.height > 320 || rr.width < 140) continue;
                 var rt = (row.innerText || '').replace(/\s+/g, ' ').trim();
                 var rtl = rt.toLowerCase();
-                var isBadIg = rtl.indexOf('comment') !== -1 ||
-                    rtl.indexOf('like on instagram') !== -1 ||
+                var isBadIg = /\b(comment|custom comment|like|коммент|лайк)\b/i.test(rtl) ||
+                    rtl.indexOf('comment') !== -1 ||
+                    rtl.indexOf('like') !== -1 ||
+                    rtl.indexOf('коммент') !== -1 ||
+                    rtl.indexOf('лайк') !== -1 ||
                     rtl.indexOf('reel') !== -1 ||
                     rtl.indexOf('story') !== -1 ||
                     rtl.indexOf('share') !== -1 ||
@@ -921,7 +1048,7 @@ object PrSocialJsScripts {
                     rtl.indexOf('higher pay') !== -1 ||
                     rtl.indexOf('level a opens') !== -1;
                 if (!isBadIg &&
-                    rtl.indexOf('follow on instagram') !== -1 &&
+                    /\bfollow on instagram\b/i.test(rt) &&
                     (rt.indexOf('$') !== -1 || rtl.indexOf('left') !== -1 || rt.indexOf('@') !== -1) &&
                     rt.length < 300) {
                     return true;
@@ -1057,6 +1184,7 @@ object PrSocialJsScripts {
                 var pt = (par.innerText || '').replace(/\s+/g, ' ').trim();
                 var ptl = pt.toLowerCase();
                 if (pt.length > 300 ||
+                    isForbiddenTaskText(ptl) ||
                     ptl.indexOf('top reward') !== -1 ||
                     ptl.indexOf('task in progress') !== -1 ||
                     ptl.indexOf('all networks') !== -1 ||
@@ -1065,6 +1193,7 @@ object PrSocialJsScripts {
                 }
                 var occurrences = ptl.split('follow on instagram').length - 1;
                 if (occurrences !== 1) break;
+                if (hasForbiddenTaskIconBadge(par)) break;
                 var pTag = (par.tagName || '').toLowerCase();
                 var pRole = (par.getAttribute && (par.getAttribute('role') || '').toLowerCase()) || '';
                 var isSemantic = (pTag === 'button' || pTag === 'a' || pRole === 'button');
@@ -1096,7 +1225,9 @@ object PrSocialJsScripts {
             var bestTop = 99999999;
             var bestArea = 99999999;
             var totalFollowRows = 0;
+            var skippedNonFollowRows = 0;
             var skippedSeenTops = [];
+            var badSeenTops = [];
             for (var i = 0; i < nodes.length; i++) {
                 var el = nodes[i];
                 if (!isElVisible(el)) continue;
@@ -1119,48 +1250,43 @@ object PrSocialJsScripts {
                 if (r.width < 140 || r.height < 32 || r.height > 320) continue;
                 var txt = (el.innerText || '').replace(/\s+/g, ' ').trim();
                 var txtL = txt.toLowerCase();
-                if (/tasks?\s*[•·]\s*@/.test(txtL) || txtL.indexOf('top reward') !== -1 || txtL.indexOf('task in progress') !== -1 || txtL.indexOf('all networks') !== -1) continue;
-                var isNonFollowTask = txtL.indexOf('comment') !== -1 ||
-                    txtL.indexOf('custom comment') !== -1 ||
-                    txtL.indexOf('like on instagram') !== -1 ||
-                    txtL.indexOf('like a ') !== -1 ||
-                    txtL.indexOf('reel') !== -1 ||
-                    txtL.indexOf('story') !== -1 ||
-                    txtL.indexOf('share') !== -1 ||
-                    txtL.indexOf('repost') !== -1 ||
-                    txtL.indexOf('save post') !== -1 ||
-                    txtL.indexOf('higher pay') !== -1 ||
-                    txtL.indexOf('level a opens') !== -1;
-                if (isNonFollowTask) continue;
-                if (txtL.indexOf('follow on instagram') !== -1 && (txt.indexOf('$') !== -1 || txtL.indexOf('left') !== -1 || txt.indexOf('@') !== -1) && txt.length < 300) {
-                    var occ = txtL.split('follow on instagram').length - 1;
-                    if (occ > 1) continue;
-                    var isDupTop = false;
-                    for (var st = 0; st < skippedSeenTops.length; st++) {
-                        if (Math.abs(skippedSeenTops[st] - r.top) < 12) { isDupTop = true; break; }
+                if (isForbiddenInstagramTaskRow(el, txt)) {
+                    var dupBad = false;
+                    for (var bt = 0; bt < badSeenTops.length; bt++) {
+                        if (Math.abs(badSeenTops[bt] - r.top) < 12) { dupBad = true; break; }
                     }
-                    if (!isDupTop) {
-                        skippedSeenTops.push(r.top);
-                        totalFollowRows++;
+                    if (!dupBad) {
+                        badSeenTops.push(r.top);
+                        skippedNonFollowRows++;
                     }
-                    var rowHandles = txtL.match(/@[a-z0-9._]{2,40}/g) || [];
-                    var isRowSkipped = false;
-                    for (var rh = 0; rh < rowHandles.length; rh++) {
-                        if (skipMap[rowHandles[rh]]) {
-                            isRowSkipped = true;
-                            break;
-                        }
-                    }
-                    if (isRowSkipped) continue;
-                    var area = r.width * r.height;
-                    if (r.top < bestTop - 15 || (Math.abs(r.top - bestTop) <= 15 && area < bestArea)) {
-                        bestTop = r.top;
-                        bestArea = area;
-                        best = el;
+                    continue;
+                }
+                if (!isStrictInstagramFollowRow(el, txt)) continue;
+                var isDupTop = false;
+                for (var st = 0; st < skippedSeenTops.length; st++) {
+                    if (Math.abs(skippedSeenTops[st] - r.top) < 12) { isDupTop = true; break; }
+                }
+                if (!isDupTop) {
+                    skippedSeenTops.push(r.top);
+                    totalFollowRows++;
+                }
+                var rowHandles = txtL.match(/@[a-z0-9._]{2,40}/g) || [];
+                var isRowSkipped = false;
+                for (var rh = 0; rh < rowHandles.length; rh++) {
+                    if (skipMap[rowHandles[rh]]) {
+                        isRowSkipped = true;
+                        break;
                     }
                 }
+                if (isRowSkipped) continue;
+                var area = r.width * r.height;
+                if (r.top < bestTop - 15 || (Math.abs(r.top - bestTop) <= 15 && area < bestArea)) {
+                    bestTop = r.top;
+                    bestArea = area;
+                    best = el;
+                }
             }
-            return { best: resolveClickableTaskRow(best), totalFollowRows: totalFollowRows };
+            return { best: resolveClickableTaskRow(best), totalFollowRows: totalFollowRows, skippedNonFollowRows: skippedNonFollowRows };
         }
     """
 
@@ -1168,6 +1294,7 @@ object PrSocialJsScripts {
     fun scrollToFirstFollowTaskScript(skippedUsernamesJson: String = "[]"): String = """
         (function() {
             $VISIBILITY_HELPER_JS
+            $IG_TASK_FILTER_HELPER_JS
             $FOLLOW_TASK_MATCHER_JS
             var prev = document.querySelectorAll('[data-pr-target-row="1"]');
             for (var p = 0; p < prev.length; p++) {
@@ -1181,6 +1308,7 @@ object PrSocialJsScripts {
                     found: false,
                     allSkipped: res.totalFollowRows > 0,
                     totalFollowRows: res.totalFollowRows,
+                    skippedNonFollowRows: res.skippedNonFollowRows,
                     text: ''
                 });
             }
@@ -1191,6 +1319,7 @@ object PrSocialJsScripts {
                 found: true,
                 allSkipped: false,
                 totalFollowRows: res.totalFollowRows,
+                skippedNonFollowRows: res.skippedNonFollowRows,
                 text: txt.slice(0, 80)
             });
         })();
@@ -1200,16 +1329,20 @@ object PrSocialJsScripts {
     val MEASURE_FIRST_FOLLOW_TASK = """
         (function() {
             $VISIBILITY_HELPER_JS
+            $IG_TASK_FILTER_HELPER_JS
             $FOLLOW_TASK_MATCHER_JS
             var row = document.querySelector('[data-pr-target-row="1"]') || findBestFollowRow([]).best;
             if (!row) {
+                return JSON.stringify({ found: false, x: 0, y: 0, width: 0, height: 0, innerWidth: window.innerWidth, innerHeight: window.innerHeight, text: '' });
+            }
+            var txt = (row.innerText || '').replace(/\s+/g, ' ').trim();
+            if (!isStrictInstagramFollowRow(row, txt)) {
                 return JSON.stringify({ found: false, x: 0, y: 0, width: 0, height: 0, innerWidth: window.innerWidth, innerHeight: window.innerHeight, text: '' });
             }
             var r = row.getBoundingClientRect();
             var safeTop = Math.max(r.top, 60);
             var safeBottom = Math.min(r.bottom, window.innerHeight - 76);
             var tapY = (safeBottom > safeTop + 10) ? ((safeTop + safeBottom) / 2) : (r.top + r.height / 2);
-            var txt = (row.innerText || '').replace(/\s+/g, ' ').trim();
             return JSON.stringify({
                 found: r.width > 0 && r.height > 0,
                 x: r.left + r.width / 2,
@@ -1226,9 +1359,14 @@ object PrSocialJsScripts {
     val CLICK_FIRST_FOLLOW_TASK_FALLBACK = """
         (function() {
             $VISIBILITY_HELPER_JS
+            $IG_TASK_FILTER_HELPER_JS
             $FOLLOW_TASK_MATCHER_JS
             var row = document.querySelector('[data-pr-target-row="1"]') || findBestFollowRow([]).best;
             if (row) {
+                var txt = (row.innerText || '').replace(/\s+/g, ' ').trim();
+                if (!isStrictInstagramFollowRow(row, txt)) {
+                    return 'blocked_non_follow';
+                }
                 var target = row.querySelector('button, a, [role="button"]') || row;
                 try {
                     ['pointerdown', 'mousedown', 'pointerup', 'mouseup'].forEach(function(type) {

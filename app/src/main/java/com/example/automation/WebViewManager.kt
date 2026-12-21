@@ -37,7 +37,7 @@ class WebViewManager(private val context: Context) {
 
     companion object {
         const val MOBILE_UA =
-            "Mozilla/5.0 (Linux; Android 14; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+            "Mozilla/5.0 (Linux; Android 14; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 
         private const val VISIBILITY_KEEP_ALIVE_JS = """
             (function() {
@@ -111,12 +111,18 @@ class WebViewManager(private val context: Context) {
                 if (rawUa.isBlank()) {
                     MOBILE_UA
                 } else {
-                    rawUa
+                    val cleaned = rawUa
                         .replace("; wv)", ")")
                         .replace("; wv;", ";")
                         .replace(Regex("""\bVersion/\d+(?:\.\d+)*\s*"""), "")
+                        .replace(context.packageName, "")
                         .replace(Regex("""\s{2,}"""), " ")
                         .trim()
+                    if (cleaned.contains("; wv", ignoreCase = true) || cleaned.contains("Version/4.0")) {
+                        MOBILE_UA
+                    } else {
+                        cleaned
+                    }
                 }
             } catch (_: Exception) {
                 MOBILE_UA
@@ -195,9 +201,11 @@ class WebViewManager(private val context: Context) {
                 javaScriptEnabled = true
                 domStorageEnabled = true
                 databaseEnabled = true
-                userAgentString = resolveMatchedChromeUserAgent(context)
+                userAgentString = if (isMainTab) resolveMatchedChromeUserAgent(context) else MOBILE_UA
                 useWideViewPort = true
                 loadWithOverviewMode = true
+                cacheMode = WebSettings.LOAD_DEFAULT
+                blockNetworkImage = false
                 setSupportZoom(true)
                 builtInZoomControls = true
                 displayZoomControls = false
@@ -265,6 +273,14 @@ class WebViewManager(private val context: Context) {
                     CookieManager.getInstance().flush()
                 }
 
+                override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+                    super.doUpdateVisitedHistory(view, url, isReload)
+                    if (!isMainTab && !url.isNullOrBlank() && url != "about:blank") {
+                        _viewerPageUrl.value = url
+                        CookieManager.getInstance().flush()
+                    }
+                }
+
                 override fun onRenderProcessGone(
                     view: WebView?,
                     detail: RenderProcessGoneDetail?
@@ -282,7 +298,38 @@ class WebViewManager(private val context: Context) {
                     isUserGesture: Boolean,
                     resultMsg: Message?
                 ): Boolean {
-                    if (!isMainTab || resultMsg == null) return false
+                    if (resultMsg == null) return false
+                    if (!isMainTab) {
+                        // Bridge Instagram/Facebook OAuth or 2FA popups directly into viewerWebView
+                        val popupWebView = WebView(context).apply {
+                            settings.javaScriptEnabled = true
+                            settings.domStorageEnabled = true
+                            settings.userAgentString = MOBILE_UA
+                            webViewClient = object : WebViewClient() {
+                                override fun shouldOverrideUrlLoading(
+                                    popupView: WebView?,
+                                    request: WebResourceRequest?
+                                ): Boolean {
+                                    val targetUrl = request?.url?.toString()
+                                    if (!targetUrl.isNullOrBlank()) {
+                                        handleUrlIntercept(viewerWebView, targetUrl, isMainTab = false).let { intercepted ->
+                                            if (!intercepted) viewerWebView.loadUrl(targetUrl)
+                                        }
+                                    }
+                                    mainHandler.post { runCatching { popupView?.destroy() } }
+                                    return true
+                                }
+                            }
+                        }
+                        val transport = resultMsg.obj as? WebView.WebViewTransport
+                        if (transport != null) {
+                            transport.webView = popupWebView
+                            resultMsg.sendToTarget()
+                            return true
+                        }
+                        popupWebView.destroy()
+                        return false
+                    }
                     val freshViewer = createConfiguredWebView(isMainTab = false).apply {
                         setBackgroundColor(Color.WHITE)
                     }
@@ -347,6 +394,12 @@ class WebViewManager(private val context: Context) {
                 _isIgViewerOpen.value = true
             }
             return true
+        }
+
+        // Allow all Instagram/Facebook/CDN auth, 2FA, and challenge redirects inside viewerWebView
+        val host = runCatching { Uri.parse(rawUrl).host?.lowercase() }.getOrNull().orEmpty()
+        if (!isMainTab && (host.contains("instagram.com") || host.contains("facebook.com") || host.contains("cdninstagram.com"))) {
+            return false
         }
 
         // If main tab tries navigating directly to instagram.com, route it to IG viewer
