@@ -162,6 +162,9 @@ class WebViewManager(private val context: Context) {
     private val _viewerVersion = MutableStateFlow(0)
     val viewerVersion: StateFlow<Int> = _viewerVersion.asStateFlow()
 
+    private val _surfViewerVersion = MutableStateFlow(0)
+    val surfViewerVersion: StateFlow<Int> = _surfViewerVersion.asStateFlow()
+
     private val _mainPageUrl = MutableStateFlow(AppConfig.TARGET_URL)
     val mainPageUrl: StateFlow<String> = _mainPageUrl.asStateFlow()
 
@@ -488,9 +491,6 @@ class WebViewManager(private val context: Context) {
                     super.onPageStarted(view, url, favicon)
                     if (isSurfMain) {
                         _surfMainPageUrl.value = url.orEmpty()
-                        if (!url.isNullOrBlank() && url != "about:blank" && !isMetaOrInstagramUrl(url)) {
-                            view?.evaluateJavascript(VISIBILITY_KEEP_ALIVE_JS, null)
-                        }
                     } else if (!url.isNullOrBlank()) {
                         _surfViewerPageUrl.value = url
                         _isSurfViewerOpen.value = url != "about:blank"
@@ -501,9 +501,6 @@ class WebViewManager(private val context: Context) {
                     super.onPageFinished(view, url)
                     if (isSurfMain) {
                         _surfMainPageUrl.value = url.orEmpty()
-                        if (!url.isNullOrBlank() && url != "about:blank" && !isMetaOrInstagramUrl(url)) {
-                            view?.evaluateJavascript(VISIBILITY_KEEP_ALIVE_JS, null)
-                        }
                     } else {
                         _surfViewerPageUrl.value = url.orEmpty()
                         _isSurfViewerOpen.value = !url.isNullOrBlank() && url != "about:blank"
@@ -594,6 +591,7 @@ class WebViewManager(private val context: Context) {
                         } catch (_: Exception) {
                         }
                     }
+                    _surfViewerVersion.value += 1
                     _viewerVersion.value += 1
 
                     val transport = resultMsg.obj as? WebView.WebViewTransport
@@ -729,6 +727,7 @@ class WebViewManager(private val context: Context) {
                 } catch (_: Exception) {
                 }
             }
+            _surfViewerVersion.value += 1
             _viewerVersion.value += 1
             mainHandler.post {
                 try {
@@ -1039,6 +1038,16 @@ class WebViewManager(private val context: Context) {
 
     suspend fun getSurfViewerCurrentUrl(): String = withContext(Dispatchers.Main) {
         surfViewerWebView.url ?: _surfViewerPageUrl.value
+    }
+
+    fun resumeSurfMainTimers() {
+        runOnMain {
+            try {
+                surfMainWebView.onResume()
+                surfMainWebView.resumeTimers()
+            } catch (_: Exception) {
+            }
+        }
     }
 
     suspend fun evaluateJs(webView: WebView, script: String): String? =
@@ -1421,9 +1430,10 @@ class WebViewManager(private val context: Context) {
                     wv.visibility = View.VISIBLE
                     wv.alpha = 0f
                     wv.translationX = 10000f
-                    wv.isClickable = false
-                    wv.isFocusable = false
-                    wv.isFocusableInTouchMode = false
+                    // Keep offscreen WebViews clickable/focusable so parallel dispatchTouchEvent taps never get ignored
+                    wv.isClickable = true
+                    wv.isFocusable = true
+                    wv.isFocusableInTouchMode = true
                 }
             }
             if (container != null && activeView.parent === container &&
@@ -1446,7 +1456,8 @@ class WebViewManager(private val context: Context) {
                     wv.onResume()
                     wv.resumeTimers()
                     val url = wv.url
-                    if ((wv === mainWebView || wv === surfMainWebView) && !url.isNullOrBlank() && url != "about:blank" && !isMetaOrInstagramUrl(url)) {
+                    // Do NOT inject VISIBILITY_KEEP_ALIVE_JS onto surfMainWebView so dynamic hidden/blur simulation works for Surfing timers
+                    if (wv === mainWebView && !url.isNullOrBlank() && url != "about:blank" && !isMetaOrInstagramUrl(url)) {
                         wv.evaluateJavascript(VISIBILITY_KEEP_ALIVE_JS, null)
                     }
                 } catch (_: Exception) {

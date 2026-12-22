@@ -458,11 +458,18 @@ fun PersistentWebViewHost(
                     container.removeViewAt(i)
                 }
             }
+            expected.forEach { wv ->
+                wv.isClickable = true
+                wv.isFocusable = true
+                wv.isFocusableInTouchMode = true
+            }
             webViewManager.syncActiveTabPresentation(container)
             @Suppress("UNUSED_EXPRESSION")
             activeTab
             @Suppress("UNUSED_EXPRESSION")
             viewerVersion
+            @Suppress("UNUSED_EXPRESSION")
+            webViewManager.surfViewerVersion.value
             @Suppress("UNUSED_EXPRESSION")
             overlayActive
         }

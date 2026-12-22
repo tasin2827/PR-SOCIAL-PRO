@@ -93,6 +93,7 @@ class PrSocialSurfingEngine(
                         if (consecutiveErrors >= 5) {
                             consecutiveErrors = 0
                             updateState(stepText = "Surfing: Recovering page...")
+                            setSurfMainVisible()
                             webViewManager.clearSurfViewerTab()
                             webViewManager.loadInSurfMainTab(AppConfig.TASKS_URL)
                             tickedDelay(3_500L)
@@ -105,6 +106,7 @@ class PrSocialSurfingEngine(
                     if (System.currentTimeMillis() - lastActivityMs > 180_000L) {
                         lastActivityMs = System.currentTimeMillis()
                         updateState(stepText = "Surfing: Watchdog reset -> reloading tasks")
+                        setSurfMainVisible()
                         webViewManager.clearSurfViewerTab()
                         webViewManager.loadInSurfMainTab(AppConfig.TASKS_URL)
                         tickedDelay(3_000L)
@@ -216,9 +218,8 @@ class PrSocialSurfingEngine(
             "bottom_sheet" -> {
                 lastActivityMs = System.currentTimeMillis()
                 navAttemptStreak++
-                updateState(stepText = "Surfing: Selecting Surfing (Visits to websites)...")
-                val tapped = tapByScript(PrSocialSurfingJsScripts.FIND_SURFING_SHEET_ROW_COORDS)
-                if (tapped) {
+                val selected = selectSurfingFromNetworksModal()
+                if (selected) {
                     tickedDelay(2_000L)
                 } else {
                     tickedDelay(1_200L)
@@ -233,7 +234,7 @@ class PrSocialSurfingEngine(
             }
 
             else -> {
-                // STATE 1: Navigate to Surfing via +overflow card on /tasks
+                // STATE 1: Navigate to Surfing via +overflow card (+24 / +25 / ...) on /tasks
                 val currentUrl = info.optString("href", "")
                 if (!currentUrl.contains("pr.social", ignoreCase = true) ||
                     !currentUrl.contains("/tasks", ignoreCase = true)
@@ -254,11 +255,11 @@ class PrSocialSurfingEngine(
                 }
 
                 if (info.optBoolean("hasOverflowCard", false)) {
-                    updateState(stepText = "Surfing: Opening category menu (+overflow)...")
+                    updateState(stepText = "Surfing: Opening Networks menu (+overflow)...")
                     val tapped = tapByScript(PrSocialSurfingJsScripts.FIND_OVERFLOW_CATEGORY_COORDS)
                     if (tapped) {
-                        // Wait up to 2s for bottom sheet to appear
-                        var foundSheet = false
+                        // Wait up to 2s for "Networks" modal to appear
+                        var modalAppeared = false
                         for (i in 0 until 4) {
                             tickedDelay(500L)
                             val check = parseJson(
@@ -267,15 +268,16 @@ class PrSocialSurfingEngine(
                                     PrSocialSurfingJsScripts.INSPECT_SURF_PAGE
                                 )
                             )
-                            if (check?.optBoolean("hasSurfingRow", false) == true) {
-                                foundSheet = true
+                            if (check?.optBoolean("hasNetworksModal", false) == true ||
+                                check?.optBoolean("hasSurfingRow", false) == true
+                            ) {
+                                modalAppeared = true
                                 break
                             }
                         }
-                        if (foundSheet) {
+                        if (modalAppeared) {
                             lastActivityMs = System.currentTimeMillis()
-                            updateState(stepText = "Surfing: Selecting Surfing row...")
-                            tapByScript(PrSocialSurfingJsScripts.FIND_SURFING_SHEET_ROW_COORDS)
+                            selectSurfingFromNetworksModal()
                             tickedDelay(2_000L)
                         }
                     } else {
@@ -290,59 +292,111 @@ class PrSocialSurfingEngine(
     }
 
     /**
-     * STATE 2 -> STATE 3 -> STATE 4:
-     * Read timer badge, open destination in surfViewerWebView, dwell (+ YouTube auto-play/skip-ad),
-     * close viewer, wait for credit, and record SF completion.
+     * FIX 1: Scroll inside the "Networks" bottom-sheet modal to locate "Surfing / Visits to websites"
+     * even when below the fold or lazy-rendered, scroll it into center view, wait 200ms, read fresh
+     * getBoundingClientRect(), and tap it natively.
+     */
+    private suspend fun selectSurfingFromNetworksModal(): Boolean {
+        updateState(stepText = "Surfing: Scrolling Networks modal for Surfing...")
+
+        // Try up to 4 times (initial check + up to 3 smooth 400px scrolls down)
+        var scrolledRow = false
+        for (attempt in 0..3) {
+            if (!isEngineActiveFlag) return false
+            val scrollRes = webViewManager.evaluateJs(
+                webViewManager.surfMainWebView,
+                PrSocialSurfingJsScripts.SCROLL_SURFING_ROW_INTO_VIEW
+            )
+            if (scrollRes == "scrolled") {
+                scrolledRow = true
+                break
+            }
+            if (attempt < 3) {
+                webViewManager.evaluateJs(
+                    webViewManager.surfMainWebView,
+                    PrSocialSurfingJsScripts.SCROLL_NETWORKS_MODAL_DOWN
+                )
+                tickedDelay(350L)
+            }
+        }
+
+        if (!scrolledRow) {
+            statsRepo.appendLog("Surfing: Row not found yet inside Networks modal", isError = false)
+            return false
+        }
+
+        // Wait 200ms after scrollIntoView before reading fresh bounding rect
+        tickedDelay(200L)
+        updateState(stepText = "Surfing: Tapping Surfing (Visits to websites)...")
+        val tapped = tapByScript(PrSocialSurfingJsScripts.FIND_SURFING_SHEET_ROW_COORDS)
+        if (tapped) {
+            lastActivityMs = System.currentTimeMillis()
+        }
+        return tapped
+    }
+
+    /**
+     * FIX 2 & FIX 3:
+     * - Read initial circular badge seconds BEFORE tapping Open.
+     * - Scroll "Open the video/website" into center view, wait 150ms, tap natively (+ 1 JS click fallback if not loading in 1.2s).
+     * - Set surfMainWebView to simulated background (hidden/blurred) so pr.social timer runs instead of "Timer paused".
+     * - Keep surfViewerWebView visible & run 500ms YouTube auto-play/skip-ad check.
+     * - Poll surfMainWebView's bottom circular badge every 500ms & resume timers every 2s until BOTH
+     *   targetWaitSeconds (surfSeconds + 3) elapsed AND badge <= 1 (or completed, max +15s extra wait).
+     * - Switch surfMainWebView back to simulated foreground, wait 2.5-3s for credit & next task,
+     *   increment SF #, THEN clear surfViewerWebView.
      */
     private suspend fun executeSurfTask(info: JSONObject) {
         val parsedSeconds = info.optInt("surfSeconds", 0)
         val surfSeconds = if (parsedSeconds in 5..180) parsedSeconds else 30
-        val targetWaitSeconds = surfSeconds + 4
+        val targetWaitMs = (surfSeconds + 3) * 1000L
+        val maxWaitMs = targetWaitMs + 15_000L
         val openLabel = info.optString("openLabel", "Open")
         val cardReward = info.optDouble("reward", 0.0).let { if (it.isNaN() || it < 0.0) 0.0 else it }
         val fallbackDestUrl = info.optString("destinationUrl", "")
 
+        // Ensure surfMainWebView starts in simulated foreground before tapping Open
+        setSurfMainVisible()
+
         updateState(
             stepText = "Surfing: Tapping '$openLabel' (${surfSeconds}s)...",
-            totalDwellSec = targetWaitSeconds,
-            remainingDwellSec = targetWaitSeconds
+            totalDwellSec = surfSeconds + 3,
+            remainingDwellSec = surfSeconds + 3
         )
 
         // Ensure surfViewerWebView starts clean so we can detect the newly opened URL
         webViewManager.clearSurfViewerTab()
         tickedDelay(200L)
 
-        // Tap the primary "Open ..." button
+        // Scroll Open button into center view, wait 150ms, tap proportionally via MotionEvent
+        webViewManager.evaluateJs(
+            webViewManager.surfMainWebView,
+            PrSocialSurfingJsScripts.SCROLL_OPEN_TASK_INTO_VIEW
+        )
+        tickedDelay(150L)
+
         val nativeTapped = tapByScript(PrSocialSurfingJsScripts.FIND_OPEN_TASK_BUTTON_COORDS)
-        if (!nativeTapped) {
-            webViewManager.evaluateJs(
-                webViewManager.surfMainWebView,
-                PrSocialSurfingJsScripts.CLICK_OPEN_TASK_FALLBACK
-            )
-        }
+        var viewerUrl = waitForSurfViewerUrl(timeoutMs = 1_200L)
 
-        // Wait up to 3s for surfViewerWebView URL to become non-blank http(s)
-        var viewerUrl = ""
-        for (attempt in 0 until 6) {
-            if (!isEngineActiveFlag) return
-            delay(500L)
-            val candidate = webViewManager.getSurfViewerCurrentUrl()
-            if (candidate.startsWith("http://", ignoreCase = true) ||
-                candidate.startsWith("https://", ignoreCase = true)
-            ) {
-                viewerUrl = candidate
-                break
+        // Single JS click fallback if surfViewerWebView hasn't started loading within 1.2s
+        if (viewerUrl.isBlank()) {
+            if (!nativeTapped || viewerUrl.isBlank()) {
+                webViewManager.evaluateJs(
+                    webViewManager.surfMainWebView,
+                    PrSocialSurfingJsScripts.CLICK_OPEN_TASK_FALLBACK
+                )
             }
+            viewerUrl = waitForSurfViewerUrl(timeoutMs = 2_400L)
         }
 
-        // Fallback: if popup didn't populate surfViewerWebView, load extracted URL manually
+        // Last resort fallback: load extracted URL directly in surfViewerWebView
         if (viewerUrl.isBlank() &&
             (fallbackDestUrl.startsWith("http://", true) || fallbackDestUrl.startsWith("https://", true))
         ) {
             val switchTab = prefsRepo.settings.value.runMode == RunMode.SURFING_ONLY
             webViewManager.loadInSurfViewerTab(fallbackDestUrl, switchTabIfSurfMode = switchTab)
             viewerUrl = fallbackDestUrl
-            tickedDelay(1_000L)
+            tickedDelay(800L)
         }
 
         if (viewerUrl.isBlank()) {
@@ -352,43 +406,130 @@ class PrSocialSurfingEngine(
             return
         }
 
+        // Focus surfViewerWebView in UI ONLY if user is viewing Surfing tab (never disrupt Instagram in Both mode)
+        if (webViewManager.activeLiveWebTab.value == 2) {
+            webViewManager.activeLiveWebTab.value = 3
+        }
+
+        // CRITICAL FIX 3: Opposite visibility states so pr.social timer runs instead of "Timer paused"
+        setSurfMainHidden()
+        webViewManager.evaluateJs(
+            webViewManager.surfViewerWebView,
+            PrSocialSurfingJsScripts.SET_SURF_VIEWER_VISIBLE_JS
+        )
+        webViewManager.resumeSurfMainTimers()
+
         val isYoutube = viewerUrl.contains("youtube.com", ignoreCase = true) ||
             viewerUrl.contains("youtu.be", ignoreCase = true)
         val shortHost = runCatching { android.net.Uri.parse(viewerUrl).host }.getOrNull() ?: viewerUrl.take(28)
 
-        statsRepo.appendLog("Surfing: Watching $shortHost for ${targetWaitSeconds}s")
-        updateState(
-            currentTargetUrl = viewerUrl,
-            totalDwellSec = targetWaitSeconds,
-            remainingDwellSec = targetWaitSeconds,
-            stepText = "Surfing: ${if (isYoutube) "YouTube" else shortHost} • ${targetWaitSeconds}s left"
-        )
+        statsRepo.appendLog("Surfing: Watching $shortHost (${surfSeconds}s timer)")
+        val startMs = System.currentTimeMillis()
+        var lastResumeTickMs = startMs
+        var lastPausedReinjectMs = 0L
+        var lastKnownBadgeSec = surfSeconds
+        var isTimerDone = false
+        var latestBalanceFromPoll: String? = null
 
-        // STATE 3: 1-second Kotlin ticker for dwell + YouTube auto-play/skip-ad
-        for (secLeft in targetWaitSeconds downTo 1) {
-            if (!isEngineActiveFlag) return
-            if (isYoutube && (secLeft == targetWaitSeconds || secLeft % 3 == 0)) {
+        while (isEngineActiveFlag) {
+            val nowMs = System.currentTimeMillis()
+            val elapsedMs = nowMs - startMs
+            lastActivityMs = nowMs
+
+            // Every 500ms: play YouTube video & skip ads if destination is YouTube
+            if (isYoutube) {
                 webViewManager.evaluateJs(
                     webViewManager.surfViewerWebView,
                     PrSocialSurfingJsScripts.YOUTUBE_AUTO_PLAY_AND_SKIP_AD_JS
                 )
             }
-            updateState(
-                remainingDwellSec = secLeft,
-                stepText = "Surfing: ${if (isYoutube) "YouTube" else shortHost} • ${secLeft}s left"
+
+            // Keep surfViewerWebView reporting visible
+            if (elapsedMs % 2000L < 550L) {
+                webViewManager.evaluateJs(
+                    webViewManager.surfViewerWebView,
+                    PrSocialSurfingJsScripts.SET_SURF_VIEWER_VISIBLE_JS
+                )
+            }
+
+            // Keep surfMainWebView JS timers actively ticking every 2s
+            if (nowMs - lastResumeTickMs >= 2_000L) {
+                lastResumeTickMs = nowMs
+                webViewManager.resumeSurfMainTimers()
+            }
+
+            // Poll surfMainWebView's bottom circular timer silently every 500ms
+            val timerRaw = webViewManager.evaluateJs(
+                webViewManager.surfMainWebView,
+                PrSocialSurfingJsScripts.INSPECT_SURF_TIMER_STATUS
             )
-            delay(1_000L)
-            lastActivityMs = System.currentTimeMillis()
+            val timerObj = parseJson(timerRaw)
+            if (timerObj != null) {
+                val badge = timerObj.optInt("remainingBadgeSec", -1)
+                val isPaused = timerObj.optBoolean("isPaused", false)
+                val isNotStarted = timerObj.optBoolean("isNotStarted", false)
+                val isEnd = timerObj.optBoolean("isEndOfList", false)
+                val hasOpenBtn = timerObj.optBoolean("hasOpenBtn", false)
+                val isDoneText = timerObj.optBoolean("isDoneText", false)
+                val bal = timerObj.optString("balance", "")
+                if (bal.isNotBlank()) latestBalanceFromPoll = bal
+
+                if (badge >= 0) {
+                    lastKnownBadgeSec = badge
+                }
+
+                // If pr.social reports "Timer paused" or "Not started yet" while viewer is open, re-inject hidden+blur
+                if ((isPaused || isNotStarted) && elapsedMs > 2_000L && nowMs - lastPausedReinjectMs > 3_000L) {
+                    lastPausedReinjectMs = nowMs
+                    setSurfMainHidden()
+                    webViewManager.resumeSurfMainTimers()
+                }
+
+                val badgeCompleted = (badge in 0..1) ||
+                    (elapsedMs >= targetWaitMs && (isDoneText || isEnd || !hasOpenBtn || badge == -1))
+
+                if (badgeCompleted && elapsedMs >= targetWaitMs) {
+                    isTimerDone = true
+                    break
+                }
+            } else if (elapsedMs >= targetWaitMs) {
+                isTimerDone = true
+                break
+            }
+
+            if (elapsedMs >= maxWaitMs) {
+                break
+            }
+
+            val displayLeftSec = if (lastKnownBadgeSec in 0..180) {
+                lastKnownBadgeSec
+            } else {
+                ((targetWaitMs - elapsedMs) / 1000L).toInt().coerceAtLeast(0)
+            }
+            updateState(
+                currentTargetUrl = viewerUrl,
+                totalDwellSec = surfSeconds + 3,
+                remainingDwellSec = displayLeftSec,
+                stepText = "Surfing: ${if (isYoutube) "YouTube" else shortHost} • ${displayLeftSec}s left"
+            )
+            delay(500L)
         }
 
-        // STATE 4: Clear surfViewerWebView, wait 2–3s for credit & next task, increment SF # counter
+        if (!isEngineActiveFlag) return
+
+        // Return to surfMainWebView: switch to simulated foreground FIRST so pr.social verifies completion!
         updateState(
             remainingDwellSec = 0,
             currentTargetUrl = "",
-            stepText = "Surfing: Closing tab & verifying credit..."
+            stepText = "Surfing: Returning to verify credit..."
         )
-        webViewManager.clearSurfViewerTab()
-        tickedDelay(2_500L)
+        setSurfMainVisible()
+        if (webViewManager.activeLiveWebTab.value == 3) {
+            webViewManager.activeLiveWebTab.value = 2
+        }
+
+        // Wait 2.5-3s for pr.social to credit reward & load the next surfing card
+        tickedDelay(2_800L)
 
         // Read updated site balance if visible
         val afterJson = parseJson(
@@ -398,6 +539,7 @@ class PrSocialSurfingEngine(
             )
         )
         val latestBalance = afterJson?.optString("balance", "")?.takeIf { it.isNotBlank() }
+            ?: latestBalanceFromPoll
         val finalReward = if (cardReward > 0.0) cardReward else afterJson?.optDouble("reward", 0.0) ?: 0.0
 
         statsRepo.recordTaskCompleted(
@@ -406,11 +548,42 @@ class PrSocialSurfingEngine(
             platform = "SURF"
         )
         val surfCount = statsRepo.stats.value.todaySurfTasks
-        statsRepo.appendLog("Surfing completed (#$surfCount) • $shortHost")
+        statsRepo.appendLog("Surfing completed (#$surfCount) • $shortHost${if (!isTimerDone) " (timeout)" else ""}")
         updateState(
-            stepText = "Surfing: Done #$surfCount • Checking next site..."
+            stepText = "Surfing: Done #$surfCount • Loading next task..."
         )
+
+        // THEN clear surfViewerWebView (about:blank) before looping to next task
+        webViewManager.clearSurfViewerTab()
         lastActivityMs = System.currentTimeMillis()
+    }
+
+    private suspend fun waitForSurfViewerUrl(timeoutMs: Long): String {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (isEngineActiveFlag && System.currentTimeMillis() < deadline) {
+            delay(250L)
+            val candidate = webViewManager.getSurfViewerCurrentUrl()
+            if (candidate.startsWith("http://", ignoreCase = true) ||
+                candidate.startsWith("https://", ignoreCase = true)
+            ) {
+                return candidate
+            }
+        }
+        return ""
+    }
+
+    private suspend fun setSurfMainHidden() {
+        webViewManager.evaluateJs(
+            webViewManager.surfMainWebView,
+            PrSocialSurfingJsScripts.SET_SURF_MAIN_HIDDEN_JS
+        )
+    }
+
+    private suspend fun setSurfMainVisible() {
+        webViewManager.evaluateJs(
+            webViewManager.surfMainWebView,
+            PrSocialSurfingJsScripts.SET_SURF_MAIN_VISIBLE_JS
+        )
     }
 
     private suspend fun sleepEndOfList() {
