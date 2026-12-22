@@ -105,31 +105,23 @@ class WebViewManager(private val context: Context) {
             })();
         """
 
-        private const val VIEWER_MINIMAL_KEEP_ALIVE_JS = """
-            (function() {
-                try {
-                    if (!window.__prViewerVisPatched) {
-                        window.__prViewerVisPatched = true;
-                        Object.defineProperty(document, 'hidden', { configurable: true, get: function() { return false; } });
-                        Object.defineProperty(document, 'webkitHidden', { configurable: true, get: function() { return false; } });
-                        Object.defineProperty(document, 'visibilityState', { configurable: true, get: function() { return 'visible'; } });
-                    }
-                } catch (e) {}
-            })();
-        """
-
-        private fun isInstagramAuthOrLoginUrl(url: String?): Boolean {
+        private fun isMetaOrInstagramUrl(url: String?): Boolean {
             val u = url?.lowercase() ?: return false
-            return u.contains("/accounts/login") ||
+            return u.contains("instagram.com") ||
+                u.contains("instagr.am") ||
+                u.contains("facebook.com") ||
+                u.contains("fb.com") ||
+                u.contains("meta.com") ||
+                u.contains("cdninstagram.com") ||
+                u.contains("fbcdn.net") ||
+                u.contains("accountscenter") ||
+                u.contains("/accounts/login") ||
                 u.contains("/accounts/emailsignup") ||
                 u.contains("/accounts/onetap") ||
                 u.contains("/accounts/password") ||
                 u.contains("/challenge") ||
                 u.contains("/two_factor") ||
-                u.contains("/consent") ||
-                u.contains("facebook.com") ||
-                u.contains("meta.com") ||
-                u.contains("accountscenter")
+                u.contains("/consent")
         }
 
         private fun resolveMatchedChromeUserAgent(context: Context): String {
@@ -138,11 +130,13 @@ class WebViewManager(private val context: Context) {
                 if (rawUa.isBlank()) {
                     MOBILE_UA
                 } else {
+                    val pkg = context.packageName.orEmpty()
                     val cleaned = rawUa
                         .replace("; wv)", ")")
                         .replace("; wv;", ";")
-                        .replace(Regex("""\bVersion/\d+(?:\.\d+)*\s*"""), "")
-                        .replace(context.packageName, "")
+                        .replace("; wv", "")
+                        .replace(Regex("""Version/\d+\.\d+(?:\.\d+)*\s+"""), "")
+                        .let { if (pkg.isNotBlank()) it.replace(pkg, "") else it }
                         .replace(Regex("""\s{2,}"""), " ")
                         .trim()
                     if (cleaned.contains("; wv", ignoreCase = true) || cleaned.contains("Version/4.0")) {
@@ -286,12 +280,8 @@ class WebViewManager(private val context: Context) {
                     super.onPageStarted(view, url, favicon)
                     if (isMainTab) _mainPageUrl.value = url.orEmpty()
                     else if (!url.isNullOrBlank()) _viewerPageUrl.value = url
-                    if (!url.isNullOrBlank() && url != "about:blank") {
-                        if (isMainTab) {
-                            view?.evaluateJavascript(VISIBILITY_KEEP_ALIVE_JS, null)
-                        } else if (!isInstagramAuthOrLoginUrl(url)) {
-                            view?.evaluateJavascript(VIEWER_MINIMAL_KEEP_ALIVE_JS, null)
-                        }
+                    if (isMainTab && !url.isNullOrBlank() && url != "about:blank" && !isMetaOrInstagramUrl(url)) {
+                        view?.evaluateJavascript(VISIBILITY_KEEP_ALIVE_JS, null)
                     }
                 }
 
@@ -299,12 +289,8 @@ class WebViewManager(private val context: Context) {
                     super.onPageFinished(view, url)
                     if (isMainTab) _mainPageUrl.value = url.orEmpty()
                     else _viewerPageUrl.value = url.orEmpty()
-                    if (!url.isNullOrBlank() && url != "about:blank") {
-                        if (isMainTab) {
-                            view?.evaluateJavascript(VISIBILITY_KEEP_ALIVE_JS, null)
-                        } else if (!isInstagramAuthOrLoginUrl(url)) {
-                            view?.evaluateJavascript(VIEWER_MINIMAL_KEEP_ALIVE_JS, null)
-                        }
+                    if (isMainTab && !url.isNullOrBlank() && url != "about:blank" && !isMetaOrInstagramUrl(url)) {
+                        view?.evaluateJavascript(VISIBILITY_KEEP_ALIVE_JS, null)
                     }
                     CookieManager.getInstance().flush()
                 }
@@ -1065,12 +1051,8 @@ class WebViewManager(private val context: Context) {
                     wv.onResume()
                     wv.resumeTimers()
                     val url = wv.url
-                    if (!url.isNullOrBlank() && url != "about:blank") {
-                        if (wv === mainWebView) {
-                            wv.evaluateJavascript(VISIBILITY_KEEP_ALIVE_JS, null)
-                        } else if (!isInstagramAuthOrLoginUrl(url)) {
-                            wv.evaluateJavascript(VIEWER_MINIMAL_KEEP_ALIVE_JS, null)
-                        }
+                    if (wv === mainWebView && !url.isNullOrBlank() && url != "about:blank" && !isMetaOrInstagramUrl(url)) {
+                        wv.evaluateJavascript(VISIBILITY_KEEP_ALIVE_JS, null)
                     }
                 } catch (_: Exception) {
                 }
