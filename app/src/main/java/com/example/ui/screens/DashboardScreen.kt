@@ -100,6 +100,8 @@ import coil.compose.AsyncImage
 import com.example.automation.AutomationPreferences
 import com.example.automation.AutomationUiState
 import com.example.automation.EngineStatus
+import com.example.automation.RunMode
+import com.example.automation.SurfingUiState
 import com.example.config.AppConfig
 import com.example.service.AutomationForegroundService
 import com.example.stats.StatsRepository
@@ -161,12 +163,26 @@ fun DashboardScreen(
     val humanTouchSettings by automationPrefs.settings.collectAsStateWithLifecycle()
 
     val fallbackEngineFlow = remember { MutableStateFlow(AutomationUiState()) }
+    val fallbackSurfFlow = remember { MutableStateFlow(SurfingUiState()) }
     val fallbackAlarmFlow = remember { MutableStateFlow(false) }
     val engineState by (service?.engine?.state ?: fallbackEngineFlow).collectAsStateWithLifecycle()
+    val surfingState by (service?.surfingEngine?.state ?: fallbackSurfFlow).collectAsStateWithLifecycle()
     val isAlarmRinging by (service?.alarmManager?.isRinging ?: fallbackAlarmFlow).collectAsStateWithLifecycle()
-    val isEngineActive = engineState.status != EngineStatus.IDLE
-    val combinedStatus = engineState.status
-    val combinedStepText = if (!isEngineActive) "Ready • Instagram Follow" else engineState.stepText
+    val isIgActive = engineState.status != EngineStatus.IDLE
+    val isSurfActive = surfingState.status != EngineStatus.IDLE
+    val isEngineActive = isIgActive || isSurfActive
+    val combinedStatus = when {
+        engineState.status == EngineStatus.PAUSED_CAPTCHA || surfingState.status == EngineStatus.PAUSED_CAPTCHA -> EngineStatus.PAUSED_CAPTCHA
+        engineState.status == EngineStatus.PAUSED_LOGIN || surfingState.status == EngineStatus.PAUSED_LOGIN -> EngineStatus.PAUSED_LOGIN
+        engineState.status == EngineStatus.RUNNING || surfingState.status == EngineStatus.RUNNING -> EngineStatus.RUNNING
+        else -> EngineStatus.IDLE
+    }
+    val combinedStepText = when {
+        !isEngineActive -> "Ready • ${humanTouchSettings.runMode.label}"
+        isIgActive && isSurfActive -> "${engineState.stepText}\n${surfingState.stepText}"
+        isSurfActive -> surfingState.stepText
+        else -> engineState.stepText
+    }
 
     val proxySummary = remember(state.syncDiagnostic) {
         val prefs = context.getSharedPreferences("pr_social_proxy_prefs", Context.MODE_PRIVATE)
@@ -510,12 +526,12 @@ fun DashboardScreen(
                                     modifier = Modifier.weight(1f)
                                 )
                                 BentoStatTile(
-                                    label = "Follows",
-                                    value = "${stats.todayIgTasks}",
+                                    label = "IG / SF Today",
+                                    value = "${stats.todayIgTasks} • ${stats.todaySurfTasks}",
                                     valueColor = SunsetGold,
-                                    subtitle = "Instagram today",
+                                    subtitle = "IG: ${stats.todayIgTasks} • SF: ${stats.todaySurfTasks}",
                                     tabularValue = true,
-                                    animateValue = true,
+                                    animateValue = false,
                                     leadingBadge = {
                                         InstagramLogoBadge(size = 15.dp)
                                     },
@@ -569,8 +585,8 @@ fun DashboardScreen(
                                     modifier = Modifier.weight(1f)
                                 )
                                 val heroTimerValue = when {
-                                    isEngineActive && engineState.isNonStop -> "24/7 ∞"
-                                    isEngineActive -> formatRemainingMs(engineState.remainingTimerMs)
+                                    isEngineActive && (engineState.isNonStop || surfingState.isNonStop) -> "24/7 ∞"
+                                    isEngineActive -> formatRemainingMs(if (engineState.remainingTimerMs > 0L) engineState.remainingTimerMs else surfingState.remainingTimerMs)
                                     state.isPlanActive -> formatRemainingMs(state.remainingTimeMs)
                                     else -> "Inactive"
                                 }
@@ -650,8 +666,8 @@ fun DashboardScreen(
                             Spacer(Modifier.width(8.dp))
                             val timerLabel = when {
                                 !isEngineActive -> if (stats.selectedHours < 0) "Non-Stop ∞" else "${stats.selectedHours}H Timer"
-                                engineState.isNonStop -> "24/7 ∞"
-                                else -> formatRemainingMs(engineState.remainingTimerMs)
+                                engineState.isNonStop || surfingState.isNonStop -> "24/7 ∞"
+                                else -> formatRemainingMs(if (engineState.remainingTimerMs > 0L) engineState.remainingTimerMs else surfingState.remainingTimerMs)
                             }
                             Text(
                                 text = timerLabel,
@@ -703,6 +719,62 @@ fun DashboardScreen(
                         }
 
                         if (!isEngineActive) {
+                            Spacer(Modifier.height(12.dp))
+                            Text(
+                                text = "AUTOMATION MODE",
+                                style = MaterialTheme.typography.labelSmall.copy(color = TextMuted)
+                            )
+                            Spacer(Modifier.height(6.dp))
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                RunMode.entries.forEach { mode ->
+                                    val selected = humanTouchSettings.runMode == mode
+                                    val modeShape = RoundedCornerShape(12.dp)
+                                    val modeBorderColor by animateColorAsState(
+                                        targetValue = if (selected) ButtonBlueLight else ChipSlateBorder,
+                                        animationSpec = tween(200),
+                                        label = "mode_border_${mode.id}"
+                                    )
+                                    val modeTextColor by animateColorAsState(
+                                        targetValue = if (selected) ButtonBlueGlow else TextMuted,
+                                        animationSpec = tween(200),
+                                        label = "mode_text_${mode.id}"
+                                    )
+                                    val modeTag = when (mode) {
+                                        RunMode.INSTAGRAM_ONLY -> "mode_option_instagram"
+                                        RunMode.SURFING_ONLY -> "mode_option_surfing"
+                                        RunMode.BOTH_PARALLEL -> "mode_option_both"
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .testTag(modeTag)
+                                            .heightIn(min = 48.dp)
+                                            .clip(modeShape)
+                                            .background(Color.Transparent, modeShape)
+                                            .border(
+                                                width = if (selected) 2.dp else 1.dp,
+                                                color = modeBorderColor,
+                                                shape = modeShape
+                                            )
+                                            .clickable { automationPrefs.setRunMode(mode) }
+                                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = mode.label,
+                                            style = MaterialTheme.typography.labelLarge.copy(
+                                                color = modeTextColor,
+                                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                                            ),
+                                            maxLines = 1
+                                        )
+                                    }
+                                }
+                            }
                             Spacer(Modifier.height(12.dp))
                             Text(
                                 text = "RUN DURATION",
@@ -787,6 +859,7 @@ fun DashboardScreen(
                                         icon = Icons.Filled.NotificationsOff,
                                         onClick = {
                                             service?.engine?.resumeAfterUserAction()
+                                            service?.surfingEngine?.resumeAfterUserAction()
                                         },
                                         modifier = Modifier.weight(1f),
                                         testTag = "resume_automation_button"
@@ -1235,6 +1308,7 @@ fun DashboardScreen(
                     text = "Stop Alarm & Resume",
                     onClick = {
                         service?.engine?.resumeAfterUserAction()
+                        service?.surfingEngine?.resumeAfterUserAction()
                     }
                 )
             }

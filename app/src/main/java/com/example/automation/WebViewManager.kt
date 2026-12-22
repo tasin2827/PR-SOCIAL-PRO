@@ -151,10 +151,13 @@ class WebViewManager(private val context: Context) {
         }
     }
 
-    val activeLiveWebTab = MutableStateFlow(0) // 0 = PR Social Main, 1 = Instagram Viewer
+    val activeLiveWebTab = MutableStateFlow(0) // 0 = PR Social Main, 1 = Instagram Viewer, 2 = Surfing Main, 3 = Surfing Viewer
 
     private val _isIgViewerOpen = MutableStateFlow(false)
     val isIgViewerOpen: StateFlow<Boolean> = _isIgViewerOpen.asStateFlow()
+
+    private val _isSurfViewerOpen = MutableStateFlow(false)
+    val isSurfViewerOpen: StateFlow<Boolean> = _isSurfViewerOpen.asStateFlow()
 
     private val _viewerVersion = MutableStateFlow(0)
     val viewerVersion: StateFlow<Int> = _viewerVersion.asStateFlow()
@@ -164,6 +167,12 @@ class WebViewManager(private val context: Context) {
 
     private val _viewerPageUrl = MutableStateFlow("about:blank")
     val viewerPageUrl: StateFlow<String> = _viewerPageUrl.asStateFlow()
+
+    private val _surfMainPageUrl = MutableStateFlow(AppConfig.TASKS_URL)
+    val surfMainPageUrl: StateFlow<String> = _surfMainPageUrl.asStateFlow()
+
+    private val _surfViewerPageUrl = MutableStateFlow("about:blank")
+    val surfViewerPageUrl: StateFlow<String> = _surfViewerPageUrl.asStateFlow()
 
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -176,10 +185,16 @@ class WebViewManager(private val context: Context) {
         private set
     var viewerWebView: WebView = createConfiguredWebView(isMainTab = false)
         private set
+    var surfMainWebView: WebView = createSurfWebView(isSurfMain = true)
+        private set
+    var surfViewerWebView: WebView = createSurfWebView(isSurfMain = false)
+        private set
 
     init {
         mainWebView.loadUrl(AppConfig.TARGET_URL)
         viewerWebView.loadUrl("about:blank")
+        surfMainWebView.loadUrl("about:blank")
+        surfViewerWebView.loadUrl("about:blank")
     }
 
     private inline fun runOnMain(crossinline block: () -> Unit) {
@@ -396,6 +411,330 @@ class WebViewManager(private val context: Context) {
                         }
                     }
                     return true
+                }
+            }
+        }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun createSurfWebView(isSurfMain: Boolean): WebView {
+        return KeepAliveWebView(context).apply {
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            setBackgroundColor(Color.WHITE)
+            isClickable = true
+            isFocusable = true
+            isFocusableInTouchMode = true
+
+            settings.apply {
+                javaScriptEnabled = true
+                domStorageEnabled = true
+                databaseEnabled = true
+                userAgentString = resolveMatchedChromeUserAgent(context)
+                useWideViewPort = true
+                loadWithOverviewMode = true
+                cacheMode = WebSettings.LOAD_DEFAULT
+                blockNetworkImage = false
+                setSupportZoom(true)
+                builtInZoomControls = true
+                displayZoomControls = false
+                setSupportMultipleWindows(true)
+                javaScriptCanOpenWindowsAutomatically = true
+                mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                mediaPlaybackRequiresUserGesture = false
+
+                if (WebViewFeature.isFeatureSupported(WebViewFeature.REQUESTED_WITH_HEADER_ALLOW_LIST)) {
+                    WebSettingsCompat.setRequestedWithHeaderOriginAllowList(this, emptySet())
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    isAlgorithmicDarkeningAllowed = false
+                } else if (WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)) {
+                    WebSettingsCompat.setAlgorithmicDarkeningAllowed(this, false)
+                }
+                @Suppress("DEPRECATION")
+                if (Build.VERSION.SDK_INT in Build.VERSION_CODES.Q until Build.VERSION_CODES.TIRAMISU) {
+                    forceDark = WebSettings.FORCE_DARK_OFF
+                }
+            }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+            }
+
+            val wv = this
+            CookieManager.getInstance().apply {
+                setAcceptCookie(true)
+                setAcceptThirdPartyCookies(wv, true)
+            }
+
+            webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(
+                    view: WebView?,
+                    request: WebResourceRequest?
+                ): Boolean {
+                    val rawUrl = request?.url?.toString() ?: return false
+                    return handleSurfUrlIntercept(view, rawUrl, isSurfMain)
+                }
+
+                @Deprecated("Deprecated in Java")
+                override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
+                    val rawUrl = url ?: return false
+                    return handleSurfUrlIntercept(view, rawUrl, isSurfMain)
+                }
+
+                override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                    super.onPageStarted(view, url, favicon)
+                    if (isSurfMain) {
+                        _surfMainPageUrl.value = url.orEmpty()
+                        if (!url.isNullOrBlank() && url != "about:blank" && !isMetaOrInstagramUrl(url)) {
+                            view?.evaluateJavascript(VISIBILITY_KEEP_ALIVE_JS, null)
+                        }
+                    } else if (!url.isNullOrBlank()) {
+                        _surfViewerPageUrl.value = url
+                        _isSurfViewerOpen.value = url != "about:blank"
+                    }
+                }
+
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    super.onPageFinished(view, url)
+                    if (isSurfMain) {
+                        _surfMainPageUrl.value = url.orEmpty()
+                        if (!url.isNullOrBlank() && url != "about:blank" && !isMetaOrInstagramUrl(url)) {
+                            view?.evaluateJavascript(VISIBILITY_KEEP_ALIVE_JS, null)
+                        }
+                    } else {
+                        _surfViewerPageUrl.value = url.orEmpty()
+                        _isSurfViewerOpen.value = !url.isNullOrBlank() && url != "about:blank"
+                    }
+                    CookieManager.getInstance().flush()
+                }
+
+                override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+                    super.doUpdateVisitedHistory(view, url, isReload)
+                    if (!isSurfMain && !url.isNullOrBlank() && url != "about:blank") {
+                        _surfViewerPageUrl.value = url
+                    }
+                }
+
+                override fun onRenderProcessGone(
+                    view: WebView?,
+                    detail: RenderProcessGoneDetail?
+                ): Boolean {
+                    recreateSurfWebViewAfterCrash(isSurfMain)
+                    return true
+                }
+            }
+
+            webChromeClient = object : WebChromeClient() {
+                override fun onCreateWindow(
+                    view: WebView?,
+                    isDialog: Boolean,
+                    isUserGesture: Boolean,
+                    resultMsg: Message?
+                ): Boolean {
+                    if (resultMsg == null) return false
+                    if (!isSurfMain) {
+                        val popupWebView = WebView(context).apply {
+                            settings.javaScriptEnabled = true
+                            settings.domStorageEnabled = true
+                            settings.databaseEnabled = true
+                            settings.userAgentString = resolveMatchedChromeUserAgent(context)
+                            webViewClient = object : WebViewClient() {
+                                override fun shouldOverrideUrlLoading(
+                                    popupView: WebView?,
+                                    request: WebResourceRequest?
+                                ): Boolean {
+                                    val targetUrl = request?.url?.toString()
+                                    if (!targetUrl.isNullOrBlank()) {
+                                        if (!handleSurfUrlIntercept(surfViewerWebView, targetUrl, isSurfMain = false)) {
+                                            surfViewerWebView.loadUrl(targetUrl)
+                                            _surfViewerPageUrl.value = targetUrl
+                                            _isSurfViewerOpen.value = true
+                                        }
+                                    }
+                                    mainHandler.post { runCatching { popupView?.destroy() } }
+                                    return true
+                                }
+                            }
+                        }
+                        val transport = resultMsg.obj as? WebView.WebViewTransport
+                        if (transport != null) {
+                            transport.webView = popupWebView
+                            resultMsg.sendToTarget()
+                            return true
+                        }
+                        popupWebView.destroy()
+                        return false
+                    }
+
+                    // Route popup windows spawned by surfMainWebView into a fresh surfViewerWebView
+                    val freshSurfViewer = createSurfWebView(isSurfMain = false).apply {
+                        setBackgroundColor(Color.WHITE)
+                    }
+                    val oldViewer = surfViewerWebView
+                    val parentContainer = oldViewer.parent as? ViewGroup
+                    val preservedLp = oldViewer.layoutParams ?: FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
+
+                    surfViewerWebView = freshSurfViewer
+                    _isSurfViewerOpen.value = true
+                    if (activeLiveWebTab.value == 2) {
+                        activeLiveWebTab.value = 3
+                    }
+
+                    if (parentContainer != null) {
+                        try {
+                            parentContainer.removeView(oldViewer)
+                            parentContainer.addView(freshSurfViewer, preservedLp)
+                            syncActiveTabPresentation(parentContainer)
+                        } catch (_: Exception) {
+                        }
+                    }
+                    _viewerVersion.value += 1
+
+                    val transport = resultMsg.obj as? WebView.WebViewTransport
+                    if (transport != null) {
+                        transport.webView = freshSurfViewer
+                        resultMsg.sendToTarget()
+                    }
+                    if (oldViewer !== freshSurfViewer) {
+                        mainHandler.post {
+                            try {
+                                (oldViewer.parent as? ViewGroup)?.removeView(oldViewer)
+                                oldViewer.destroy()
+                            } catch (_: Exception) {
+                            }
+                        }
+                    }
+                    return true
+                }
+            }
+        }
+    }
+
+    private fun handleSurfUrlIntercept(
+        view: WebView?,
+        rawUrl: String,
+        isSurfMain: Boolean
+    ): Boolean {
+        val lower = rawUrl.lowercase()
+
+        // Convert YouTube / generic intent:// deep links into HTTPS URLs inside surfViewerWebView
+        if (lower.startsWith("intent://") || lower.startsWith("vnd.youtube:") || lower.startsWith("youtube://")) {
+            val converted = convertDeepLinkToYoutubeHttps(rawUrl)
+            if (!converted.isNullOrBlank()) {
+                if (isSurfMain) {
+                    loadInSurfViewerTab(converted, switchTabIfSurfMode = (activeLiveWebTab.value == 2))
+                } else {
+                    val target = view ?: surfViewerWebView
+                    target.loadUrl(converted)
+                    _surfViewerPageUrl.value = converted
+                    _isSurfViewerOpen.value = true
+                }
+            }
+            return true
+        }
+
+        // Allow all http:// and https:// URLs in surfViewerWebView directly
+        val isAllowedScheme = lower.startsWith("http://") ||
+            lower.startsWith("https://") ||
+            lower.startsWith("about:") ||
+            lower.startsWith("javascript:") ||
+            lower.startsWith("data:") ||
+            lower.startsWith("blob:")
+        if (!isAllowedScheme) {
+            return true
+        }
+
+        return false
+    }
+
+    fun convertDeepLinkToYoutubeHttps(rawUrl: String): String? {
+        return try {
+            val lower = rawUrl.lowercase()
+            if (lower.startsWith("intent://")) {
+                val fallbackMatch = Regex("S\\.browser_fallback_url=([^;]+)").find(rawUrl)
+                if (fallbackMatch != null) {
+                    val decoded = Uri.decode(fallbackMatch.groupValues[1])
+                    if (decoded.startsWith("http://", true) || decoded.startsWith("https://", true)) {
+                        return decoded
+                    }
+                }
+                val pathPart = rawUrl
+                    .removePrefix("intent://")
+                    .substringBefore("#Intent")
+                    .trimStart('/')
+                if (pathPart.contains("youtube.com", true) || pathPart.contains("youtu.be", true)) {
+                    return "https://$pathPart"
+                }
+                if (pathPart.isNotBlank() && pathPart.contains('.')) {
+                    return "https://$pathPart"
+                }
+                return null
+            }
+            if (lower.startsWith("vnd.youtube://")) {
+                val rest = rawUrl.removePrefix("vnd.youtube://").substringBefore("#Intent").trimStart('/')
+                return if (rest.startsWith("watch") || rest.contains("youtube.com", true)) {
+                    if (rest.contains("youtube.com", true)) "https://$rest" else "https://m.youtube.com/$rest"
+                } else if (rest.isNotBlank()) {
+                    "https://m.youtube.com/watch?v=${rest.substringBefore('?')}"
+                } else {
+                    "https://m.youtube.com/"
+                }
+            }
+            if (lower.startsWith("vnd.youtube:")) {
+                val id = rawUrl.removePrefix("vnd.youtube:").substringBefore('#').trimStart('/')
+                return if (id.isNotBlank()) "https://m.youtube.com/watch?v=$id" else "https://m.youtube.com/"
+            }
+            if (lower.startsWith("youtube://")) {
+                val rest = rawUrl.removePrefix("youtube://").substringBefore("#Intent").trimStart('/')
+                return if (rest.contains("youtube.com", true)) "https://$rest" else "https://m.youtube.com/$rest"
+            }
+            null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun recreateSurfWebViewAfterCrash(isSurfMain: Boolean) {
+        runOnMain {
+            val oldView = if (isSurfMain) surfMainWebView else surfViewerWebView
+            val parentContainer = oldView.parent as? ViewGroup
+            val preservedLp = oldView.layoutParams ?: FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            val fresh = createSurfWebView(isSurfMain).apply {
+                setBackgroundColor(Color.WHITE)
+            }
+            if (isSurfMain) {
+                surfMainWebView = fresh
+                _surfMainPageUrl.value = AppConfig.TASKS_URL
+                fresh.loadUrl(AppConfig.TASKS_URL)
+            } else {
+                surfViewerWebView = fresh
+                _surfViewerPageUrl.value = "about:blank"
+                _isSurfViewerOpen.value = false
+                if (activeLiveWebTab.value == 3) activeLiveWebTab.value = 2
+            }
+            if (parentContainer != null) {
+                try {
+                    parentContainer.removeView(oldView)
+                    parentContainer.addView(fresh, preservedLp)
+                    syncActiveTabPresentation(parentContainer)
+                } catch (_: Exception) {
+                }
+            }
+            _viewerVersion.value += 1
+            mainHandler.post {
+                try {
+                    (oldView.parent as? ViewGroup)?.removeView(oldView)
+                    oldView.destroy()
+                } catch (_: Exception) {
                 }
             }
         }
@@ -646,6 +985,60 @@ class WebViewManager(private val context: Context) {
 
     suspend fun getViewerCurrentUrl(): String = withContext(Dispatchers.Main) {
         viewerWebView.url ?: _viewerPageUrl.value
+    }
+
+    fun loadInSurfMainTab(url: String) {
+        mainHandler.post {
+            surfMainWebView.setBackgroundColor(Color.WHITE)
+            surfMainWebView.onResume()
+            surfMainWebView.resumeTimers()
+            surfMainWebView.loadUrl(url)
+            _surfMainPageUrl.value = url
+        }
+    }
+
+    fun reloadSurfMainTab() {
+        mainHandler.post {
+            surfMainWebView.setBackgroundColor(Color.WHITE)
+            surfMainWebView.onResume()
+            surfMainWebView.resumeTimers()
+            surfMainWebView.reload()
+        }
+    }
+
+    fun loadInSurfViewerTab(url: String, switchTabIfSurfMode: Boolean = false) {
+        mainHandler.post {
+            surfViewerWebView.setBackgroundColor(Color.WHITE)
+            surfViewerWebView.onResume()
+            surfViewerWebView.resumeTimers()
+            surfViewerWebView.loadUrl(url)
+            _surfViewerPageUrl.value = url
+            val open = url.isNotBlank() && url != "about:blank"
+            _isSurfViewerOpen.value = open
+            if (open && switchTabIfSurfMode && activeLiveWebTab.value == 2) {
+                activeLiveWebTab.value = 3
+            }
+        }
+    }
+
+    fun clearSurfViewerTab() {
+        mainHandler.post {
+            surfViewerWebView.setBackgroundColor(Color.WHITE)
+            surfViewerWebView.loadUrl("about:blank")
+            _surfViewerPageUrl.value = "about:blank"
+            _isSurfViewerOpen.value = false
+            if (activeLiveWebTab.value == 3) {
+                activeLiveWebTab.value = 2
+            }
+        }
+    }
+
+    suspend fun getSurfMainCurrentUrl(): String = withContext(Dispatchers.Main) {
+        surfMainWebView.url ?: _surfMainPageUrl.value
+    }
+
+    suspend fun getSurfViewerCurrentUrl(): String = withContext(Dispatchers.Main) {
+        surfViewerWebView.url ?: _surfViewerPageUrl.value
     }
 
     suspend fun evaluateJs(webView: WebView, script: String): String? =
@@ -939,7 +1332,7 @@ class WebViewManager(private val context: Context) {
         }
     }
 
-    fun allWebViews(): List<WebView> = listOf(mainWebView, viewerWebView)
+    fun allWebViews(): List<WebView> = listOf(mainWebView, viewerWebView, surfMainWebView, surfViewerWebView)
 
     fun attachToOverlayViewport(container: FrameLayout, widthPx: Int, heightPx: Int) {
         runOnMain {
@@ -1010,6 +1403,8 @@ class WebViewManager(private val context: Context) {
         runOnMain {
             val activeView = when (activeLiveWebTab.value) {
                 1 -> viewerWebView
+                2 -> surfMainWebView
+                3 -> surfViewerWebView
                 else -> mainWebView
             }
             allWebViews().forEach { wv ->
@@ -1051,7 +1446,7 @@ class WebViewManager(private val context: Context) {
                     wv.onResume()
                     wv.resumeTimers()
                     val url = wv.url
-                    if (wv === mainWebView && !url.isNullOrBlank() && url != "about:blank" && !isMetaOrInstagramUrl(url)) {
+                    if ((wv === mainWebView || wv === surfMainWebView) && !url.isNullOrBlank() && url != "about:blank" && !isMetaOrInstagramUrl(url)) {
                         wv.evaluateJavascript(VISIBILITY_KEEP_ALIVE_JS, null)
                     }
                 } catch (_: Exception) {

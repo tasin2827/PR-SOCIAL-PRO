@@ -1,0 +1,473 @@
+package com.example.automation
+
+object PrSocialSurfingJsScripts {
+
+    /**
+     * Inspects surfMainWebView to determine the exact pr.social Surfing state:
+     * - "runner": Surfing task page with circular timer badge + "Open the video/website/site" button
+     * - "dashboard": Surfing dashboard containing "EARNED FROM SURFING" or "Start surfing" button
+     * - "bottom_sheet": Category overflow bottom sheet showing the "Surfing / Visits to websites" row
+     * - "end_of_list": Surfing runner/list showing "This is the end of the list" or 0 sites waiting
+     * - "tasks_list": Main /tasks page with top horizontal category strip
+     * - "login": Login/Sign-in prompt detected
+     * - "captcha": Cloudflare/reCAPTCHA/hCaptcha challenge detected
+     */
+    const val INSPECT_SURF_PAGE = """
+        (function() {
+            try {
+                var href = (window.location.href || '').toLowerCase();
+                var body = document.body;
+                var bodyText = body ? (body.innerText || '') : '';
+                var lowerText = bodyText.toLowerCase();
+
+                var isCaptcha = false;
+                if (
+                    document.querySelector('iframe[src*="recaptcha"], iframe[src*="hcaptcha"], iframe[src*="challenges.cloudflare.com"], .cf-turnstile') ||
+                    /verify you are human|checking your browser|just a moment\.\.\./i.test(lowerText)
+                ) {
+                    isCaptcha = true;
+                }
+
+                var isLogin = false;
+                if (
+                    (href.includes('/login') || href.includes('/signin') || href.includes('/sign-in') || href.includes('/auth')) ||
+                    (!!document.querySelector('input[type="password"]') && !lowerText.includes('start surfing') && !lowerText.includes('open the '))
+                ) {
+                    isLogin = true;
+                }
+
+                // Extract USD balance from top bar (e.g. "$0.1234")
+                var balance = '';
+                var balCandidates = document.querySelectorAll('a, button, div, span');
+                for (var bi = 0; bi < balCandidates.length; bi++) {
+                    var bel = balCandidates[bi];
+                    if (bel.children.length > 2) continue;
+                    var br = bel.getBoundingClientRect();
+                    if (br.width <= 0 || br.height <= 0 || br.top > 120) continue;
+                    var bt = (bel.innerText || '').trim();
+                    if (/^\$\d+(?:\.\d{1,6})?$/.test(bt)) {
+                        balance = bt;
+                        break;
+                    }
+                }
+
+                // Extract reward on current surfing task card (e.g. "+$0.0005" or "$0.0005")
+                var reward = 0;
+                var rewardCandidates = document.querySelectorAll('div, span, p, strong, b');
+                for (var ri = 0; ri < rewardCandidates.length; ri++) {
+                    var rel = rewardCandidates[ri];
+                    if (rel.children.length > 1) continue;
+                    var rr = rel.getBoundingClientRect();
+                    if (rr.width <= 0 || rr.height <= 0 || rr.top < 80) continue;
+                    var rt = (rel.innerText || '').trim();
+                    var rm = rt.match(/^\+?\s*\$\s*(\d+(?:\.\d{1,6})?)$/);
+                    if (rm) {
+                        var val = parseFloat(rm[1]);
+                        if (!isNaN(val) && val > 0 && val < 1.0) {
+                            reward = val;
+                            break;
+                        }
+                    }
+                }
+
+                // Detect bottom sheet containing "Surfing" and "Visits to websites"
+                var hasSurfingRow = false;
+                var rows = document.querySelectorAll('a, button, div[role="button"], li, div');
+                for (var sri = 0; sri < rows.length; sri++) {
+                    var row = rows[sri];
+                    var rowRect = row.getBoundingClientRect();
+                    if (rowRect.width < 120 || rowRect.height < 36 || rowRect.height > 150) continue;
+                    var rText = (row.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                    if (rText.includes('surfing') && rText.includes('visits to websites')) {
+                        hasSurfingRow = true;
+                        break;
+                    }
+                }
+
+                // Detect "Start surfing" button
+                var hasStartSurfing = false;
+                var allButtons = document.querySelectorAll('button, a, div[role="button"]');
+                for (var si = 0; si < allButtons.length; si++) {
+                    var sb = allButtons[si];
+                    var sr = sb.getBoundingClientRect();
+                    if (sr.width < 60 || sr.height < 28) continue;
+                    var st = (sb.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                    if (st === 'start surfing' || st.includes('start surfing')) {
+                        hasStartSurfing = true;
+                        break;
+                    }
+                }
+
+                // Detect primary "Open ..." task button on Surfing runner
+                var openLabel = '';
+                var openHref = '';
+                for (var oi = 0; oi < allButtons.length; oi++) {
+                    var ob = allButtons[oi];
+                    var or = ob.getBoundingClientRect();
+                    if (or.width < 80 || or.height < 28 || or.top < 120) continue;
+                    var ot = (ob.innerText || '').replace(/\s+/g, ' ').trim();
+                    var otl = ot.toLowerCase();
+                    if (
+                        otl.startsWith('open the video') ||
+                        otl.startsWith('open video') ||
+                        otl.startsWith('open the website') ||
+                        otl.startsWith('open website') ||
+                        otl.startsWith('open the site') ||
+                        otl.startsWith('open site') ||
+                        /^open\b/.test(otl)
+                    ) {
+                        if (otl.includes('profile') || otl.includes('post') || otl.includes('instagram')) {
+                            continue;
+                        }
+                        openLabel = ot;
+                        if (ob.tagName === 'A' && ob.href && /^https?:\/\//i.test(ob.href)) {
+                            openHref = ob.href;
+                        }
+                        break;
+                    }
+                }
+
+                // Fallback destination URL extraction from task card links/text if openHref is empty
+                var destinationUrl = openHref;
+                if (!destinationUrl) {
+                    var links = document.querySelectorAll('a[href^="http"]');
+                    for (var li = 0; li < links.length; li++) {
+                        var lh = links[li].href || '';
+                        var lhl = lh.toLowerCase();
+                        if (
+                            !lhl.includes('pr.social') &&
+                            !lhl.includes('instagram.com') &&
+                            !lhl.includes('t.me') &&
+                            !lhl.includes('telegram.') &&
+                            links[li].getBoundingClientRect().top > 120
+                        ) {
+                            destinationUrl = lh;
+                            break;
+                        }
+                    }
+                }
+                if (!destinationUrl) {
+                    var urlMatch = bodyText.match(/https?:\/\/(?!pr\.social)[^\s"'<>)]+/i);
+                    if (urlMatch) {
+                        destinationUrl = urlMatch[0];
+                    }
+                }
+
+                // Detect circular timer badge (numeric seconds e.g. 15, 20, 30, 45, 60)
+                var surfSeconds = 0;
+                var timerCandidates = document.querySelectorAll('div, span, p, strong, b');
+                for (var ti = 0; ti < timerCandidates.length; ti++) {
+                    var tel = timerCandidates[ti];
+                    if (tel.children.length > 1) continue;
+                    var tr = tel.getBoundingClientRect();
+                    if (tr.width < 22 || tr.width > 120 || tr.height < 22 || tr.height > 120 || tr.top < 80) continue;
+                    var tt = (tel.innerText || '').trim();
+                    var tm = tt.match(/^(\d{1,3})\s*(?:s|sec|secs|seconds?)?$/i);
+                    if (!tm) continue;
+                    var secVal = parseInt(tm[1], 10);
+                    if (isNaN(secVal) || secVal < 5 || secVal > 180) continue;
+                    var cs = window.getComputedStyle(tel);
+                    var brRadius = parseFloat(cs.borderTopLeftRadius || '0');
+                    var isRound = brRadius >= 14 || (cs.borderRadius && cs.borderRadius.includes('50%'));
+                    var isTimerHint = /sec/i.test(tt) || (tel.parentElement && /timer|sec|watch|view|wait/i.test((tel.parentElement.className || '') + ' ' + (tel.parentElement.innerText || '')));
+                    if (isRound || isTimerHint) {
+                        surfSeconds = secVal;
+                        break;
+                    }
+                }
+
+                // Detect rightmost overflow category card (+24, +25, ..., •••)
+                var hasOverflowCard = false;
+                var topCards = document.querySelectorAll('button, a, div[role="button"], div');
+                for (var ci = 0; ci < topCards.length; ci++) {
+                    var card = topCards[ci];
+                    var cr = card.getBoundingClientRect();
+                    if (cr.top < 40 || cr.top > 260 || cr.width < 28 || cr.width > 120 || cr.height < 28 || cr.height > 120) continue;
+                    var ct = (card.innerText || '').replace(/\s+/g, ' ').trim();
+                    if (/^\+\d+$/.test(ct) || ct === '...' || ct === '•••' || ct === '···') {
+                        hasOverflowCard = true;
+                        break;
+                    }
+                }
+
+                var isEndOfList =
+                    lowerText.includes('this is the end of the list') ||
+                    lowerText.includes('no more websites') ||
+                    lowerText.includes('no sites available') ||
+                    lowerText.includes('no surfing tasks') ||
+                    /0\s+sites?\s+(left|waiting|available)/i.test(lowerText) ||
+                    /all\s+done\s+for\s+now/i.test(lowerText);
+
+                var isDashboard = lowerText.includes('earned from surfing') || hasStartSurfing;
+
+                var screen = 'tasks_list';
+                if (isCaptcha) {
+                    screen = 'captcha';
+                } else if (isLogin) {
+                    screen = 'login';
+                } else if (hasSurfingRow) {
+                    screen = 'bottom_sheet';
+                } else if (openLabel.length > 0 && !isEndOfList) {
+                    screen = 'runner';
+                } else if (isDashboard) {
+                    screen = 'dashboard';
+                } else if (isEndOfList) {
+                    screen = 'end_of_list';
+                }
+
+                return JSON.stringify({
+                    screen: screen,
+                    href: window.location.href || '',
+                    isLogin: isLogin,
+                    isCaptcha: isCaptcha,
+                    balance: balance,
+                    reward: reward,
+                    surfSeconds: surfSeconds,
+                    openLabel: openLabel,
+                    destinationUrl: destinationUrl,
+                    hasOverflowCard: hasOverflowCard,
+                    hasSurfingRow: hasSurfingRow,
+                    hasStartSurfing: hasStartSurfing,
+                    isEndOfList: isEndOfList
+                });
+            } catch (e) {
+                return JSON.stringify({ screen: 'error', error: String(e) });
+            }
+        })();
+    """
+
+    /**
+     * Finds the far-right overflow card (+24, +25, ..., •••) in the top horizontal category strip.
+     */
+    const val FIND_OVERFLOW_CATEGORY_COORDS = """
+        (function() {
+            try {
+                var best = null;
+                var bestRight = -1;
+                var nodes = document.querySelectorAll('button, a, div[role="button"], div, span');
+                for (var i = 0; i < nodes.length; i++) {
+                    var el = nodes[i];
+                    if (el.children.length > 3) continue;
+                    var r = el.getBoundingClientRect();
+                    if (r.top < 40 || r.top > 260 || r.width < 26 || r.width > 120 || r.height < 26 || r.height > 120) continue;
+                    var t = (el.innerText || '').replace(/\s+/g, ' ').trim();
+                    if (/^\+\d+$/.test(t) || t === '...' || t === '•••' || t === '···') {
+                        if (r.right > bestRight) {
+                            bestRight = r.right;
+                            best = { el: el, r: r, label: t };
+                        }
+                    }
+                }
+                if (!best) return null;
+                try { best.el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'end' }); } catch (e) {}
+                var r2 = best.el.getBoundingClientRect();
+                return JSON.stringify({
+                    x: r2.left + r2.width / 2,
+                    y: r2.top + r2.height / 2,
+                    w: r2.width,
+                    h: r2.height,
+                    iw: window.innerWidth || 0,
+                    ih: window.innerHeight || 0,
+                    label: best.label
+                });
+            } catch (e) {
+                return null;
+            }
+        })();
+    """
+
+    /**
+     * Finds the "Surfing" row ("Visits to websites") inside the opened bottom sheet modal.
+     */
+    const val FIND_SURFING_SHEET_ROW_COORDS = """
+        (function() {
+            try {
+                var best = null;
+                var bestArea = 1e12;
+                var nodes = document.querySelectorAll('a, button, div[role="button"], li, div');
+                for (var i = 0; i < nodes.length; i++) {
+                    var el = nodes[i];
+                    var r = el.getBoundingClientRect();
+                    if (r.width < 120 || r.height < 36 || r.height > 150) continue;
+                    var t = (el.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                    if (t.includes('surfing') && t.includes('visits to websites')) {
+                        var area = r.width * r.height;
+                        if (area < bestArea) {
+                            bestArea = area;
+                            best = el;
+                        }
+                    }
+                }
+                if (!best) return null;
+                var r2 = best.getBoundingClientRect();
+                return JSON.stringify({
+                    x: r2.left + r2.width / 2,
+                    y: r2.top + r2.height / 2,
+                    w: r2.width,
+                    h: r2.height,
+                    iw: window.innerWidth || 0,
+                    ih: window.innerHeight || 0
+                });
+            } catch (e) {
+                return null;
+            }
+        })();
+    """
+
+    /**
+     * Finds the "Start surfing" button on the Surfing dashboard / tools page.
+     */
+    const val FIND_START_SURFING_BUTTON_COORDS = """
+        (function() {
+            try {
+                var nodes = document.querySelectorAll('button, a, div[role="button"]');
+                for (var i = 0; i < nodes.length; i++) {
+                    var el = nodes[i];
+                    var r = el.getBoundingClientRect();
+                    if (r.width < 60 || r.height < 28) continue;
+                    var t = (el.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                    if (t === 'start surfing' || t.includes('start surfing')) {
+                        try { el.scrollIntoView({ behavior: 'instant', block: 'center' }); } catch (e) {}
+                        var r2 = el.getBoundingClientRect();
+                        return JSON.stringify({
+                            x: r2.left + r2.width / 2,
+                            y: r2.top + r2.height / 2,
+                            w: r2.width,
+                            h: r2.height,
+                            iw: window.innerWidth || 0,
+                            ih: window.innerHeight || 0
+                        });
+                    }
+                }
+                return null;
+            } catch (e) {
+                return null;
+            }
+        })();
+    """
+
+    /**
+     * Finds the primary "Open ..." button on the Surfing runner ("Open the video", "Open the website", "Open site").
+     */
+    const val FIND_OPEN_TASK_BUTTON_COORDS = """
+        (function() {
+            try {
+                var nodes = document.querySelectorAll('button, a, div[role="button"]');
+                for (var i = 0; i < nodes.length; i++) {
+                    var el = nodes[i];
+                    var r = el.getBoundingClientRect();
+                    if (r.width < 80 || r.height < 28 || r.top < 100) continue;
+                    var t = (el.innerText || '').replace(/\s+/g, ' ').trim();
+                    var tl = t.toLowerCase();
+                    if (
+                        tl.startsWith('open the video') ||
+                        tl.startsWith('open video') ||
+                        tl.startsWith('open the website') ||
+                        tl.startsWith('open website') ||
+                        tl.startsWith('open the site') ||
+                        tl.startsWith('open site') ||
+                        /^open\b/.test(tl)
+                    ) {
+                        if (tl.includes('profile') || tl.includes('post') || tl.includes('instagram')) {
+                            continue;
+                        }
+                        try { el.scrollIntoView({ behavior: 'instant', block: 'center' }); } catch (e) {}
+                        var r2 = el.getBoundingClientRect();
+                        return JSON.stringify({
+                            x: r2.left + r2.width / 2,
+                            y: r2.top + r2.height / 2,
+                            w: r2.width,
+                            h: r2.height,
+                            iw: window.innerWidth || 0,
+                            ih: window.innerHeight || 0,
+                            label: t,
+                            href: (el.tagName === 'A' && el.href && /^https?:\/\//i.test(el.href)) ? el.href : ''
+                        });
+                    }
+                }
+                return null;
+            } catch (e) {
+                return null;
+            }
+        })();
+    """
+
+    const val CLICK_OPEN_TASK_FALLBACK = """
+        (function() {
+            try {
+                var nodes = document.querySelectorAll('button, a, div[role="button"]');
+                for (var i = 0; i < nodes.length; i++) {
+                    var el = nodes[i];
+                    var r = el.getBoundingClientRect();
+                    if (r.width < 80 || r.height < 28 || r.top < 100) continue;
+                    var tl = (el.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                    if (
+                        tl.startsWith('open the video') ||
+                        tl.startsWith('open video') ||
+                        tl.startsWith('open the website') ||
+                        tl.startsWith('open website') ||
+                        tl.startsWith('open the site') ||
+                        tl.startsWith('open site') ||
+                        /^open\b/.test(tl)
+                    ) {
+                        if (tl.includes('profile') || tl.includes('post') || tl.includes('instagram')) continue;
+                        el.click();
+                        return 'clicked';
+                    }
+                }
+                return 'none';
+            } catch (e) {
+                return 'error';
+            }
+        })();
+    """
+
+    /**
+     * YouTube auto-play & skip-ad helper executed ONLY inside surfViewerWebView when URL is youtube.com / youtu.be.
+     */
+    const val YOUTUBE_AUTO_PLAY_AND_SKIP_AD_JS = """
+        (function() {
+            try {
+                var skipSelectors = [
+                    '.ytp-skip-ad-button',
+                    '.ytp-ad-skip-button-modern',
+                    '.ytp-ad-skip-button',
+                    'button.ytp-skip-ad-button',
+                    'button[aria-label*="Skip"]'
+                ];
+                for (var s = 0; s < skipSelectors.length; s++) {
+                    var sb = document.querySelector(skipSelectors[s]);
+                    if (sb && sb.offsetParent !== null) {
+                        sb.click();
+                    }
+                }
+                var buttons = document.querySelectorAll('button, div[role="button"]');
+                for (var b = 0; b < buttons.length; b++) {
+                    var bt = (buttons[b].innerText || '').trim().toLowerCase();
+                    if (bt === 'skip' || bt === 'skip ad' || bt === 'skip ads') {
+                        buttons[b].click();
+                    }
+                }
+                var videos = document.querySelectorAll('video');
+                var playing = false;
+                for (var v = 0; v < videos.length; v++) {
+                    var vid = videos[v];
+                    vid.muted = true;
+                    if (vid.paused) {
+                        var p = vid.play();
+                        if (p && typeof p.catch === 'function') p.catch(function(){});
+                    } else {
+                        playing = true;
+                    }
+                }
+                if (!playing) {
+                    var playBtn = document.querySelector('.ytp-large-play-button, button[aria-label="Play"], button[aria-label="Play video"]');
+                    if (playBtn) playBtn.click();
+                }
+                return playing ? 'playing' : 'triggered';
+            } catch (e) {
+                return 'error';
+            }
+        })();
+    """
+}

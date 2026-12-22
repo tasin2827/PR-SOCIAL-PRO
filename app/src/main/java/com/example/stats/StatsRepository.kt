@@ -42,6 +42,7 @@ data class StatsSnapshot(
     val todayTasks: Int = 0,
     val todayIgTasks: Int = 0,
     val todayTwitterTasks: Int = 0,
+    val todaySurfTasks: Int = 0,
     val todayEarningsUsd: Double = 0.0,
     val totalTasks: Int = 0,
     val siteBalanceText: String = "$0.0000",
@@ -66,6 +67,7 @@ class StatsRepository private constructor(private val context: Context) {
         val TODAY_TASKS = intPreferencesKey("today_tasks")
         val TODAY_IG_TASKS = intPreferencesKey("today_ig_tasks")
         val TODAY_TWITTER_TASKS = intPreferencesKey("today_twitter_tasks")
+        val TODAY_SURF_TASKS = intPreferencesKey("today_surf_tasks")
         val TODAY_EARNINGS = stringPreferencesKey("today_earnings")
         val TOTAL_TASKS = intPreferencesKey("total_tasks")
         val SITE_BALANCE = stringPreferencesKey("site_balance")
@@ -89,6 +91,7 @@ class StatsRepository private constructor(private val context: Context) {
         var todayTasks = prefs[Keys.TODAY_TASKS] ?: 0
         var todayIgTasks = prefs[Keys.TODAY_IG_TASKS] ?: todayTasks
         var todayTwitterTasks = prefs[Keys.TODAY_TWITTER_TASKS] ?: 0
+        var todaySurfTasks = prefs[Keys.TODAY_SURF_TASKS] ?: 0
         var todayEarnings = prefs[Keys.TODAY_EARNINGS]?.toDoubleOrNull() ?: 0.0
         val history = parseHistory(prefs[Keys.HISTORY_JSON]).toMutableList()
 
@@ -100,12 +103,14 @@ class StatsRepository private constructor(private val context: Context) {
             todayTasks = 0
             todayIgTasks = 0
             todayTwitterTasks = 0
+            todaySurfTasks = 0
             todayEarnings = 0.0
             context.prSocialDataStore.edit {
                 it[Keys.TODAY_DATE] = currentDay
                 it[Keys.TODAY_TASKS] = 0
                 it[Keys.TODAY_IG_TASKS] = 0
                 it[Keys.TODAY_TWITTER_TASKS] = 0
+                it[Keys.TODAY_SURF_TASKS] = 0
                 it[Keys.TODAY_EARNINGS] = "0.0"
                 it[Keys.HISTORY_JSON] = encodeHistory(history.takeLast(7))
             }
@@ -115,6 +120,7 @@ class StatsRepository private constructor(private val context: Context) {
             todayTasks = todayTasks,
             todayIgTasks = todayIgTasks,
             todayTwitterTasks = todayTwitterTasks,
+            todaySurfTasks = todaySurfTasks,
             todayEarningsUsd = todayEarnings,
             totalTasks = prefs[Keys.TOTAL_TASKS] ?: 0,
             siteBalanceText = prefs[Keys.SITE_BALANCE] ?: "$0.0000",
@@ -134,8 +140,10 @@ class StatsRepository private constructor(private val context: Context) {
         val current = _stats.value
         val newTodayTasks = current.todayTasks + 1
         val isTwitter = platform.equals("X", ignoreCase = true) || platform.equals("TWITTER", ignoreCase = true)
-        val newIgTasks = if (isTwitter) current.todayIgTasks else current.todayIgTasks + 1
+        val isSurf = platform.equals("SURF", ignoreCase = true) || platform.equals("SF", ignoreCase = true)
+        val newIgTasks = if (isTwitter || isSurf) current.todayIgTasks else current.todayIgTasks + 1
         val newTwTasks = if (isTwitter) current.todayTwitterTasks + 1 else current.todayTwitterTasks
+        val newSurfTasks = if (isSurf) current.todaySurfTasks + 1 else current.todaySurfTasks
         val newTodayEarnings = current.todayEarningsUsd + rewardUsd.coerceAtLeast(0.0)
         val newTotal = current.totalTasks + 1
         val bal = updatedSiteBalance?.takeIf { it.isNotBlank() } ?: current.siteBalanceText
@@ -149,6 +157,7 @@ class StatsRepository private constructor(private val context: Context) {
             todayTasks = newTodayTasks,
             todayIgTasks = newIgTasks,
             todayTwitterTasks = newTwTasks,
+            todaySurfTasks = newSurfTasks,
             todayEarningsUsd = newTodayEarnings,
             totalTasks = newTotal,
             siteBalanceText = bal,
@@ -161,6 +170,7 @@ class StatsRepository private constructor(private val context: Context) {
                 it[Keys.TODAY_TASKS] = newTodayTasks
                 it[Keys.TODAY_IG_TASKS] = newIgTasks
                 it[Keys.TODAY_TWITTER_TASKS] = newTwTasks
+                it[Keys.TODAY_SURF_TASKS] = newSurfTasks
                 it[Keys.TODAY_EARNINGS] = newTodayEarnings.toString()
                 it[Keys.TOTAL_TASKS] = newTotal
                 it[Keys.SITE_BALANCE] = bal
