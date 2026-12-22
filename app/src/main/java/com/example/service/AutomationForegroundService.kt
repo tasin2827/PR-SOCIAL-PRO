@@ -11,6 +11,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
 import android.graphics.PixelFormat
 import android.media.AudioAttributes
 import android.media.AudioFormat
@@ -835,26 +836,42 @@ class AutomationForegroundService : Service() {
             return
         }
 
-        val dm = resources.displayMetrics
-        val screenW = dm.widthPixels.coerceAtLeast(720)
-        val screenH = dm.heightPixels.coerceAtLeast(1280)
-        overlayScreenW = screenW
-        overlayScreenH = screenH
+        val metrics = resources.displayMetrics
+        val portraitWidthPx = minOf(metrics.widthPixels, metrics.heightPixels).coerceAtLeast(720)
+        val portraitHeightPx = maxOf(metrics.widthPixels, metrics.heightPixels).coerceAtLeast(1280)
+        overlayScreenW = portraitWidthPx
+        overlayScreenH = portraitHeightPx
 
         val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        val outer = FrameLayout(this).apply {
+        val outer = object : FrameLayout(this) {
+            override fun onConfigurationChanged(newConfig: Configuration?) {
+                // Intentionally ignore rotation/config changes so background WebViews never resize to landscape
+            }
+        }.apply {
             alpha = 0.01f
             clipChildren = false
             clipToPadding = false
         }
-        val innerViewport = FrameLayout(this).apply {
-            layoutParams = FrameLayout.LayoutParams(screenW, screenH)
+        val innerViewport = object : FrameLayout(this) {
+            override fun onConfigurationChanged(newConfig: Configuration?) {
+                // Keep inner WebView container permanently locked to portrait dimensions
+            }
+
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                super.onMeasure(
+                    MeasureSpec.makeMeasureSpec(portraitWidthPx, MeasureSpec.EXACTLY),
+                    MeasureSpec.makeMeasureSpec(portraitHeightPx, MeasureSpec.EXACTLY)
+                )
+            }
+        }.apply {
+            layoutParams = FrameLayout.LayoutParams(portraitWidthPx, portraitHeightPx)
         }
 
         try {
-            webViewManager.attachToOverlayViewport(innerViewport, screenW, screenH)
+            webViewManager.attachToOverlayViewport(innerViewport, portraitWidthPx, portraitHeightPx)
             outer.addView(innerViewport)
 
+            // Leave params.screenOrientation unset/UNSPECIFIED so user can freely rotate other foreground apps
             val params = WindowManager.LayoutParams(
                 1,
                 1,
@@ -1045,6 +1062,19 @@ class AutomationForegroundService : Service() {
         } catch (_: Exception) {
             stopSelf()
         }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        // Keep background overlay WebViews strictly locked to portrait dimensions on system rotation
+        val vp = overlayViewport
+        if (vp != null && overlayScreenW > 0 && overlayScreenH > 0) {
+            mainHandler.post {
+                val pw = minOf(overlayScreenW, overlayScreenH)
+                val ph = maxOf(overlayScreenW, overlayScreenH)
+                webViewManager.enforcePortraitSizeOnOverlay(vp, pw, ph)
+            }
+        }
+        super.onConfigurationChanged(newConfig)
     }
 
     override fun onDestroy() {

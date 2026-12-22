@@ -1344,6 +1344,8 @@ class WebViewManager(private val context: Context) {
     fun allWebViews(): List<WebView> = listOf(mainWebView, viewerWebView, surfMainWebView, surfViewerWebView)
 
     fun attachToOverlayViewport(container: FrameLayout, widthPx: Int, heightPx: Int) {
+        val portraitWidthPx = minOf(widthPx, heightPx).coerceAtLeast(720)
+        val portraitHeightPx = maxOf(widthPx, heightPx).coerceAtLeast(1280)
         runOnMain {
             allWebViews().forEach { wv ->
                 try { (wv.parent as? ViewGroup)?.removeView(wv) } catch (_: Exception) {}
@@ -1351,10 +1353,28 @@ class WebViewManager(private val context: Context) {
             try {
                 container.removeAllViews()
                 allWebViews().forEach { wv ->
-                    container.addView(wv, FrameLayout.LayoutParams(widthPx, heightPx))
+                    container.addView(wv, FrameLayout.LayoutParams(portraitWidthPx, portraitHeightPx))
                 }
                 syncActiveTabPresentation(container)
-                allWebViews().forEach { wv -> ensureSized(wv, widthPx, heightPx) }
+                allWebViews().forEach { wv -> ensureSized(wv, portraitWidthPx, portraitHeightPx) }
+                keepWebViewsAwake()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    fun enforcePortraitSizeOnOverlay(container: FrameLayout, widthPx: Int, heightPx: Int) {
+        val portraitWidthPx = minOf(widthPx, heightPx).coerceAtLeast(720)
+        val portraitHeightPx = maxOf(widthPx, heightPx).coerceAtLeast(1280)
+        runOnMain {
+            try {
+                container.layoutParams = FrameLayout.LayoutParams(portraitWidthPx, portraitHeightPx)
+                allWebViews().forEach { wv ->
+                    if (wv.parent === container) {
+                        wv.layoutParams = FrameLayout.LayoutParams(portraitWidthPx, portraitHeightPx)
+                    }
+                    ensureSized(wv, portraitWidthPx, portraitHeightPx)
+                }
                 keepWebViewsAwake()
             } catch (_: Exception) {
             }
@@ -1384,12 +1404,12 @@ class WebViewManager(private val context: Context) {
 
     fun ensureSizedIfDetached() {
         runOnMain {
-            val dm = context.resources.displayMetrics
-            val w = dm.widthPixels.coerceAtLeast(720)
-            val h = dm.heightPixels.coerceAtLeast(1280)
+            val metrics = context.resources.displayMetrics
+            val portraitWidthPx = minOf(metrics.widthPixels, metrics.heightPixels).coerceAtLeast(720)
+            val portraitHeightPx = maxOf(metrics.widthPixels, metrics.heightPixels).coerceAtLeast(1280)
             allWebViews().forEach { wv ->
-                if (wv.width <= 0 || wv.height <= 0) {
-                    ensureSized(wv, w, h)
+                if (wv.width <= 0 || wv.height <= 0 || wv.width > wv.height) {
+                    ensureSized(wv, portraitWidthPx, portraitHeightPx)
                 }
             }
         }
