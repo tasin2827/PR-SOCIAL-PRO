@@ -876,16 +876,19 @@ class PrSocialEngine(
 
         if (profileActionResult == "stalled" || profileActionResult == "broken") {
             updateStep("Recovering stalled task on PR Social...")
-            tapElementViaJsCoords(
-                webViewManager.mainWebView,
-                PrSocialJsScripts.FIND_CANCEL_OR_BROKEN_COORDS
-            )
-            delay(postClickDelayMs())
-            val clearedByCancel = pollUntil(2000L, 200L) {
-                val snap = inspectMain()
-                snap != null && snap.modalState == "none"
+            var cleared = false
+            if (profileActionResult == "broken") {
+                tapElementViaJsCoords(
+                    webViewManager.mainWebView,
+                    PrSocialJsScripts.FIND_CANCEL_OR_BROKEN_COORDS
+                )
+                delay(postClickDelayMs())
+                cleared = pollUntil(2000L, 200L) {
+                    val snap = inspectMain()
+                    snap != null && snap.modalState == "none"
+                }
             }
-            if (!clearedByCancel) {
+            if (!cleared) {
                 tapElementViaJsCoords(
                     webViewManager.mainWebView,
                     PrSocialJsScripts.FIND_MODAL_CLOSE_COORDS

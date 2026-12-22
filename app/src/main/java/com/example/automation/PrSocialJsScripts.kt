@@ -416,7 +416,15 @@ object PrSocialJsScripts {
                     cur = cur.parentElement;
                     var cr = cur.getBoundingClientRect();
                     var isFullBackdrop = (cr.height >= window.innerHeight - 20 && cr.width >= window.innerWidth - 20);
-                    if (!isFullBackdrop && cr.height > 180 && cr.width > 240 && (cur.innerText || '').toLowerCase().indexOf('follow on instagram') !== -1) {
+                    var curLower = (cur.innerText || '').toLowerCase();
+                    if (!isFullBackdrop && cr.height > 180 && cr.width > 240 && (
+                        curLower.indexOf('follow on instagram') !== -1 ||
+                        curLower.indexOf('custom comment') !== -1 ||
+                        curLower.indexOf('comment on instagram') !== -1 ||
+                        curLower.indexOf('like on instagram') !== -1 ||
+                        curLower.indexOf('copy the comment') !== -1 ||
+                        curLower.indexOf('paste the comment') !== -1
+                    )) {
                         modalContainer = cur;
                     }
                 }
@@ -1523,7 +1531,12 @@ object PrSocialJsScripts {
                     dt.indexOf('you have another task in progress') !== -1 ||
                     dt.indexOf('then you can start this one') !== -1 ||
                     dt.indexOf('open that task') !== -1 ||
-                    dt.indexOf('follow on instagram') !== -1) {
+                    dt.indexOf('follow on instagram') !== -1 ||
+                    dt.indexOf('custom comment') !== -1 ||
+                    dt.indexOf('comment on instagram') !== -1 ||
+                    dt.indexOf('like on instagram') !== -1 ||
+                    dt.indexOf('copy the comment') !== -1 ||
+                    dt.indexOf('paste the comment') !== -1) {
                     var btns = d.querySelectorAll('button, [role="button"], a, div, span');
                     var candidateBtn = null;
                     var candidateScore = -999999;
@@ -1833,7 +1846,7 @@ object PrSocialJsScripts {
                 if (!isElVisible(b)) continue;
                 var r = b.getBoundingClientRect();
                 var tl = (b.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
-                if (tl === 'link does not work' || tl === 'cancel task') {
+                if (tl === 'link does not work') {
                     var area = r.width * r.height;
                     if (area < bestArea) {
                         bestArea = area;
