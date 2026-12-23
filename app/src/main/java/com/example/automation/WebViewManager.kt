@@ -13,6 +13,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -105,6 +106,32 @@ class WebViewManager(private val context: Context) {
             })();
         """
 
+        private const val SURF_WINDOW_OPEN_HOOK_JS = """
+            (function() {
+                if (window.__surfHooked) return;
+                window.__surfHooked = true;
+                var origOpen = window.open;
+                window.open = function(url, target, features) {
+                    try {
+                        if (url && window.SurfOpenBridge && typeof window.SurfOpenBridge.onOpenUrl === 'function') {
+                            window.SurfOpenBridge.onOpenUrl(String(url));
+                        }
+                    } catch (e) {}
+                    try {
+                        var w = origOpen ? origOpen.apply(this, arguments) : null;
+                        if (w) return w;
+                    } catch (e) {}
+                    return {
+                        closed: false,
+                        focus: function() {},
+                        blur: function() {},
+                        close: function() { this.closed = true; },
+                        location: { href: url ? String(url) : '' }
+                    };
+                };
+            })();
+        """
+
         private fun isMetaOrInstagramUrl(url: String?): Boolean {
             val u = url?.lowercase() ?: return false
             return u.contains("instagram.com") ||
@@ -183,6 +210,31 @@ class WebViewManager(private val context: Context) {
     private var lastTapX: Float = -1f
     @Volatile
     private var lastTapY: Float = -1f
+    @Volatile
+    private var lastCapturedSurfOpenUrl: String = ""
+
+    private inner class SurfOpenBridge {
+        @JavascriptInterface
+        fun onOpenUrl(url: String?) {
+            val cleaned = url?.trim().orEmpty()
+            if (cleaned.isBlank() || cleaned.equals("about:blank", ignoreCase = true)) return
+            val lower = cleaned.lowercase()
+            val normalized = when {
+                lower.startsWith("http://") || lower.startsWith("https://") -> cleaned
+                lower.startsWith("intent://") || lower.startsWith("vnd.youtube:") || lower.startsWith("youtube://") ->
+                    convertDeepLinkToYoutubeHttps(cleaned) ?: cleaned
+                cleaned.startsWith("//") -> "https:$cleaned"
+                else -> return
+            }
+            lastCapturedSurfOpenUrl = normalized
+        }
+    }
+
+    fun clearCapturedSurfOpenUrl() {
+        lastCapturedSurfOpenUrl = ""
+    }
+
+    fun getCapturedSurfOpenUrl(): String = lastCapturedSurfOpenUrl
 
     var mainWebView: WebView = createConfiguredWebView(isMainTab = true)
         private set
@@ -467,6 +519,9 @@ class WebViewManager(private val context: Context) {
             }
 
             val wv = this
+            if (isSurfMain) {
+                addJavascriptInterface(SurfOpenBridge(), "SurfOpenBridge")
+            }
             CookieManager.getInstance().apply {
                 setAcceptCookie(true)
                 setAcceptThirdPartyCookies(wv, true)
@@ -491,6 +546,9 @@ class WebViewManager(private val context: Context) {
                     super.onPageStarted(view, url, favicon)
                     if (isSurfMain) {
                         _surfMainPageUrl.value = url.orEmpty()
+                        if (!url.isNullOrBlank() && url != "about:blank" && !isMetaOrInstagramUrl(url)) {
+                            view?.evaluateJavascript(SURF_WINDOW_OPEN_HOOK_JS, null)
+                        }
                     } else if (!url.isNullOrBlank()) {
                         _surfViewerPageUrl.value = url
                         _isSurfViewerOpen.value = url != "about:blank"
@@ -501,6 +559,9 @@ class WebViewManager(private val context: Context) {
                     super.onPageFinished(view, url)
                     if (isSurfMain) {
                         _surfMainPageUrl.value = url.orEmpty()
+                        if (!url.isNullOrBlank() && url != "about:blank" && !isMetaOrInstagramUrl(url)) {
+                            view?.evaluateJavascript(SURF_WINDOW_OPEN_HOOK_JS, null)
+                        }
                     } else {
                         _surfViewerPageUrl.value = url.orEmpty()
                         _isSurfViewerOpen.value = !url.isNullOrBlank() && url != "about:blank"

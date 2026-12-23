@@ -364,7 +364,8 @@ class PrSocialSurfingEngine(
             remainingDwellSec = surfSeconds + 3
         )
 
-        // Ensure surfViewerWebView starts clean so we can detect the newly opened URL
+        // Ensure surfViewerWebView and SurfOpenBridge start clean so we detect newly opened URLs
+        webViewManager.clearCapturedSurfOpenUrl()
         webViewManager.clearSurfViewerTab()
         tickedDelay(200L)
 
@@ -375,32 +376,69 @@ class PrSocialSurfingEngine(
         )
         tickedDelay(150L)
 
-        val nativeTapped = tapByScript(PrSocialSurfingJsScripts.FIND_OPEN_TASK_BUTTON_COORDS)
-        var viewerUrl = waitForSurfViewerUrl(timeoutMs = 1_200L)
-
-        // Single JS click fallback if surfViewerWebView hasn't started loading within 1.2s
-        if (viewerUrl.isBlank()) {
-            if (!nativeTapped || viewerUrl.isBlank()) {
-                webViewManager.evaluateJs(
-                    webViewManager.surfMainWebView,
-                    PrSocialSurfingJsScripts.CLICK_OPEN_TASK_FALLBACK
+        val openBtnRaw = webViewManager.evaluateJs(
+            webViewManager.surfMainWebView,
+            PrSocialSurfingJsScripts.FIND_OPEN_TASK_BUTTON_COORDS
+        )
+        val openBtnObj = parseJson(openBtnRaw)
+        val openBtnHref = openBtnObj?.optString("href", "").orEmpty()
+        val nativeTapped = if (openBtnObj != null) {
+            val x = openBtnObj.optDouble("x", Double.NaN).toFloat()
+            val y = openBtnObj.optDouble("y", Double.NaN).toFloat()
+            if (x.isFinite() && y.isFinite()) {
+                webViewManager.dispatchNativeTap(
+                    webView = webViewManager.surfMainWebView,
+                    cssX = x,
+                    cssY = y,
+                    innerWidth = openBtnObj.optDouble("iw", 0.0).toFloat(),
+                    innerHeight = openBtnObj.optDouble("ih", 0.0).toFloat(),
+                    elementWidth = openBtnObj.optDouble("w", 0.0).toFloat(),
+                    elementHeight = openBtnObj.optDouble("h", 0.0).toFloat()
                 )
+                true
+            } else {
+                false
             }
-            viewerUrl = waitForSurfViewerUrl(timeoutMs = 2_400L)
+        } else {
+            false
         }
 
-        // Last resort fallback: load extracted URL directly in surfViewerWebView
-        if (viewerUrl.isBlank() &&
-            (fallbackDestUrl.startsWith("http://", true) || fallbackDestUrl.startsWith("https://", true))
-        ) {
-            val switchTab = prefsRepo.settings.value.runMode == RunMode.SURFING_ONLY
-            webViewManager.loadInSurfViewerTab(fallbackDestUrl, switchTabIfSurfMode = switchTab)
-            viewerUrl = fallbackDestUrl
-            tickedDelay(800L)
+        // Wait 700ms: if neither onCreateWindow nor SurfOpenBridge fired yet, call btn.click() ONCE
+        var viewerUrl = waitForSurfViewerUrl(timeoutMs = 700L)
+        var capturedUrl = webViewManager.getCapturedSurfOpenUrl()
+        var jsClickedHref = ""
+        if (viewerUrl.isBlank() && capturedUrl.isBlank()) {
+            val jsClickRes = webViewManager.evaluateJs(
+                webViewManager.surfMainWebView,
+                PrSocialSurfingJsScripts.CLICK_OPEN_TASK_FALLBACK
+            ).orEmpty()
+            if (jsClickRes.startsWith("http://", true) || jsClickRes.startsWith("https://", true)) {
+                jsClickedHref = jsClickRes
+            }
+            // Wait remaining 500ms (total 1.2s after tap) for onCreateWindow to load surfViewerWebView
+            viewerUrl = waitForSurfViewerUrl(timeoutMs = 500L)
+            capturedUrl = webViewManager.getCapturedSurfOpenUrl()
+        } else if (viewerUrl.isBlank()) {
+            viewerUrl = waitForSurfViewerUrl(timeoutMs = 500L)
+        }
+
+        // Guaranteed fallback: if onCreateWindow did not load surfViewerWebView within 1.2s,
+        // load URL captured by SurfOpenBridge, button href, or extracted card URL directly on Main
+        if (viewerUrl.isBlank()) {
+            val resolvedFallback = listOf(capturedUrl, openBtnHref, jsClickedHref, fallbackDestUrl)
+                .firstOrNull { it.startsWith("http://", true) || it.startsWith("https://", true) }
+                .orEmpty()
+            if (resolvedFallback.isNotBlank()) {
+                val switchTab = webViewManager.activeLiveWebTab.value == 2 ||
+                    prefsRepo.settings.value.runMode == RunMode.SURFING_ONLY
+                webViewManager.loadInSurfViewerTab(resolvedFallback, switchTabIfSurfMode = switchTab)
+                viewerUrl = resolvedFallback
+                tickedDelay(800L)
+            }
         }
 
         if (viewerUrl.isBlank()) {
-            statsRepo.appendLog("Surfing: Destination URL did not open — retrying", isError = false)
+            statsRepo.appendLog("Surfing: Destination URL did not open (native=$nativeTapped) — retrying", isError = false)
             updateState(stepText = "Surfing: Link did not open, retrying...")
             tickedDelay(2_000L)
             return
@@ -587,14 +625,14 @@ class PrSocialSurfingEngine(
     }
 
     private suspend fun sleepEndOfList() {
-        val totalWaitSec = (AppConfig.EMPTY_TASK_RELOAD_DELAY_MS / 1000L).toInt().coerceAtLeast(45)
+        val totalWaitSec = 10
         statsRepo.appendLog("Surfing: End of list — waiting ${totalWaitSec}s before reload")
         for (sec in totalWaitSec downTo 1) {
             if (!isEngineActiveFlag) return
             updateState(
                 remainingDwellSec = sec,
                 totalDwellSec = totalWaitSec,
-                stepText = "Surfing: End of list • Reload in ${sec}s"
+                stepText = "Surfing: 0 tasks — refreshing in ${sec}s..."
             )
             delay(1_000L)
             lastActivityMs = System.currentTimeMillis()

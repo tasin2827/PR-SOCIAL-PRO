@@ -449,17 +449,16 @@ object PrSocialSurfingJsScripts {
 
     /**
      * Scrolls the primary "Open ..." task button ("Open the video", "Open the website", "Open site") into center view.
+     * Searches both the main document and any same-origin iframe.contentDocument.
      */
     const val SCROLL_OPEN_TASK_INTO_VIEW = """
         (function() {
             try {
-                var nodes = document.querySelectorAll('button, a, div[role="button"]');
-                for (var i = 0; i < nodes.length; i++) {
-                    var el = nodes[i];
-                    var r = el.getBoundingClientRect();
-                    if (r.width < 80 || r.height < 28 || r.top < 60) continue;
-                    var tl = (el.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
-                    if (
+                function matchesOpenLabel(text) {
+                    var tl = (text || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                    if (!tl || tl.length > 48) return false;
+                    if (tl.includes('profile') || tl.includes('post') || tl.includes('instagram')) return false;
+                    return (
                         tl.startsWith('open the video') ||
                         tl.startsWith('open video') ||
                         tl.startsWith('open the website') ||
@@ -467,11 +466,39 @@ object PrSocialSurfingJsScripts {
                         tl.startsWith('open the site') ||
                         tl.startsWith('open site') ||
                         tl.startsWith('open ')
-                    ) {
-                        if (tl.includes('profile') || tl.includes('post') || tl.includes('instagram')) continue;
-                        el.scrollIntoView({ behavior: 'instant', block: 'center' });
-                        return 'scrolled';
+                    );
+                }
+                function searchDoc(doc) {
+                    if (!doc) return false;
+                    var nodes = doc.querySelectorAll('button, a, [role="button"], div');
+                    var best = null;
+                    var bestArea = 1e12;
+                    for (var i = 0; i < nodes.length; i++) {
+                        var el = nodes[i];
+                        var r = el.getBoundingClientRect();
+                        if (r.width < 80 || r.height < 28 || r.height > 120 || r.top < 20) continue;
+                        if (!matchesOpenLabel(el.innerText)) continue;
+                        var area = r.width * r.height;
+                        if (area < bestArea) {
+                            bestArea = area;
+                            best = el;
+                        }
                     }
+                    if (!best) return false;
+                    var target = best.closest('button, a, [role="button"]') || best;
+                    target.scrollIntoView({ behavior: 'instant', block: 'center' });
+                    return true;
+                }
+                if (searchDoc(document)) return 'scrolled';
+                var iframes = document.querySelectorAll('iframe');
+                for (var f = 0; f < iframes.length; f++) {
+                    try {
+                        var idoc = iframes[f].contentDocument;
+                        if (searchDoc(idoc)) {
+                            iframes[f].scrollIntoView({ behavior: 'instant', block: 'center' });
+                            return 'scrolled_iframe';
+                        }
+                    } catch (e) {}
                 }
                 return 'not_found';
             } catch (e) {
@@ -481,19 +508,17 @@ object PrSocialSurfingJsScripts {
     """
 
     /**
-     * Finds fresh bounding coordinates of the primary "Open ..." button on the Surfing runner.
+     * Finds fresh bounding coordinates (including iframe viewport offset) of the primary "Open ..." button
+     * across both main document and same-origin iframes.
      */
     const val FIND_OPEN_TASK_BUTTON_COORDS = """
         (function() {
             try {
-                var nodes = document.querySelectorAll('button, a, div[role="button"]');
-                for (var i = 0; i < nodes.length; i++) {
-                    var el = nodes[i];
-                    var r = el.getBoundingClientRect();
-                    if (r.width < 80 || r.height < 28 || r.top < 60) continue;
-                    var t = (el.innerText || '').replace(/\s+/g, ' ').trim();
-                    var tl = t.toLowerCase();
-                    if (
+                function matchesOpenLabel(text) {
+                    var tl = (text || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                    if (!tl || tl.length > 48) return false;
+                    if (tl.includes('profile') || tl.includes('post') || tl.includes('instagram')) return false;
+                    return (
                         tl.startsWith('open the video') ||
                         tl.startsWith('open video') ||
                         tl.startsWith('open the website') ||
@@ -501,21 +526,56 @@ object PrSocialSurfingJsScripts {
                         tl.startsWith('open the site') ||
                         tl.startsWith('open site') ||
                         tl.startsWith('open ')
-                    ) {
-                        if (tl.includes('profile') || tl.includes('post') || tl.includes('instagram')) {
-                            continue;
+                    );
+                }
+                function findInDoc(doc, offsetX, offsetY) {
+                    if (!doc) return null;
+                    var nodes = doc.querySelectorAll('button, a, [role="button"], div');
+                    var best = null;
+                    var bestArea = 1e12;
+                    for (var i = 0; i < nodes.length; i++) {
+                        var el = nodes[i];
+                        var r = el.getBoundingClientRect();
+                        if (r.width < 80 || r.height < 28 || r.height > 120 || r.top < 10) continue;
+                        var t = (el.innerText || '').replace(/\s+/g, ' ').trim();
+                        if (!matchesOpenLabel(t)) continue;
+                        var area = r.width * r.height;
+                        if (area < bestArea) {
+                            bestArea = area;
+                            best = el;
                         }
-                        return JSON.stringify({
-                            x: r.left + r.width / 2,
-                            y: r.top + r.height / 2,
-                            w: r.width,
-                            h: r.height,
-                            iw: window.innerWidth || 0,
-                            ih: window.innerHeight || 0,
-                            label: t,
-                            href: (el.tagName === 'A' && el.href && /^https?:\/\//i.test(el.href)) ? el.href : ''
-                        });
                     }
+                    if (!best) return null;
+                    var target = best.closest('button, a, [role="button"]') || best;
+                    var r2 = target.getBoundingClientRect();
+                    var href = '';
+                    if (target.tagName === 'A' && target.href && /^https?:\/\//i.test(target.href)) {
+                        href = target.href;
+                    } else if (target.getAttribute) {
+                        var du = target.getAttribute('data-url') || target.getAttribute('data-href') || target.getAttribute('href') || '';
+                        if (/^https?:\/\//i.test(du)) href = du;
+                    }
+                    return {
+                        x: offsetX + r2.left + r2.width / 2,
+                        y: offsetY + r2.top + r2.height / 2,
+                        w: r2.width,
+                        h: r2.height,
+                        iw: window.innerWidth || 0,
+                        ih: window.innerHeight || 0,
+                        label: (target.innerText || '').replace(/\s+/g, ' ').trim(),
+                        href: href
+                    };
+                }
+                var res = findInDoc(document, 0, 0);
+                if (res) return JSON.stringify(res);
+                var iframes = document.querySelectorAll('iframe');
+                for (var f = 0; f < iframes.length; f++) {
+                    try {
+                        var fr = iframes[f].getBoundingClientRect();
+                        var idoc = iframes[f].contentDocument;
+                        var fRes = findInDoc(idoc, fr.left, fr.top);
+                        if (fRes) return JSON.stringify(fRes);
+                    } catch (e) {}
                 }
                 return null;
             } catch (e) {
@@ -527,13 +587,11 @@ object PrSocialSurfingJsScripts {
     const val CLICK_OPEN_TASK_FALLBACK = """
         (function() {
             try {
-                var nodes = document.querySelectorAll('button, a, div[role="button"]');
-                for (var i = 0; i < nodes.length; i++) {
-                    var el = nodes[i];
-                    var r = el.getBoundingClientRect();
-                    if (r.width < 80 || r.height < 28 || r.top < 60) continue;
-                    var tl = (el.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
-                    if (
+                function matchesOpenLabel(text) {
+                    var tl = (text || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                    if (!tl || tl.length > 48) return false;
+                    if (tl.includes('profile') || tl.includes('post') || tl.includes('instagram')) return false;
+                    return (
                         tl.startsWith('open the video') ||
                         tl.startsWith('open video') ||
                         tl.startsWith('open the website') ||
@@ -541,11 +599,38 @@ object PrSocialSurfingJsScripts {
                         tl.startsWith('open the site') ||
                         tl.startsWith('open site') ||
                         tl.startsWith('open ')
-                    ) {
-                        if (tl.includes('profile') || tl.includes('post') || tl.includes('instagram')) continue;
-                        el.click();
-                        return 'clicked';
+                    );
+                }
+                function clickInDoc(doc) {
+                    if (!doc) return '';
+                    var nodes = doc.querySelectorAll('button, a, [role="button"], div');
+                    var best = null;
+                    var bestArea = 1e12;
+                    for (var i = 0; i < nodes.length; i++) {
+                        var el = nodes[i];
+                        var r = el.getBoundingClientRect();
+                        if (r.width < 80 || r.height < 28 || r.height > 120 || r.top < 10) continue;
+                        if (!matchesOpenLabel(el.innerText)) continue;
+                        var area = r.width * r.height;
+                        if (area < bestArea) {
+                            bestArea = area;
+                            best = el;
+                        }
                     }
+                    if (!best) return '';
+                    var target = best.closest('button, a, [role="button"]') || best;
+                    var href = (target.tagName === 'A' && target.href && /^https?:\/\//i.test(target.href)) ? target.href : '';
+                    target.click();
+                    return href || 'clicked';
+                }
+                var c = clickInDoc(document);
+                if (c) return c;
+                var iframes = document.querySelectorAll('iframe');
+                for (var f = 0; f < iframes.length; f++) {
+                    try {
+                        var fc = clickInDoc(iframes[f].contentDocument);
+                        if (fc) return fc;
+                    } catch (e) {}
                 }
                 return 'none';
             } catch (e) {

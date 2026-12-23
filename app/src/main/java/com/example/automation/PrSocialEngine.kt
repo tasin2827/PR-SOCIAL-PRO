@@ -1450,15 +1450,18 @@ class PrSocialEngine(
     }
 
     private suspend fun waitEmptyListReloadDelay(statusMessage: String, onlyNonFollow: Boolean) {
-        val totalSec = (AppConfig.EMPTY_TASK_RELOAD_DELAY_MS / 1000L).toInt().coerceAtLeast(1)
+        val totalSec = 10
         statsRepo.appendLog(
-            if (onlyNonFollow) "0 valid Follow tasks (only Comment/Like tasks found); reloading in ${totalSec}s"
-            else "0 Instagram Follow tasks left; reloading in ${totalSec}s"
+            if (onlyNonFollow) "No Follow tasks (only Comment/Like or empty) — refreshing in ${totalSec}s..."
+            else "0 Instagram Follow tasks left — refreshing in ${totalSec}s..."
         )
         for (remSec in totalSec downTo 1) {
             if (!scope.isActive || _state.value.status != EngineStatus.RUNNING || !isEngineActiveFlag) return
             lastActivityMs = System.currentTimeMillis()
-            updateStep("$statusMessage (${remSec}s)")
+            updateStep(
+                if (onlyNonFollow) "No Follow tasks (only Comment/Like or empty) — refreshing in ${remSec}s..."
+                else "$statusMessage (${remSec}s)"
+            )
             delay(1000L)
         }
         if (!scope.isActive || _state.value.status != EngineStatus.RUNNING || !isEngineActiveFlag) return
