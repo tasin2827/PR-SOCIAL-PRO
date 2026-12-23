@@ -578,7 +578,9 @@ object PrSocialJsScripts {
             var hasTaskInProgressBanner = (isOnTasks && modalState === 'none') ? !!findContinueButton(false) : false;
 
             var isForbiddenTask = (modalState === 'start_ready' || modalState === 'in_progress') &&
-                (!STRICT_FOLLOW_WHITELIST_RE.test(modalText) || isForbiddenModalText(modalText));
+                (!STRICT_FOLLOW_WHITELIST_RE.test(modalText) || isForbiddenModalText(modalText) ||
+                    ((modalLower.indexOf('like on') !== -1 || modalLower.indexOf('comment on') !== -1 || modalLower.indexOf('custom comment') !== -1) &&
+                        modalLower.indexOf('follow on') === -1));
 
             return JSON.stringify({
                 url: url,
@@ -1972,6 +1974,155 @@ object PrSocialJsScripts {
                 var t = (b.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
                 if (t === 'follow' || t === 'follow back') {
                     b.click();
+                    return 'clicked';
+                }
+            }
+            return 'not_found';
+        })();
+    """.trimIndent()
+
+    // Bottom-left "Cancel task" text button inside an accidentally opened Like/Comment modal
+    val FIND_CANCEL_TASK_COORDS = """
+        (function() {
+            $VISIBILITY_HELPER_JS
+            var prev = document.querySelectorAll('[data-pr-cancel-task="1"]');
+            for (var p = 0; p < prev.length; p++) {
+                prev[p].removeAttribute('data-pr-cancel-task');
+            }
+            var nodes = document.querySelectorAll('button, [role="button"], a, span, div');
+            var best = null;
+            var bestScore = -99999999;
+            for (var i = 0; i < nodes.length; i++) {
+                var el = nodes[i];
+                if (!isElVisible(el)) continue;
+                var txt = (el.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                if (txt !== 'cancel task') continue;
+                var r = el.getBoundingClientRect();
+                if (r.width < 32 || r.width > 240 || r.height < 16 || r.height > 80) continue;
+                var tag = (el.tagName || '').toLowerCase();
+                var role = (el.getAttribute && (el.getAttribute('role') || '').toLowerCase()) || '';
+                var isSemantic = (tag === 'button' || tag === 'a' || role === 'button') ? 1 : 0;
+                // Prefer bottom-left clickable button
+                var sc = (isSemantic * 50000) + (r.top * 10) - (r.left * 5) - (r.width * r.height * 0.1);
+                if (sc > bestScore) {
+                    bestScore = sc;
+                    best = el;
+                }
+            }
+            if (!best) {
+                return JSON.stringify({ found: false, scrolled: false, x: 0, y: 0, width: 0, height: 0, innerWidth: window.innerWidth, innerHeight: window.innerHeight });
+            }
+            best.setAttribute('data-pr-cancel-task', '1');
+            var br = best.getBoundingClientRect();
+            var didScroll = false;
+            if (br.top < 10 || br.bottom > window.innerHeight - 10) {
+                best.scrollIntoView({ behavior: 'instant', block: 'center' });
+                didScroll = true;
+            }
+            var nr = best.getBoundingClientRect();
+            return JSON.stringify({
+                found: true,
+                scrolled: didScroll,
+                x: nr.left + nr.width / 2,
+                y: nr.top + nr.height / 2,
+                width: nr.width,
+                height: nr.height,
+                innerWidth: window.innerWidth,
+                innerHeight: window.innerHeight
+            });
+        })();
+    """.trimIndent()
+
+    val CLICK_CANCEL_TASK_FALLBACK = """
+        (function() {
+            $VISIBILITY_HELPER_JS
+            var el = document.querySelector('[data-pr-cancel-task="1"]');
+            if (el && isElVisible(el)) {
+                el.click();
+                return 'clicked';
+            }
+            var nodes = document.querySelectorAll('button, [role="button"], a, span, div');
+            for (var i = 0; i < nodes.length; i++) {
+                var n = nodes[i];
+                if (!isElVisible(n)) continue;
+                var t = (n.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                if (t === 'cancel task') {
+                    n.click();
+                    return 'clicked';
+                }
+            }
+            return 'not_found';
+        })();
+    """.trimIndent()
+
+    // Confirmation button "Yes, cancel it" (strictly NEVER taps "Keep the task")
+    val FIND_CONFIRM_CANCEL_YES_COORDS = """
+        (function() {
+            $VISIBILITY_HELPER_JS
+            var prev = document.querySelectorAll('[data-pr-cancel-yes="1"]');
+            for (var p = 0; p < prev.length; p++) {
+                prev[p].removeAttribute('data-pr-cancel-yes');
+            }
+            var nodes = document.querySelectorAll('button, [role="button"], a, span, div');
+            var best = null;
+            var bestScore = -99999999;
+            for (var i = 0; i < nodes.length; i++) {
+                var el = nodes[i];
+                if (!isElVisible(el)) continue;
+                var txt = (el.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                if (txt.indexOf('keep the task') !== -1) continue;
+                if (txt !== 'yes, cancel it' && txt !== 'yes cancel it') continue;
+                var r = el.getBoundingClientRect();
+                if (r.width < 32 || r.width > 260 || r.height < 16 || r.height > 80) continue;
+                var tag = (el.tagName || '').toLowerCase();
+                var role = (el.getAttribute && (el.getAttribute('role') || '').toLowerCase()) || '';
+                var isSemantic = (tag === 'button' || tag === 'a' || role === 'button') ? 1 : 0;
+                var sc = (isSemantic * 50000) + (r.top * 10) - (r.width * r.height * 0.1);
+                if (sc > bestScore) {
+                    bestScore = sc;
+                    best = el;
+                }
+            }
+            if (!best) {
+                return JSON.stringify({ found: false, scrolled: false, x: 0, y: 0, width: 0, height: 0, innerWidth: window.innerWidth, innerHeight: window.innerHeight });
+            }
+            best.setAttribute('data-pr-cancel-yes', '1');
+            var br = best.getBoundingClientRect();
+            var didScroll = false;
+            if (br.top < 10 || br.bottom > window.innerHeight - 10) {
+                best.scrollIntoView({ behavior: 'instant', block: 'center' });
+                didScroll = true;
+            }
+            var nr = best.getBoundingClientRect();
+            return JSON.stringify({
+                found: true,
+                scrolled: didScroll,
+                x: nr.left + nr.width / 2,
+                y: nr.top + nr.height / 2,
+                width: nr.width,
+                height: nr.height,
+                innerWidth: window.innerWidth,
+                innerHeight: window.innerHeight
+            });
+        })();
+    """.trimIndent()
+
+    val CLICK_CONFIRM_CANCEL_YES_FALLBACK = """
+        (function() {
+            $VISIBILITY_HELPER_JS
+            var el = document.querySelector('[data-pr-cancel-yes="1"]');
+            if (el && isElVisible(el)) {
+                el.click();
+                return 'clicked';
+            }
+            var nodes = document.querySelectorAll('button, [role="button"], a, span, div');
+            for (var i = 0; i < nodes.length; i++) {
+                var n = nodes[i];
+                if (!isElVisible(n)) continue;
+                var t = (n.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                if (t.indexOf('keep the task') !== -1) continue;
+                if (t === 'yes, cancel it' || t === 'yes cancel it') {
+                    n.click();
                     return 'clicked';
                 }
             }

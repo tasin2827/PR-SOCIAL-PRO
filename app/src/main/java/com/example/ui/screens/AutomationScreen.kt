@@ -162,10 +162,13 @@ fun AutomationScreen(
     }
 
     val engineState by service.engine.state.collectAsStateWithLifecycle()
+    val tiktokState by service.tiktokEngine.state.collectAsStateWithLifecycle()
     val isAlarmRinging by service.alarmManager.isRinging.collectAsStateWithLifecycle()
     val activeTab by service.webViewManager.activeLiveWebTab.collectAsStateWithLifecycle()
     val isIgViewerOpen by service.webViewManager.isIgViewerOpen.collectAsStateWithLifecycle()
+    val isTtViewerOpen by service.webViewManager.isTtViewerOpen.collectAsStateWithLifecycle()
     val viewerVersion by service.webViewManager.viewerVersion.collectAsStateWithLifecycle()
+    val ttViewerVersion by service.webViewManager.ttViewerVersion.collectAsStateWithLifecycle()
     val overlayActive by service.overlayActive.collectAsStateWithLifecycle()
 
     var isFullscreen by remember { mutableStateOf(false) }
@@ -174,7 +177,8 @@ fun AutomationScreen(
         isFullscreen = false
     }
 
-    val isRunningOrPaused = engineState.status != EngineStatus.IDLE
+    val isTtTabActive = activeTab == 4 || activeTab == 5
+    val isRunningOrPaused = engineState.status != EngineStatus.IDLE || tiktokState.status != EngineStatus.IDLE
 
     Column(
         modifier = Modifier
@@ -197,7 +201,15 @@ fun AutomationScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier.weight(1f)
                     ) {
-                        val combinedStatus = engineState.status
+                        val combinedStatus = when {
+                            isTtTabActive -> tiktokState.status
+                            engineState.status == EngineStatus.PAUSED_CAPTCHA || tiktokState.status == EngineStatus.PAUSED_CAPTCHA -> EngineStatus.PAUSED_CAPTCHA
+                            engineState.status == EngineStatus.PAUSED_LOGIN || tiktokState.status == EngineStatus.PAUSED_LOGIN -> EngineStatus.PAUSED_LOGIN
+                            engineState.status == EngineStatus.RUNNING || tiktokState.status == EngineStatus.RUNNING -> EngineStatus.RUNNING
+                            else -> EngineStatus.IDLE
+                        }
+                        val activeStepText = if (isTtTabActive) tiktokState.stepText else engineState.stepText
+                        val headerPrefix = if (isTtTabActive) "TT" else if (tiktokState.status != EngineStatus.IDLE && engineState.status != EngineStatus.IDLE) "IG+TT" else "IG"
                         val dotColor = when (combinedStatus) {
                             EngineStatus.RUNNING -> EmeraldActive
                             EngineStatus.PAUSED_LOGIN, EngineStatus.PAUSED_CAPTCHA -> CrimsonError
@@ -208,17 +220,17 @@ fun AutomationScreen(
                             active = combinedStatus == EngineStatus.RUNNING
                         )
                         Spacer(Modifier.width(8.dp))
-                        PrBrandBadge(size = 20.dp)
+                        if (isTtTabActive) TikTokMiniBadge(size = 20.dp) else PrBrandBadge(size = 20.dp)
                         Spacer(Modifier.width(8.dp))
                         Column {
                             Text(
-                                text = "IG • ${combinedStatus.label}",
+                                text = "$headerPrefix • ${combinedStatus.label}",
                                 style = MaterialTheme.typography.labelLarge.copy(color = TextPrimary),
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
                             Text(
-                                text = engineState.stepText,
+                                text = activeStepText,
                                 style = MaterialTheme.typography.bodySmall.copy(color = TextSecondary),
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
@@ -236,8 +248,8 @@ fun AutomationScreen(
                         )
                         val timerLabel = when {
                             !isRunningOrPaused -> if (stats.selectedHours < 0) "Non-Stop ∞" else "${stats.selectedHours}H Timer"
-                            engineState.isNonStop -> "24/7 ∞"
-                            else -> formatCountdown(engineState.remainingTimerMs)
+                            engineState.isNonStop || tiktokState.isNonStop -> "24/7 ∞"
+                            else -> formatCountdown(if (engineState.remainingTimerMs > 0L) engineState.remainingTimerMs else tiktokState.remainingTimerMs)
                         }
                         Text(
                             text = timerLabel,
@@ -278,6 +290,28 @@ fun AutomationScreen(
                     testTag = "live_web_tab_ig_viewer"
                 )
             }
+            if (tiktokState.status != EngineStatus.IDLE || isTtTabActive) {
+                DynamicBrowserTabPill(
+                    label = "PR TT",
+                    selected = activeTab == 4,
+                    closable = false,
+                    badge = { TikTokMiniBadge(size = 16.dp) },
+                    onSelect = { service.webViewManager.activeLiveWebTab.value = 4 },
+                    onClose = {},
+                    testTag = "live_web_tab_tt_main"
+                )
+            }
+            if (isTtViewerOpen) {
+                DynamicBrowserTabPill(
+                    label = "TikTok",
+                    selected = activeTab == 5,
+                    closable = true,
+                    badge = { TikTokMiniBadge(size = 16.dp) },
+                    onSelect = { service.webViewManager.activeLiveWebTab.value = 5 },
+                    onClose = { service.webViewManager.clearTtViewerTab() },
+                    testTag = "live_web_tab_tt_viewer"
+                )
+            }
 
             ShimmerGradientButton(
                 text = "IG Login",
@@ -286,6 +320,13 @@ fun AutomationScreen(
                 minHeight = 40.dp,
                 testTag = "live_web_login_helper"
             )
+            ShimmerGradientButton(
+                text = "TT Login",
+                icon = Icons.Filled.Login,
+                onClick = { service.webViewManager.openTtLoginTab() },
+                minHeight = 40.dp,
+                testTag = "live_web_tt_login_helper"
+            )
 
             ShimmerGradientButton(
                 text = "",
@@ -293,6 +334,8 @@ fun AutomationScreen(
                 onClick = {
                     when (activeTab) {
                         1 -> service.webViewManager.loadInViewerTab(AppConfig.INSTAGRAM_LOGIN_URL)
+                        4 -> service.webViewManager.loadInTtMainTab(AppConfig.TASKS_URL)
+                        5 -> service.webViewManager.loadInTtViewerTab(WebViewManager.TIKTOK_LOGIN_URL, switchTabIfTtMode = true)
                         else -> service.webViewManager.loadInMainTab(AppConfig.TARGET_URL)
                     }
                 },
@@ -305,6 +348,8 @@ fun AutomationScreen(
                 onClick = {
                     when (activeTab) {
                         1 -> service.webViewManager.viewerWebView.reload()
+                        4 -> service.webViewManager.ttMainWebView.reload()
+                        5 -> service.webViewManager.ttViewerWebView.reload()
                         else -> service.webViewManager.mainWebView.reload()
                     }
                 },
@@ -320,7 +365,7 @@ fun AutomationScreen(
             )
         }
 
-        // Strictly isolated Zero-Blink PersistentWebViewHost (PR Social + Instagram viewer)
+        // Strictly isolated Zero-Blink PersistentWebViewHost (PR Social + Instagram + TikTok viewers)
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -331,7 +376,7 @@ fun AutomationScreen(
             PersistentWebViewHost(
                 webViewManager = service.webViewManager,
                 activeTab = activeTab,
-                viewerVersion = viewerVersion,
+                viewerVersion = viewerVersion + ttViewerVersion,
                 overlayActive = overlayActive,
                 modifier = Modifier.fillMaxSize()
             )
@@ -345,8 +390,9 @@ fun AutomationScreen(
             icon = { Icon(Icons.Filled.Warning, contentDescription = null, tint = CrimsonError) },
             title = { Text("Action Required / Captcha Alert", color = TextPrimary) },
             text = {
+                val alertMsg = if (tiktokState.status == EngineStatus.PAUSED_CAPTCHA) tiktokState.stepText else engineState.stepText
                 Text(
-                    engineState.stepText,
+                    alertMsg,
                     style = MaterialTheme.typography.bodyMedium.copy(color = TextPrimary)
                 )
             },
@@ -355,6 +401,9 @@ fun AutomationScreen(
                     text = "Stop Alarm & Resume",
                     onClick = {
                         service.engine.resumeAfterUserAction()
+                        if (tiktokState.status != EngineStatus.IDLE) {
+                            service.tiktokEngine.resumeAfterUserAction()
+                        }
                     }
                 )
             }
@@ -471,9 +520,30 @@ fun PersistentWebViewHost(
             @Suppress("UNUSED_EXPRESSION")
             webViewManager.surfViewerVersion.value
             @Suppress("UNUSED_EXPRESSION")
+            webViewManager.ttViewerVersion.value
+            @Suppress("UNUSED_EXPRESSION")
             overlayActive
         }
     )
+}
+
+@Composable
+private fun TikTokMiniBadge(size: androidx.compose.ui.unit.Dp) {
+    Box(
+        modifier = Modifier
+            .size(size)
+            .clip(RoundedCornerShape(5.dp))
+            .background(Color.Black)
+            .border(0.75.dp, Color.White.copy(alpha = 0.25f), RoundedCornerShape(5.dp)),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = "♪",
+            color = Color.White,
+            fontWeight = FontWeight.Bold,
+            style = MaterialTheme.typography.labelSmall
+        )
+    }
 }
 
 private fun formatCountdown(ms: Long): String {

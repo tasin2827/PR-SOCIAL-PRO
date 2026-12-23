@@ -39,6 +39,7 @@ class WebViewManager(private val context: Context) {
     companion object {
         const val MOBILE_UA =
             "Mozilla/5.0 (Linux; Android 14; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+        const val TIKTOK_LOGIN_URL = "https://www.tiktok.com/login"
 
         private const val VISIBILITY_KEEP_ALIVE_JS = """
             (function() {
@@ -151,6 +152,17 @@ class WebViewManager(private val context: Context) {
                 u.contains("/consent")
         }
 
+        private fun isTikTokUrl(url: String?): Boolean {
+            val u = url?.lowercase() ?: return false
+            return u.contains("tiktok.com") ||
+                u.contains("tiktokcdn") ||
+                u.contains("tiktokv.com") ||
+                u.contains("byteoversea") ||
+                u.contains("ibytedtos") ||
+                u.contains("musically") ||
+                u.contains("snssdk")
+        }
+
         private fun resolveMatchedChromeUserAgent(context: Context): String {
             return try {
                 val rawUa = WebSettings.getDefaultUserAgent(context)
@@ -178,7 +190,7 @@ class WebViewManager(private val context: Context) {
         }
     }
 
-    val activeLiveWebTab = MutableStateFlow(0) // 0 = PR Social Main, 1 = Instagram Viewer, 2 = Surfing Main, 3 = Surfing Viewer
+    val activeLiveWebTab = MutableStateFlow(0) // 0 = PR Social Main, 1 = IG Viewer, 2 = Surfing Main, 3 = Surfing Viewer, 4 = TT Main, 5 = TT Viewer
 
     private val _isIgViewerOpen = MutableStateFlow(false)
     val isIgViewerOpen: StateFlow<Boolean> = _isIgViewerOpen.asStateFlow()
@@ -186,11 +198,17 @@ class WebViewManager(private val context: Context) {
     private val _isSurfViewerOpen = MutableStateFlow(false)
     val isSurfViewerOpen: StateFlow<Boolean> = _isSurfViewerOpen.asStateFlow()
 
+    private val _isTtViewerOpen = MutableStateFlow(false)
+    val isTtViewerOpen: StateFlow<Boolean> = _isTtViewerOpen.asStateFlow()
+
     private val _viewerVersion = MutableStateFlow(0)
     val viewerVersion: StateFlow<Int> = _viewerVersion.asStateFlow()
 
     private val _surfViewerVersion = MutableStateFlow(0)
     val surfViewerVersion: StateFlow<Int> = _surfViewerVersion.asStateFlow()
+
+    private val _ttViewerVersion = MutableStateFlow(0)
+    val ttViewerVersion: StateFlow<Int> = _ttViewerVersion.asStateFlow()
 
     private val _mainPageUrl = MutableStateFlow(AppConfig.TARGET_URL)
     val mainPageUrl: StateFlow<String> = _mainPageUrl.asStateFlow()
@@ -203,6 +221,12 @@ class WebViewManager(private val context: Context) {
 
     private val _surfViewerPageUrl = MutableStateFlow("about:blank")
     val surfViewerPageUrl: StateFlow<String> = _surfViewerPageUrl.asStateFlow()
+
+    private val _ttMainPageUrl = MutableStateFlow(AppConfig.TASKS_URL)
+    val ttMainPageUrl: StateFlow<String> = _ttMainPageUrl.asStateFlow()
+
+    private val _ttViewerPageUrl = MutableStateFlow("about:blank")
+    val ttViewerPageUrl: StateFlow<String> = _ttViewerPageUrl.asStateFlow()
 
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -244,12 +268,18 @@ class WebViewManager(private val context: Context) {
         private set
     var surfViewerWebView: WebView = createSurfWebView(isSurfMain = false)
         private set
+    var ttMainWebView: WebView = createTtWebView(isTtMain = true)
+        private set
+    var ttViewerWebView: WebView = createTtWebView(isTtMain = false)
+        private set
 
     init {
         mainWebView.loadUrl(AppConfig.TARGET_URL)
         viewerWebView.loadUrl("about:blank")
         surfMainWebView.loadUrl("about:blank")
         surfViewerWebView.loadUrl("about:blank")
+        ttMainWebView.loadUrl("about:blank")
+        ttViewerWebView.loadUrl("about:blank")
     }
 
     private inline fun runOnMain(crossinline block: () -> Unit) {
@@ -800,6 +830,338 @@ class WebViewManager(private val context: Context) {
         }
     }
 
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun createTtWebView(isTtMain: Boolean): WebView {
+        return KeepAliveWebView(context).apply {
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            setBackgroundColor(Color.WHITE)
+            isClickable = true
+            isFocusable = true
+            isFocusableInTouchMode = true
+
+            settings.apply {
+                javaScriptEnabled = true
+                domStorageEnabled = true
+                databaseEnabled = true
+                // Native WebView UA stripped ONLY of "; wv" and "Version/x.x " to match Sec-CH-UA
+                userAgentString = resolveMatchedChromeUserAgent(context)
+                useWideViewPort = true
+                loadWithOverviewMode = true
+                cacheMode = WebSettings.LOAD_DEFAULT
+                blockNetworkImage = false
+                setSupportZoom(true)
+                builtInZoomControls = true
+                displayZoomControls = false
+                setSupportMultipleWindows(true)
+                javaScriptCanOpenWindowsAutomatically = true
+                mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                mediaPlaybackRequiresUserGesture = false
+
+                if (WebViewFeature.isFeatureSupported(WebViewFeature.REQUESTED_WITH_HEADER_ALLOW_LIST)) {
+                    WebSettingsCompat.setRequestedWithHeaderOriginAllowList(this, emptySet())
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    isAlgorithmicDarkeningAllowed = false
+                } else if (WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)) {
+                    WebSettingsCompat.setAlgorithmicDarkeningAllowed(this, false)
+                }
+                @Suppress("DEPRECATION")
+                if (Build.VERSION.SDK_INT in Build.VERSION_CODES.Q until Build.VERSION_CODES.TIRAMISU) {
+                    forceDark = WebSettings.FORCE_DARK_OFF
+                }
+            }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+            }
+
+            val wv = this
+            CookieManager.getInstance().apply {
+                setAcceptCookie(true)
+                setAcceptThirdPartyCookies(wv, true)
+            }
+
+            webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(
+                    view: WebView?,
+                    request: WebResourceRequest?
+                ): Boolean {
+                    val rawUrl = request?.url?.toString() ?: return false
+                    return handleTtUrlIntercept(view, rawUrl, isTtMain)
+                }
+
+                @Deprecated("Deprecated in Java")
+                override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
+                    val rawUrl = url ?: return false
+                    return handleTtUrlIntercept(view, rawUrl, isTtMain)
+                }
+
+                override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                    super.onPageStarted(view, url, favicon)
+                    if (isTtMain) {
+                        _ttMainPageUrl.value = url.orEmpty()
+                        // Never inject navigator tampering onto TikTok/login pages
+                        if (!url.isNullOrBlank() && url != "about:blank" && !isMetaOrInstagramUrl(url) && !isTikTokUrl(url)) {
+                            view?.evaluateJavascript(VISIBILITY_KEEP_ALIVE_JS, null)
+                        }
+                    } else if (!url.isNullOrBlank()) {
+                        _ttViewerPageUrl.value = url
+                        _isTtViewerOpen.value = url != "about:blank"
+                    }
+                }
+
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    super.onPageFinished(view, url)
+                    if (isTtMain) {
+                        _ttMainPageUrl.value = url.orEmpty()
+                        if (!url.isNullOrBlank() && url != "about:blank" && !isMetaOrInstagramUrl(url) && !isTikTokUrl(url)) {
+                            view?.evaluateJavascript(VISIBILITY_KEEP_ALIVE_JS, null)
+                        }
+                    } else {
+                        _ttViewerPageUrl.value = url.orEmpty()
+                        _isTtViewerOpen.value = !url.isNullOrBlank() && url != "about:blank"
+                    }
+                    CookieManager.getInstance().flush()
+                }
+
+                override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+                    super.doUpdateVisitedHistory(view, url, isReload)
+                    if (!isTtMain && !url.isNullOrBlank() && url != "about:blank") {
+                        _ttViewerPageUrl.value = url
+                        _isTtViewerOpen.value = true
+                        CookieManager.getInstance().flush()
+                    }
+                }
+
+                override fun onRenderProcessGone(
+                    view: WebView?,
+                    detail: RenderProcessGoneDetail?
+                ): Boolean {
+                    recreateTtWebViewAfterCrash(isTtMain)
+                    return true
+                }
+            }
+
+            webChromeClient = object : WebChromeClient() {
+                override fun onCreateWindow(
+                    view: WebView?,
+                    isDialog: Boolean,
+                    isUserGesture: Boolean,
+                    resultMsg: Message?
+                ): Boolean {
+                    if (resultMsg == null) return false
+                    if (!isTtMain) {
+                        val popupWebView = WebView(context).apply {
+                            settings.javaScriptEnabled = true
+                            settings.domStorageEnabled = true
+                            settings.databaseEnabled = true
+                            settings.userAgentString = resolveMatchedChromeUserAgent(context)
+                            if (WebViewFeature.isFeatureSupported(WebViewFeature.REQUESTED_WITH_HEADER_ALLOW_LIST)) {
+                                WebSettingsCompat.setRequestedWithHeaderOriginAllowList(settings, emptySet())
+                            }
+                            CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                            webViewClient = object : WebViewClient() {
+                                override fun shouldOverrideUrlLoading(
+                                    popupView: WebView?,
+                                    request: WebResourceRequest?
+                                ): Boolean {
+                                    val targetUrl = request?.url?.toString()
+                                    if (!targetUrl.isNullOrBlank()) {
+                                        if (!handleTtUrlIntercept(ttViewerWebView, targetUrl, isTtMain = false)) {
+                                            ttViewerWebView.loadUrl(targetUrl)
+                                            _ttViewerPageUrl.value = targetUrl
+                                            _isTtViewerOpen.value = true
+                                        }
+                                    }
+                                    mainHandler.post { runCatching { popupView?.destroy() } }
+                                    return true
+                                }
+                            }
+                        }
+                        val transport = resultMsg.obj as? WebView.WebViewTransport
+                        if (transport != null) {
+                            transport.webView = popupWebView
+                            resultMsg.sendToTarget()
+                            return true
+                        }
+                        popupWebView.destroy()
+                        return false
+                    }
+
+                    val freshTtViewer = createTtWebView(isTtMain = false).apply {
+                        setBackgroundColor(Color.WHITE)
+                    }
+                    val oldViewer = ttViewerWebView
+                    val parentContainer = oldViewer.parent as? ViewGroup
+                    val preservedLp = oldViewer.layoutParams ?: FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
+
+                    ttViewerWebView = freshTtViewer
+                    _isTtViewerOpen.value = true
+                    if (activeLiveWebTab.value == 4) {
+                        activeLiveWebTab.value = 5
+                    }
+
+                    if (parentContainer != null) {
+                        try {
+                            parentContainer.removeView(oldViewer)
+                            parentContainer.addView(freshTtViewer, preservedLp)
+                            syncActiveTabPresentation(parentContainer)
+                        } catch (_: Exception) {
+                        }
+                    }
+                    _ttViewerVersion.value += 1
+                    _viewerVersion.value += 1
+
+                    val transport = resultMsg.obj as? WebView.WebViewTransport
+                    if (transport != null) {
+                        transport.webView = freshTtViewer
+                        resultMsg.sendToTarget()
+                    }
+                    if (oldViewer !== freshTtViewer) {
+                        mainHandler.post {
+                            try {
+                                (oldViewer.parent as? ViewGroup)?.removeView(oldViewer)
+                                oldViewer.destroy()
+                            } catch (_: Exception) {
+                            }
+                        }
+                    }
+                    return true
+                }
+            }
+        }
+    }
+
+    private fun handleTtUrlIntercept(
+        view: WebView?,
+        rawUrl: String,
+        isTtMain: Boolean
+    ): Boolean {
+        val lower = rawUrl.lowercase()
+
+        // Strictly block external TikTok app deep links; load HTTPS inside ttViewerWebView
+        if (lower.startsWith("intent://") ||
+            lower.startsWith("tiktok://") ||
+            lower.startsWith("snssdk1233://") ||
+            lower.startsWith("musically://")
+        ) {
+            val converted = convertDeepLinkToTikTokHttps(rawUrl) ?: "https://www.tiktok.com/"
+            if (isTtMain) {
+                loadInTtViewerTab(converted, switchTabIfTtMode = (activeLiveWebTab.value == 4))
+            } else {
+                val target = view ?: ttViewerWebView
+                target.setBackgroundColor(Color.WHITE)
+                target.loadUrl(converted)
+                _ttViewerPageUrl.value = converted
+                _isTtViewerOpen.value = true
+            }
+            return true
+        }
+
+        // Route tiktok.com URLs opened on ttMainWebView cleanly into dynamic ttViewerWebView
+        if (isTtMain && (lower.contains("tiktok.com") || lower.contains("vm.tiktok.") || lower.contains("vt.tiktok."))) {
+            loadInTtViewerTab(rawUrl, switchTabIfTtMode = (activeLiveWebTab.value == 4))
+            return true
+        }
+
+        val isAllowedScheme = lower.startsWith("http://") ||
+            lower.startsWith("https://") ||
+            lower.startsWith("about:") ||
+            lower.startsWith("javascript:") ||
+            lower.startsWith("data:") ||
+            lower.startsWith("blob:")
+        return !isAllowedScheme
+    }
+
+    fun convertDeepLinkToTikTokHttps(rawUrl: String): String? {
+        return try {
+            val lower = rawUrl.lowercase()
+            if (lower.startsWith("intent://")) {
+                val fallbackMatch = Regex("S\\.browser_fallback_url=([^;]+)").find(rawUrl)
+                if (fallbackMatch != null) {
+                    val decoded = Uri.decode(fallbackMatch.groupValues[1])
+                    if (decoded.startsWith("http://", true) || decoded.startsWith("https://", true)) {
+                        return decoded
+                    }
+                }
+                val pathPart = rawUrl
+                    .removePrefix("intent://")
+                    .substringBefore("#Intent")
+                    .trimStart('/')
+                return if (pathPart.contains("tiktok.com", true)) {
+                    "https://$pathPart"
+                } else if (pathPart.startsWith("@")) {
+                    "https://www.tiktok.com/$pathPart"
+                } else if (pathPart.isNotBlank()) {
+                    "https://www.tiktok.com/$pathPart"
+                } else {
+                    "https://www.tiktok.com/"
+                }
+            }
+            val uri = runCatching { Uri.parse(rawUrl) }.getOrNull()
+            val userParam = uri?.getQueryParameter("uniqueId") ?: uri?.getQueryParameter("username")
+            if (!userParam.isNullOrBlank()) {
+                return "https://www.tiktok.com/@${userParam.removePrefix("@")}"
+            }
+            val stripped = rawUrl.substringAfter("://").substringBefore("#Intent").trimStart('/')
+            when {
+                stripped.contains("tiktok.com", true) -> "https://$stripped"
+                stripped.startsWith("user/profile/", true) -> "https://www.tiktok.com/"
+                stripped.startsWith("@") -> "https://www.tiktok.com/$stripped"
+                else -> "https://www.tiktok.com/"
+            }
+        } catch (_: Exception) {
+            "https://www.tiktok.com/"
+        }
+    }
+
+    private fun recreateTtWebViewAfterCrash(isTtMain: Boolean) {
+        runOnMain {
+            val oldView = if (isTtMain) ttMainWebView else ttViewerWebView
+            val parentContainer = oldView.parent as? ViewGroup
+            val preservedLp = oldView.layoutParams ?: FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            val fresh = createTtWebView(isTtMain).apply {
+                setBackgroundColor(Color.WHITE)
+            }
+            if (isTtMain) {
+                ttMainWebView = fresh
+                _ttMainPageUrl.value = AppConfig.TASKS_URL
+                fresh.loadUrl(AppConfig.TASKS_URL)
+            } else {
+                ttViewerWebView = fresh
+                _ttViewerPageUrl.value = "about:blank"
+                _isTtViewerOpen.value = false
+                if (activeLiveWebTab.value == 5) activeLiveWebTab.value = 4
+            }
+            if (parentContainer != null) {
+                try {
+                    parentContainer.removeView(oldView)
+                    parentContainer.addView(fresh, preservedLp)
+                    syncActiveTabPresentation(parentContainer)
+                } catch (_: Exception) {
+                }
+            }
+            _ttViewerVersion.value += 1
+            _viewerVersion.value += 1
+            mainHandler.post {
+                try {
+                    (oldView.parent as? ViewGroup)?.removeView(oldView)
+                    oldView.destroy()
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
     private fun handleUrlIntercept(
         view: WebView?,
         rawUrl: String,
@@ -1111,6 +1473,65 @@ class WebViewManager(private val context: Context) {
         }
     }
 
+    fun loadInTtMainTab(url: String) {
+        mainHandler.post {
+            ttMainWebView.setBackgroundColor(Color.WHITE)
+            ttMainWebView.onResume()
+            ttMainWebView.resumeTimers()
+            ttMainWebView.loadUrl(url)
+            _ttMainPageUrl.value = url
+        }
+    }
+
+    fun reloadTtMainTab() {
+        mainHandler.post {
+            ttMainWebView.setBackgroundColor(Color.WHITE)
+            ttMainWebView.onResume()
+            ttMainWebView.resumeTimers()
+            ttMainWebView.reload()
+        }
+    }
+
+    fun loadInTtViewerTab(url: String, switchTabIfTtMode: Boolean = false) {
+        mainHandler.post {
+            ttViewerWebView.setBackgroundColor(Color.WHITE)
+            ttViewerWebView.onResume()
+            ttViewerWebView.resumeTimers()
+            ttViewerWebView.loadUrl(url)
+            _ttViewerPageUrl.value = url
+            val open = url.isNotBlank() && url != "about:blank"
+            _isTtViewerOpen.value = open
+            if (open && switchTabIfTtMode) {
+                activeLiveWebTab.value = 5
+            }
+        }
+    }
+
+    fun clearTtViewerTab() {
+        mainHandler.post {
+            ttViewerWebView.setBackgroundColor(Color.WHITE)
+            ttViewerWebView.loadUrl("about:blank")
+            _ttViewerPageUrl.value = "about:blank"
+            _isTtViewerOpen.value = false
+            if (activeLiveWebTab.value == 5) {
+                activeLiveWebTab.value = 4
+            }
+        }
+    }
+
+    fun openTtLoginTab() {
+        loadInTtViewerTab(TIKTOK_LOGIN_URL, switchTabIfTtMode = true)
+        activeLiveWebTab.value = 5
+    }
+
+    suspend fun getTtMainCurrentUrl(): String = withContext(Dispatchers.Main) {
+        ttMainWebView.url ?: _ttMainPageUrl.value
+    }
+
+    suspend fun getTtViewerCurrentUrl(): String = withContext(Dispatchers.Main) {
+        ttViewerWebView.url ?: _ttViewerPageUrl.value
+    }
+
     suspend fun evaluateJs(webView: WebView, script: String): String? =
         withTimeoutOrNull(8_000L) {
             withContext(Dispatchers.Main) {
@@ -1402,7 +1823,8 @@ class WebViewManager(private val context: Context) {
         }
     }
 
-    fun allWebViews(): List<WebView> = listOf(mainWebView, viewerWebView, surfMainWebView, surfViewerWebView)
+    fun allWebViews(): List<WebView> =
+        listOf(mainWebView, viewerWebView, surfMainWebView, surfViewerWebView, ttMainWebView, ttViewerWebView)
 
     fun attachToOverlayViewport(container: FrameLayout, widthPx: Int, heightPx: Int) {
         val portraitWidthPx = minOf(widthPx, heightPx).coerceAtLeast(720)
@@ -1495,6 +1917,8 @@ class WebViewManager(private val context: Context) {
                 1 -> viewerWebView
                 2 -> surfMainWebView
                 3 -> surfViewerWebView
+                4 -> ttMainWebView
+                5 -> ttViewerWebView
                 else -> mainWebView
             }
             allWebViews().forEach { wv ->
@@ -1537,8 +1961,8 @@ class WebViewManager(private val context: Context) {
                     wv.onResume()
                     wv.resumeTimers()
                     val url = wv.url
-                    // Do NOT inject VISIBILITY_KEEP_ALIVE_JS onto surfMainWebView so dynamic hidden/blur simulation works for Surfing timers
-                    if (wv === mainWebView && !url.isNullOrBlank() && url != "about:blank" && !isMetaOrInstagramUrl(url)) {
+                    // Do NOT inject VISIBILITY_KEEP_ALIVE_JS onto surfMainWebView or TikTok/IG login pages
+                    if ((wv === mainWebView || wv === ttMainWebView) && !url.isNullOrBlank() && url != "about:blank" && !isMetaOrInstagramUrl(url) && !isTikTokUrl(url)) {
                         wv.evaluateJavascript(VISIBILITY_KEEP_ALIVE_JS, null)
                     }
                 } catch (_: Exception) {

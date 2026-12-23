@@ -38,6 +38,7 @@ import com.example.alarm.CaptchaAlarmManager
 import com.example.automation.AutomationPreferences
 import com.example.automation.PrSocialEngine
 import com.example.automation.PrSocialSurfingEngine
+import com.example.automation.PrSocialTikTokEngine
 import com.example.automation.RunMode
 import com.example.automation.WebViewManager
 import com.example.config.FirebaseBootstrap
@@ -88,6 +89,8 @@ class AutomationForegroundService : Service() {
     lateinit var engine: PrSocialEngine
         private set
     lateinit var surfingEngine: PrSocialSurfingEngine
+        private set
+    lateinit var tiktokEngine: PrSocialTikTokEngine
         private set
 
     private var wakeLock: PowerManager.WakeLock? = null
@@ -155,6 +158,7 @@ class AutomationForegroundService : Service() {
         alarmManager = CaptchaAlarmManager(this)
         engine = PrSocialEngine(this, webViewManager, alarmManager, serviceScope)
         surfingEngine = PrSocialSurfingEngine(this, webViewManager, alarmManager, serviceScope)
+        tiktokEngine = PrSocialTikTokEngine(this, webViewManager, alarmManager, serviceScope)
 
         val firebaseAuth = safeFirebaseAuth()
         firebaseAuth?.addAuthStateListener(authStateListener)
@@ -172,6 +176,14 @@ class AutomationForegroundService : Service() {
         }
         serviceScope.launch(Dispatchers.Main) {
             webViewManager.viewerVersion.collectLatest {
+                val viewport = overlayViewport
+                if (overlayRoot != null && viewport != null) {
+                    webViewManager.attachToOverlayViewport(viewport, overlayScreenW, overlayScreenH)
+                }
+            }
+        }
+        serviceScope.launch(Dispatchers.Main) {
+            webViewManager.ttViewerVersion.collectLatest {
                 val viewport = overlayViewport
                 if (overlayRoot != null && viewport != null) {
                     webViewManager.attachToOverlayViewport(viewport, overlayScreenW, overlayScreenH)
@@ -247,13 +259,18 @@ class AutomationForegroundService : Service() {
                     RunMode.INSTAGRAM_ONLY -> {
                         engine.start()
                     }
+                    RunMode.TIKTOK_ONLY -> {
+                        webViewManager.activeLiveWebTab.value = 4
+                        tiktokEngine.start()
+                    }
                     RunMode.SURFING_ONLY -> {
                         webViewManager.activeLiveWebTab.value = 2
                         surfingEngine.start()
                     }
                     RunMode.BOTH_PARALLEL -> {
+                        // Launch IG and TikTok simultaneously in two independent coroutines
                         engine.start()
-                        surfingEngine.start()
+                        tiktokEngine.start()
                     }
                 }
                 if (!isAppInForeground || !isScreenInteractive()) {
@@ -263,7 +280,8 @@ class AutomationForegroundService : Service() {
         }
     }
 
-    fun isAnyEngineRunning(): Boolean = engine.isRunning() || surfingEngine.isRunning()
+    fun isAnyEngineRunning(): Boolean =
+        engine.isRunning() || tiktokEngine.isRunning() || surfingEngine.isRunning()
 
     fun setAppForegroundState(inForeground: Boolean) {
         if (Looper.myLooper() != Looper.getMainLooper()) {
@@ -286,6 +304,7 @@ class AutomationForegroundService : Service() {
         countdownJob?.cancel()
         stopSilentMediaKeepAlive()
         engine.stopEngine(reason)
+        tiktokEngine.stopEngine(reason)
         surfingEngine.stopEngine(reason)
         removeOverlayHost()
         releaseWakeLocks()
@@ -296,11 +315,13 @@ class AutomationForegroundService : Service() {
 
     private fun buildCombinedStatusLine(): String {
         val snap = StatsRepository.getInstance(this).stats.value
-        val counts = "IG: ${snap.todayIgTasks} • SF: ${snap.todaySurfTasks}"
+        val counts = "IG: ${snap.todayIgTasks} • TT: ${snap.todayTiktokTasks} • SF: ${snap.todaySurfTasks}"
         val igActive = engine.isRunning()
+        val ttActive = tiktokEngine.isRunning()
         val surfActive = surfingEngine.isRunning()
         return when {
-            igActive && surfActive -> "$counts | ${engine.state.value.stepText}"
+            igActive && ttActive -> "$counts | ${engine.state.value.stepText}"
+            ttActive -> "$counts | ${tiktokEngine.state.value.stepText}"
             surfActive -> "$counts | ${surfingEngine.state.value.stepText}"
             else -> "$counts | ${engine.state.value.stepText}"
         }
@@ -310,6 +331,7 @@ class AutomationForegroundService : Service() {
         countdownJob?.cancel()
         if (isNonStop) {
             engine.updateCountdownState(0L, isNonStop = true)
+            tiktokEngine.updateCountdownState(0L, isNonStop = true)
             surfingEngine.updateCountdownState(0L, isNonStop = true)
             updateNotification("Running 24/7 Non-Stop • ${buildCombinedStatusLine()}")
             countdownJob = serviceScope.launch {
@@ -326,6 +348,7 @@ class AutomationForegroundService : Service() {
             while (true) {
                 val left = (endAtMs - System.currentTimeMillis()).coerceAtLeast(0L)
                 engine.updateCountdownState(left, isNonStop = false)
+                tiktokEngine.updateCountdownState(left, isNonStop = false)
                 surfingEngine.updateCountdownState(left, isNonStop = false)
                 updateNotification("${formatDuration(left)} left • ${buildCombinedStatusLine()}")
                 if (left <= 0L) {
@@ -1032,8 +1055,12 @@ class AutomationForegroundService : Service() {
         if (isServiceRunning || isAnyEngineRunning()) {
             setAppForegroundState(false)
             val status = engine.state.value
-            val isNonStop = status.isNonStop || surfingEngine.state.value.isNonStop
-            val remaining = if (status.remainingTimerMs > 0L) status.remainingTimerMs else surfingEngine.state.value.remainingTimerMs
+            val isNonStop = status.isNonStop || tiktokEngine.state.value.isNonStop || surfingEngine.state.value.isNonStop
+            val remaining = when {
+                status.remainingTimerMs > 0L -> status.remainingTimerMs
+                tiktokEngine.state.value.remainingTimerMs > 0L -> tiktokEngine.state.value.remainingTimerMs
+                else -> surfingEngine.state.value.remainingTimerMs
+            }
             val line = buildCombinedStatusLine()
             val label = if (isNonStop) "Running 24/7 Non-Stop • $line"
             else "${formatDuration(remaining)} left • $line"

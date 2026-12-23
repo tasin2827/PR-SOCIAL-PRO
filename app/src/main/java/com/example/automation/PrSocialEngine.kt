@@ -527,24 +527,7 @@ class PrSocialEngine(
             }
             if (current.isForbiddenTask && (current.modalState == "start_ready" || current.modalState == "in_progress")) {
                 takenNextAttempts = 0
-                if (current.modalUsername.isNotBlank()) {
-                    markUsernameSkipped(current.modalUsername)
-                }
-                updateStep("Skipping non-Follow (Comment/Like) task...")
-                statsRepo.appendLog("[PR SKIP] Ignored non-Follow (Comment/Like) task modal (${current.modalUsername.ifBlank { "task" }})")
-                tapElementViaJsCoords(
-                    webViewManager.mainWebView,
-                    PrSocialJsScripts.FIND_MODAL_CLOSE_COORDS
-                )
-                delay(postClickDelayMs())
-                val afterClose = inspectMain()
-                if (afterClose != null && afterClose.modalState != "none") {
-                    webViewManager.evaluateJs(
-                        webViewManager.mainWebView,
-                        PrSocialJsScripts.CLICK_MODAL_CLOSE_FALLBACK
-                    )
-                    delay(postClickDelayMs())
-                }
+                autoCancelForbiddenTaskModal(current.modalUsername, "non-Follow (Like/Comment)")
                 return
             }
             if (current.modalState == "all_taken") {
@@ -684,16 +667,7 @@ class PrSocialEngine(
     // STATE 4 & STATE 5: Follow on Tab 2 -> Return to Tab 1 -> Check my follow -> Next task
     private suspend fun handleInProgressTask(info: MainPageInfo, fromContinueBanner: Boolean = false) {
         if (info.isForbiddenTask) {
-            if (info.modalUsername.isNotBlank()) {
-                markUsernameSkipped(info.modalUsername)
-            }
-            updateStep("Closing non-Follow (Comment/Like) task...")
-            statsRepo.appendLog("[PR SKIP] Refused in-progress non-Follow (Comment/Like) task (${info.modalUsername.ifBlank { "task" }})")
-            tapElementViaJsCoords(
-                webViewManager.mainWebView,
-                PrSocialJsScripts.FIND_MODAL_CLOSE_COORDS
-            )
-            delay(postClickDelayMs())
+            autoCancelForbiddenTaskModal(info.modalUsername, "in-progress non-Follow (Like/Comment)")
             return
         }
         takenNextAttempts = 0
@@ -1225,6 +1199,76 @@ class PrSocialEngine(
         }
         lastActivityMs = System.currentTimeMillis()
         tapContinueButtonAndOpenModal()
+    }
+
+    private suspend fun autoCancelForbiddenTaskModal(rawUsername: String, label: String) {
+        if (rawUsername.isNotBlank()) {
+            markUsernameSkipped(rawUsername)
+        }
+        val tag = rawUsername.ifBlank { "task" }
+        updateStep("Auto-canceling $label task ($tag)...")
+        statsRepo.appendLog("[PR CANCEL] Detected $label modal ($tag) -> Cancel task")
+        lastActivityMs = System.currentTimeMillis()
+
+        val tappedCancel = tapElementViaJsCoords(
+            webViewManager.mainWebView,
+            PrSocialJsScripts.FIND_CANCEL_TASK_COORDS
+        )
+        if (tappedCancel) {
+            delay(Random.nextLong(700L, 1001L))
+            var confirmedYes = tapElementViaJsCoords(
+                webViewManager.mainWebView,
+                PrSocialJsScripts.FIND_CONFIRM_CANCEL_YES_COORDS
+            )
+            if (!confirmedYes) {
+                webViewManager.evaluateJs(
+                    webViewManager.mainWebView,
+                    PrSocialJsScripts.CLICK_CANCEL_TASK_FALLBACK
+                )
+                delay(Random.nextLong(700L, 1001L))
+                confirmedYes = tapElementViaJsCoords(
+                    webViewManager.mainWebView,
+                    PrSocialJsScripts.FIND_CONFIRM_CANCEL_YES_COORDS
+                )
+            }
+            if (!confirmedYes) {
+                val jsYes = webViewManager.evaluateJs(
+                    webViewManager.mainWebView,
+                    PrSocialJsScripts.CLICK_CONFIRM_CANCEL_YES_FALLBACK
+                )
+                confirmedYes = jsYes == "clicked"
+            }
+            if (confirmedYes) {
+                statsRepo.appendLog("[PR CANCEL] Confirmed 'Yes, cancel it' ($tag)")
+                delay(Random.nextLong(850L, 1001L))
+                val afterYes = inspectMain()
+                if (afterYes != null && afterYes.modalState != "none") {
+                    webViewManager.evaluateJs(
+                        webViewManager.mainWebView,
+                        PrSocialJsScripts.CLICK_CONFIRM_CANCEL_YES_FALLBACK
+                    )
+                    delay(Random.nextLong(850L, 1001L))
+                }
+                lastActivityMs = System.currentTimeMillis()
+                return
+            }
+        }
+
+        // Pre-start modals (no Cancel task button) close cleanly via top-right ×
+        tapElementViaJsCoords(
+            webViewManager.mainWebView,
+            PrSocialJsScripts.FIND_MODAL_CLOSE_COORDS
+        )
+        delay(postClickDelayMs())
+        val afterClose = inspectMain()
+        if (afterClose != null && afterClose.modalState != "none") {
+            webViewManager.evaluateJs(
+                webViewManager.mainWebView,
+                PrSocialJsScripts.CLICK_MODAL_CLOSE_FALLBACK
+            )
+            delay(postClickDelayMs())
+        }
+        lastActivityMs = System.currentTimeMillis()
     }
 
     private suspend fun handleTaskInProgressBanner(): Boolean {

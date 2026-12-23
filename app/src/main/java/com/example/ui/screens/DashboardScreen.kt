@@ -102,6 +102,7 @@ import com.example.automation.AutomationUiState
 import com.example.automation.EngineStatus
 import com.example.automation.RunMode
 import com.example.automation.SurfingUiState
+import com.example.automation.TikTokUiState
 import com.example.config.AppConfig
 import com.example.service.AutomationForegroundService
 import com.example.stats.StatsRepository
@@ -163,23 +164,27 @@ fun DashboardScreen(
     val humanTouchSettings by automationPrefs.settings.collectAsStateWithLifecycle()
 
     val fallbackEngineFlow = remember { MutableStateFlow(AutomationUiState()) }
+    val fallbackTiktokFlow = remember { MutableStateFlow(TikTokUiState()) }
     val fallbackSurfFlow = remember { MutableStateFlow(SurfingUiState()) }
     val fallbackAlarmFlow = remember { MutableStateFlow(false) }
     val engineState by (service?.engine?.state ?: fallbackEngineFlow).collectAsStateWithLifecycle()
+    val tiktokState by (service?.tiktokEngine?.state ?: fallbackTiktokFlow).collectAsStateWithLifecycle()
     val surfingState by (service?.surfingEngine?.state ?: fallbackSurfFlow).collectAsStateWithLifecycle()
     val isAlarmRinging by (service?.alarmManager?.isRinging ?: fallbackAlarmFlow).collectAsStateWithLifecycle()
     val isIgActive = engineState.status != EngineStatus.IDLE
+    val isTtActive = tiktokState.status != EngineStatus.IDLE
     val isSurfActive = surfingState.status != EngineStatus.IDLE
-    val isEngineActive = isIgActive || isSurfActive
+    val isEngineActive = isIgActive || isTtActive || isSurfActive
     val combinedStatus = when {
-        engineState.status == EngineStatus.PAUSED_CAPTCHA || surfingState.status == EngineStatus.PAUSED_CAPTCHA -> EngineStatus.PAUSED_CAPTCHA
-        engineState.status == EngineStatus.PAUSED_LOGIN || surfingState.status == EngineStatus.PAUSED_LOGIN -> EngineStatus.PAUSED_LOGIN
-        engineState.status == EngineStatus.RUNNING || surfingState.status == EngineStatus.RUNNING -> EngineStatus.RUNNING
+        engineState.status == EngineStatus.PAUSED_CAPTCHA || tiktokState.status == EngineStatus.PAUSED_CAPTCHA || surfingState.status == EngineStatus.PAUSED_CAPTCHA -> EngineStatus.PAUSED_CAPTCHA
+        engineState.status == EngineStatus.PAUSED_LOGIN || tiktokState.status == EngineStatus.PAUSED_LOGIN || surfingState.status == EngineStatus.PAUSED_LOGIN -> EngineStatus.PAUSED_LOGIN
+        engineState.status == EngineStatus.RUNNING || tiktokState.status == EngineStatus.RUNNING || surfingState.status == EngineStatus.RUNNING -> EngineStatus.RUNNING
         else -> EngineStatus.IDLE
     }
     val combinedStepText = when {
         !isEngineActive -> "Ready • ${humanTouchSettings.runMode.label}"
-        isIgActive && isSurfActive -> "${engineState.stepText}\n${surfingState.stepText}"
+        isIgActive && isTtActive -> "${engineState.stepText}\n${tiktokState.stepText}"
+        isTtActive -> tiktokState.stepText
         isSurfActive -> surfingState.stepText
         else -> engineState.stepText
     }
@@ -526,10 +531,10 @@ fun DashboardScreen(
                                     modifier = Modifier.weight(1f)
                                 )
                                 BentoStatTile(
-                                    label = "IG / SF Today",
-                                    value = "${stats.todayIgTasks} • ${stats.todaySurfTasks}",
+                                    label = "IG / TT / SF",
+                                    value = "${stats.todayIgTasks} • ${stats.todayTiktokTasks} • ${stats.todaySurfTasks}",
                                     valueColor = SunsetGold,
-                                    subtitle = "IG: ${stats.todayIgTasks} • SF: ${stats.todaySurfTasks}",
+                                    subtitle = "IG #${stats.todayIgTasks} • TT #${stats.todayTiktokTasks} • SF #${stats.todaySurfTasks}",
                                     tabularValue = true,
                                     animateValue = false,
                                     leadingBadge = {
@@ -585,8 +590,14 @@ fun DashboardScreen(
                                     modifier = Modifier.weight(1f)
                                 )
                                 val heroTimerValue = when {
-                                    isEngineActive && (engineState.isNonStop || surfingState.isNonStop) -> "24/7 ∞"
-                                    isEngineActive -> formatRemainingMs(if (engineState.remainingTimerMs > 0L) engineState.remainingTimerMs else surfingState.remainingTimerMs)
+                                    isEngineActive && (engineState.isNonStop || tiktokState.isNonStop || surfingState.isNonStop) -> "24/7 ∞"
+                                    isEngineActive -> formatRemainingMs(
+                                        when {
+                                            engineState.remainingTimerMs > 0L -> engineState.remainingTimerMs
+                                            tiktokState.remainingTimerMs > 0L -> tiktokState.remainingTimerMs
+                                            else -> surfingState.remainingTimerMs
+                                        }
+                                    )
                                     state.isPlanActive -> formatRemainingMs(state.remainingTimeMs)
                                     else -> "Inactive"
                                 }
@@ -666,8 +677,14 @@ fun DashboardScreen(
                             Spacer(Modifier.width(8.dp))
                             val timerLabel = when {
                                 !isEngineActive -> if (stats.selectedHours < 0) "Non-Stop ∞" else "${stats.selectedHours}H Timer"
-                                engineState.isNonStop || surfingState.isNonStop -> "24/7 ∞"
-                                else -> formatRemainingMs(if (engineState.remainingTimerMs > 0L) engineState.remainingTimerMs else surfingState.remainingTimerMs)
+                                engineState.isNonStop || tiktokState.isNonStop || surfingState.isNonStop -> "24/7 ∞"
+                                else -> formatRemainingMs(
+                                    when {
+                                        engineState.remainingTimerMs > 0L -> engineState.remainingTimerMs
+                                        tiktokState.remainingTimerMs > 0L -> tiktokState.remainingTimerMs
+                                        else -> surfingState.remainingTimerMs
+                                    }
+                                )
                             }
                             Text(
                                 text = timerLabel,
@@ -746,8 +763,9 @@ fun DashboardScreen(
                                     )
                                     val modeTag = when (mode) {
                                         RunMode.INSTAGRAM_ONLY -> "mode_option_instagram"
-                                        RunMode.SURFING_ONLY -> "mode_option_surfing"
+                                        RunMode.TIKTOK_ONLY -> "mode_option_tiktok"
                                         RunMode.BOTH_PARALLEL -> "mode_option_both"
+                                        RunMode.SURFING_ONLY -> "mode_option_surfing"
                                     }
                                     Box(
                                         modifier = Modifier
@@ -859,6 +877,7 @@ fun DashboardScreen(
                                         icon = Icons.Filled.NotificationsOff,
                                         onClick = {
                                             service?.engine?.resumeAfterUserAction()
+                                            service?.tiktokEngine?.resumeAfterUserAction()
                                             service?.surfingEngine?.resumeAfterUserAction()
                                         },
                                         modifier = Modifier.weight(1f),
