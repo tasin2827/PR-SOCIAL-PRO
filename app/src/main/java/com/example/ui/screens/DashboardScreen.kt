@@ -101,7 +101,6 @@ import com.example.automation.AutomationPreferences
 import com.example.automation.AutomationUiState
 import com.example.automation.EngineStatus
 import com.example.automation.RunMode
-import com.example.automation.SurfingUiState
 import com.example.automation.TikTokUiState
 import com.example.config.AppConfig
 import com.example.service.AutomationForegroundService
@@ -115,12 +114,15 @@ import com.example.ui.components.BentoStatTile
 import com.example.ui.components.HoldToStopButton
 import com.example.ui.components.InstagramLogoBadge
 import com.example.ui.components.ObsidianCard
+import com.example.ui.components.OnboardingAnchorKeys
+import com.example.ui.components.OnboardingAnchorRegistry
 import com.example.ui.components.PaymentMethodBadge
 import com.example.ui.components.PrBrandBadge
 import com.example.ui.components.PulsingStatusDot
 import com.example.ui.components.ShimmerGradientButton
 import com.example.ui.components.StaggeredCardReveal
 import com.example.ui.components.UserProfileAvatar
+import com.example.ui.components.onboardingAnchor
 import com.example.ui.theme.AmberWarning
 import com.example.ui.theme.ButtonBlueGlow
 import com.example.ui.theme.ButtonBlueGradient
@@ -151,7 +153,8 @@ fun DashboardScreen(
     service: AutomationForegroundService? = null,
     onStartRequested: (Int) -> Unit = {},
     onStopRequested: () -> Unit = {},
-    onGoToAutomation: () -> Unit
+    onGoToAutomation: () -> Unit,
+    onboardingRegistry: OnboardingAnchorRegistry? = null
 ) {
     val context = LocalContext.current
     val state by subViewModel.state.collectAsStateWithLifecycle()
@@ -165,27 +168,23 @@ fun DashboardScreen(
 
     val fallbackEngineFlow = remember { MutableStateFlow(AutomationUiState()) }
     val fallbackTiktokFlow = remember { MutableStateFlow(TikTokUiState()) }
-    val fallbackSurfFlow = remember { MutableStateFlow(SurfingUiState()) }
     val fallbackAlarmFlow = remember { MutableStateFlow(false) }
     val engineState by (service?.engine?.state ?: fallbackEngineFlow).collectAsStateWithLifecycle()
     val tiktokState by (service?.tiktokEngine?.state ?: fallbackTiktokFlow).collectAsStateWithLifecycle()
-    val surfingState by (service?.surfingEngine?.state ?: fallbackSurfFlow).collectAsStateWithLifecycle()
     val isAlarmRinging by (service?.alarmManager?.isRinging ?: fallbackAlarmFlow).collectAsStateWithLifecycle()
     val isIgActive = engineState.status != EngineStatus.IDLE
     val isTtActive = tiktokState.status != EngineStatus.IDLE
-    val isSurfActive = surfingState.status != EngineStatus.IDLE
-    val isEngineActive = isIgActive || isTtActive || isSurfActive
+    val isEngineActive = isIgActive || isTtActive
     val combinedStatus = when {
-        engineState.status == EngineStatus.PAUSED_CAPTCHA || tiktokState.status == EngineStatus.PAUSED_CAPTCHA || surfingState.status == EngineStatus.PAUSED_CAPTCHA -> EngineStatus.PAUSED_CAPTCHA
-        engineState.status == EngineStatus.PAUSED_LOGIN || tiktokState.status == EngineStatus.PAUSED_LOGIN || surfingState.status == EngineStatus.PAUSED_LOGIN -> EngineStatus.PAUSED_LOGIN
-        engineState.status == EngineStatus.RUNNING || tiktokState.status == EngineStatus.RUNNING || surfingState.status == EngineStatus.RUNNING -> EngineStatus.RUNNING
+        engineState.status == EngineStatus.PAUSED_CAPTCHA || tiktokState.status == EngineStatus.PAUSED_CAPTCHA -> EngineStatus.PAUSED_CAPTCHA
+        engineState.status == EngineStatus.PAUSED_LOGIN || tiktokState.status == EngineStatus.PAUSED_LOGIN -> EngineStatus.PAUSED_LOGIN
+        engineState.status == EngineStatus.RUNNING || tiktokState.status == EngineStatus.RUNNING -> EngineStatus.RUNNING
         else -> EngineStatus.IDLE
     }
     val combinedStepText = when {
         !isEngineActive -> "Ready • ${humanTouchSettings.runMode.label}"
         isIgActive && isTtActive -> "${engineState.stepText}\n${tiktokState.stepText}"
         isTtActive -> tiktokState.stepText
-        isSurfActive -> surfingState.stepText
         else -> engineState.stepText
     }
 
@@ -329,7 +328,9 @@ fun DashboardScreen(
                     ObsidianCard(
                         borderColor = AmberWarning.copy(alpha = 0.65f),
                         contentPadding = PaddingValues(12.dp),
-                        modifier = Modifier.testTag("dashboard_screen_off_permissions_card")
+                        modifier = Modifier
+                            .testTag("dashboard_screen_off_permissions_card")
+                            .onboardingAnchor(onboardingRegistry, OnboardingAnchorKeys.PERMISSIONS_CARD)
                     ) {
                         Column(
                             modifier = Modifier.fillMaxWidth(),
@@ -531,12 +532,12 @@ fun DashboardScreen(
                                     modifier = Modifier.weight(1f)
                                 )
                                 BentoStatTile(
-                                    label = "IG / TT / SF",
-                                    value = "${stats.todayIgTasks} • ${stats.todayTiktokTasks} • ${stats.todaySurfTasks}",
+                                    label = "IG / TT",
+                                    value = "${stats.todayIgTasks} • ${stats.todayTiktokTasks}",
                                     valueColor = SunsetGold,
-                                    subtitle = "IG #${stats.todayIgTasks} • TT #${stats.todayTiktokTasks} • SF #${stats.todaySurfTasks}",
+                                    subtitle = "IG #${stats.todayIgTasks} • TT #${stats.todayTiktokTasks}",
                                     tabularValue = true,
-                                    animateValue = false,
+                                    animateValue = true,
                                     leadingBadge = {
                                         InstagramLogoBadge(size = 15.dp)
                                     },
@@ -590,13 +591,9 @@ fun DashboardScreen(
                                     modifier = Modifier.weight(1f)
                                 )
                                 val heroTimerValue = when {
-                                    isEngineActive && (engineState.isNonStop || tiktokState.isNonStop || surfingState.isNonStop) -> "24/7 ∞"
+                                    isEngineActive && (engineState.isNonStop || tiktokState.isNonStop) -> "24/7 ∞"
                                     isEngineActive -> formatRemainingMs(
-                                        when {
-                                            engineState.remainingTimerMs > 0L -> engineState.remainingTimerMs
-                                            tiktokState.remainingTimerMs > 0L -> tiktokState.remainingTimerMs
-                                            else -> surfingState.remainingTimerMs
-                                        }
+                                        if (engineState.remainingTimerMs > 0L) engineState.remainingTimerMs else tiktokState.remainingTimerMs
                                     )
                                     state.isPlanActive -> formatRemainingMs(state.remainingTimeMs)
                                     else -> "Inactive"
@@ -677,13 +674,9 @@ fun DashboardScreen(
                             Spacer(Modifier.width(8.dp))
                             val timerLabel = when {
                                 !isEngineActive -> if (stats.selectedHours < 0) "Non-Stop ∞" else "${stats.selectedHours}H Timer"
-                                engineState.isNonStop || tiktokState.isNonStop || surfingState.isNonStop -> "24/7 ∞"
+                                engineState.isNonStop || tiktokState.isNonStop -> "24/7 ∞"
                                 else -> formatRemainingMs(
-                                    when {
-                                        engineState.remainingTimerMs > 0L -> engineState.remainingTimerMs
-                                        tiktokState.remainingTimerMs > 0L -> tiktokState.remainingTimerMs
-                                        else -> surfingState.remainingTimerMs
-                                    }
+                                    if (engineState.remainingTimerMs > 0L) engineState.remainingTimerMs else tiktokState.remainingTimerMs
                                 )
                             }
                             Text(
@@ -737,6 +730,11 @@ fun DashboardScreen(
 
                         if (!isEngineActive) {
                             Spacer(Modifier.height(12.dp))
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .onboardingAnchor(onboardingRegistry, OnboardingAnchorKeys.MODE_HOUR_SECTION)
+                            ) {
                             Text(
                                 text = "AUTOMATION MODE",
                                 style = MaterialTheme.typography.labelSmall.copy(color = TextMuted)
@@ -765,7 +763,6 @@ fun DashboardScreen(
                                         RunMode.INSTAGRAM_ONLY -> "mode_option_instagram"
                                         RunMode.TIKTOK_ONLY -> "mode_option_tiktok"
                                         RunMode.BOTH_PARALLEL -> "mode_option_both"
-                                        RunMode.SURFING_ONLY -> "mode_option_surfing"
                                     }
                                     Box(
                                         modifier = Modifier
@@ -854,11 +851,14 @@ fun DashboardScreen(
                                     }
                                 }
                             }
+                            }
                         }
 
                         Spacer(Modifier.height(12.dp))
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .onboardingAnchor(onboardingRegistry, OnboardingAnchorKeys.START_BUTTON),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             when (combinedStatus) {
@@ -878,7 +878,6 @@ fun DashboardScreen(
                                         onClick = {
                                             service?.engine?.resumeAfterUserAction()
                                             service?.tiktokEngine?.resumeAfterUserAction()
-                                            service?.surfingEngine?.resumeAfterUserAction()
                                         },
                                         modifier = Modifier.weight(1f),
                                         testTag = "resume_automation_button"
@@ -932,7 +931,9 @@ fun DashboardScreen(
                     ),
                     label = "trial_alpha"
                 )
-                ObsidianCard {
+                ObsidianCard(
+                    modifier = Modifier.onboardingAnchor(onboardingRegistry, OnboardingAnchorKeys.TRIAL_CARD)
+                ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Box(
                             modifier = Modifier
@@ -1327,7 +1328,7 @@ fun DashboardScreen(
                     text = "Stop Alarm & Resume",
                     onClick = {
                         service?.engine?.resumeAfterUserAction()
-                        service?.surfingEngine?.resumeAfterUserAction()
+                        service?.tiktokEngine?.resumeAfterUserAction()
                     }
                 )
             }

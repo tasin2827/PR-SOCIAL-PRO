@@ -58,8 +58,7 @@ enum class RunMode(
 ) {
     INSTAGRAM_ONLY("INSTAGRAM_ONLY", "Instagram Only"),
     TIKTOK_ONLY("TIKTOK_ONLY", "TikTok Only"),
-    BOTH_PARALLEL("BOTH_PARALLEL", "Both (Parallel)"),
-    SURFING_ONLY("SURFING_ONLY", "Surfing Only");
+    BOTH_PARALLEL("BOTH_PARALLEL", "Both (IG + TikTok Parallel)");
 
     companion object {
         fun fromId(raw: String?): RunMode =

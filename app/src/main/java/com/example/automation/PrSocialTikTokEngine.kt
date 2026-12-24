@@ -659,16 +659,23 @@ class PrSocialTikTokEngine(
                     }
                 }
 
-                // STATE 4: Poll every 250ms (up to 8s) for profile load
+                // STATE 4: Poll every 250ms (up to 8s) for profile load, dismissing app popups automatically
                 var ttInfo: TikTokProfileInfo? = null
                 pollUntil(8_000L, 250L) {
                     lastActivityMs = System.currentTimeMillis()
                     val snap = inspectTikTok()
+                    if (snap != null && snap.popupType != "none") {
+                        dismissTikTokPopupsIfPresent()
+                        return@pollUntil false
+                    }
                     if (snap != null && (snap.isLogin || snap.isRateLimited || snap.isUnavailable || snap.followState != "loading")) {
                         ttInfo = snap
                         true
                     } else false
                 }
+
+                // Double-check & dismiss any late-appearing popup before tapping Follow
+                dismissTikTokPopupsIfPresent()
 
                 val profile = ttInfo
                 if (profile == null) {
@@ -690,6 +697,7 @@ class PrSocialTikTokEngine(
                     statsRepo.appendLog("[TT] Already following $handle -> verifying")
                     delay(postClickDelayMs())
                 } else if (profile.followState == "follow") {
+                    dismissTikTokPopupsIfPresent()
                     updateStep("TT State 4: Tapping Follow on $handle...")
                     val tappedNative = tapElementViaJsCoords(
                         webViewManager.ttViewerWebView,
@@ -697,6 +705,10 @@ class PrSocialTikTokEngine(
                     )
                     var confirmed = pollUntil(1500L, 200L) {
                         val s = inspectTikTok()
+                        if (s != null && s.popupType != "none") {
+                            dismissTikTokPopupsIfPresent()
+                            return@pollUntil false
+                        }
                         if (s != null && s.isRateLimited) {
                             triggerAlertPause("[TT] TikTok captcha / rate-limit detected!")
                             return@pollUntil true
@@ -704,12 +716,17 @@ class PrSocialTikTokEngine(
                         s != null && s.followState == "following"
                     }
                     if (!confirmed && _state.value.status == EngineStatus.RUNNING) {
+                        dismissTikTokPopupsIfPresent()
                         webViewManager.evaluateJs(
                             webViewManager.ttViewerWebView,
                             PrSocialTikTokJsScripts.FALLBACK_CLICK_TIKTOK_FOLLOW
                         )
                         confirmed = pollUntil(2200L, 200L) {
                             val s = inspectTikTok()
+                            if (s != null && s.popupType != "none") {
+                                dismissTikTokPopupsIfPresent()
+                                return@pollUntil false
+                            }
                             if (s != null && s.isRateLimited) {
                                 triggerAlertPause("[TT] TikTok captcha / rate-limit detected!")
                                 return@pollUntil true
@@ -1090,14 +1107,16 @@ class PrSocialTikTokEngine(
 
     private fun buildTikTokFallbackUrl(info: TtMainPageInfo): String {
         val rawUrl = info.modalTtUrl.trim()
-        if (rawUrl.startsWith("intent://", ignoreCase = true) ||
+        val isDeepOrFakeHost = rawUrl.startsWith("intent://", ignoreCase = true) ||
             rawUrl.startsWith("tiktok://", ignoreCase = true) ||
-            rawUrl.startsWith("snssdk1233://", ignoreCase = true) ||
-            rawUrl.startsWith("musically://", ignoreCase = true)
-        ) {
-            return webViewManager.convertDeepLinkToTikTokHttps(rawUrl) ?: ""
-        }
-        if (rawUrl.contains("tiktok.com", ignoreCase = true)) {
+            rawUrl.startsWith("snssdk", ignoreCase = true) ||
+            rawUrl.startsWith("musically://", ignoreCase = true) ||
+            rawUrl.startsWith("https://user/", ignoreCase = true) ||
+            rawUrl.startsWith("http://user/", ignoreCase = true)
+        if (isDeepOrFakeHost) {
+            val decoded = webViewManager.convertDeepLinkToTikTokHttps(rawUrl)
+            if (!decoded.isNullOrBlank()) return decoded
+        } else if (rawUrl.contains("tiktok.com", ignoreCase = true)) {
             return if (rawUrl.startsWith("http", ignoreCase = true)) rawUrl else "https://$rawUrl"
         }
         val cleanUser = info.modalUsername.trim().removePrefix("@")
@@ -1105,6 +1124,57 @@ class PrSocialTikTokEngine(
             return "https://www.tiktok.com/@$cleanUser"
         }
         return ""
+    }
+
+    private suspend fun dismissTikTokPopupsIfPresent(): Boolean {
+        var dismissedAny = false
+        for (attempt in 0 until 2) {
+            if (!scope.isActive || _state.value.status != EngineStatus.RUNNING) break
+            val raw = webViewManager.evaluateJs(
+                webViewManager.ttViewerWebView,
+                PrSocialTikTokJsScripts.FIND_TIKTOK_POPUP_DISMISS_COORDS
+            ) ?: break
+            val json = runCatching { JSONObject(raw) }.getOrNull() ?: break
+            if (!json.optBoolean("found", false)) break
+            val type = json.optString("type", "popup")
+            val method = json.optString("method", "dismiss")
+            val x = json.optDouble("x", 0.0).toFloat()
+            val y = json.optDouble("y", 0.0).toFloat()
+            if (x > 0f && y > 0f) {
+                webViewManager.dispatchNativeTap(
+                    webView = webViewManager.ttViewerWebView,
+                    cssX = x,
+                    cssY = y,
+                    innerWidth = json.optDouble("innerWidth", 0.0).toFloat(),
+                    innerHeight = json.optDouble("innerHeight", 0.0).toFloat(),
+                    elementWidth = json.optDouble("width", 0.0).toFloat(),
+                    elementHeight = json.optDouble("height", 0.0).toFloat()
+                )
+                dismissedAny = true
+                lastActivityMs = System.currentTimeMillis()
+                statsRepo.appendLog("[TT] Dismissed popup ($type -> $method)")
+                delay(500L)
+                val stillRaw = webViewManager.evaluateJs(
+                    webViewManager.ttViewerWebView,
+                    PrSocialTikTokJsScripts.FIND_TIKTOK_POPUP_DISMISS_COORDS
+                )
+                val stillJson = stillRaw?.let { runCatching { JSONObject(it) }.getOrNull() }
+                if (stillJson?.optBoolean("found", false) == true &&
+                    stillJson.optString("type") == type
+                ) {
+                    webViewManager.evaluateJs(
+                        webViewManager.ttViewerWebView,
+                        PrSocialTikTokJsScripts.CLICK_TIKTOK_POPUP_DISMISS_FALLBACK
+                    )
+                    delay(600L)
+                } else {
+                    delay(100L)
+                }
+            } else {
+                break
+            }
+        }
+        return dismissedAny
     }
 
     private suspend fun tapElementViaJsCoords(webView: WebView, jsFinderScript: String): Boolean {
@@ -1187,6 +1257,7 @@ class PrSocialTikTokEngine(
                 isLogin = j.optBoolean("isLogin"),
                 isRateLimited = j.optBoolean("isRateLimited"),
                 isUnavailable = j.optBoolean("isUnavailable"),
+                popupType = j.optString("popupType", "none"),
                 followState = j.optString("followState", "loading")
             )
         } catch (_: Exception) {
@@ -1295,6 +1366,7 @@ class PrSocialTikTokEngine(
         val isLogin: Boolean,
         val isRateLimited: Boolean,
         val isUnavailable: Boolean,
+        val popupType: String = "none",
         val followState: String
     )
 }

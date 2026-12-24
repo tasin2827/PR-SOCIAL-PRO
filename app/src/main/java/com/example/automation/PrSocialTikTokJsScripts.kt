@@ -1044,6 +1044,16 @@ object PrSocialTikTokJsScripts {
                                 lower.indexOf('user not found') !== -1 ||
                                 lower.indexOf('page not available') !== -1;
 
+            var popupType = 'none';
+            if (lower.indexOf('on tiktok lite') !== -1 ||
+                lower.indexOf('follow creators and watch them on the app') !== -1 ||
+                lower.indexOf('open tiktok lite') !== -1) {
+                popupType = 'tiktok_lite';
+            } else if (lower.indexOf('is on tiktok') !== -1 ||
+                       lower.indexOf('discover more trending creators on the app') !== -1) {
+                popupType = 'is_on_tiktok';
+            }
+
             var followState = 'loading';
             var bx = 0;
             var by = 0;
@@ -1053,6 +1063,9 @@ object PrSocialTikTokJsScripts {
                 var r = btn.getBoundingClientRect();
                 if (r.width < 48 || r.height < 24 || r.top < 0 || r.top > window.innerHeight * 0.72) return null;
                 var t = (btn.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                if (t.indexOf('open app') !== -1 || t.indexOf('open tiktok') !== -1 || t.indexOf('tiktok lite') !== -1 || t.indexOf('watch on tiktok') !== -1) {
+                    return null;
+                }
                 if (t === 'follow' || t === 'follow back') {
                     return { state: 'follow', x: r.left + r.width / 2, y: r.top + r.height / 2 };
                 }
@@ -1092,10 +1105,192 @@ object PrSocialTikTokJsScripts {
                 isLogin: isLogin,
                 isRateLimited: isRateLimited,
                 isUnavailable: isUnavailable,
+                popupType: popupType,
                 followState: followState,
                 x: bx,
                 y: by
             });
+        })();
+    """.trimIndent()
+
+    // Strictly dismisses "... is on TikTok" ("Not now") and "Join ... on TikTok Lite" (top-right ×)
+    // NEVER taps "Open TikTok", "Open TikTok Lite", "Open app", or "Watch on TikTok Lite"
+    val FIND_TIKTOK_POPUP_DISMISS_COORDS = """
+        (function() {
+            $VISIBILITY_HELPER_JS
+            var prev = document.querySelectorAll('[data-pr-tt-popup-dismiss="1"]');
+            for (var pc = 0; pc < prev.length; pc++) prev[pc].removeAttribute('data-pr-tt-popup-dismiss');
+
+            var bodyLower = ((document.body && document.body.innerText) ? document.body.innerText : '').toLowerCase();
+            var isLiteModal = bodyLower.indexOf('on tiktok lite') !== -1 ||
+                bodyLower.indexOf('follow creators and watch them on the app') !== -1 ||
+                bodyLower.indexOf('open tiktok lite') !== -1;
+            var isOnTikTokModal = bodyLower.indexOf('is on tiktok') !== -1 ||
+                bodyLower.indexOf('discover more trending creators on the app') !== -1;
+
+            if (!isLiteModal && !isOnTikTokModal) {
+                return JSON.stringify({ found: false, type: 'none', method: 'none', x: 0, y: 0, width: 0, height: 0, innerWidth: window.innerWidth, innerHeight: window.innerHeight });
+            }
+
+            function isForbiddenOpenText(txt) {
+                if (!txt) return false;
+                var l = txt.toLowerCase();
+                return l.indexOf('open tiktok') !== -1 ||
+                    l.indexOf('open app') !== -1 ||
+                    l.indexOf('watch on tiktok') !== -1 ||
+                    l.indexOf('download') !== -1 ||
+                    l.indexOf('get app') !== -1;
+            }
+
+            function findModalCard(keywordList) {
+                var nodes = document.querySelectorAll('[role="dialog"], [aria-modal="true"], div, section');
+                var best = null;
+                var bestArea = 99999999;
+                for (var i = 0; i < nodes.length; i++) {
+                    var el = nodes[i];
+                    if (el === document.body || el === document.documentElement) continue;
+                    if (!isElVisible(el)) continue;
+                    var r = el.getBoundingClientRect();
+                    if (r.width < 200 || r.height < 130) continue;
+                    if (r.width >= window.innerWidth - 4 && r.height >= window.innerHeight - 24) continue;
+                    var txt = (el.innerText || '').toLowerCase();
+                    if (!txt || txt.length > 900) continue;
+                    var matched = false;
+                    for (var k = 0; k < keywordList.length; k++) {
+                        if (txt.indexOf(keywordList[k]) !== -1) { matched = true; break; }
+                    }
+                    if (!matched) continue;
+                    var area = r.width * r.height;
+                    if (area < bestArea) {
+                        bestArea = area;
+                        best = el;
+                    }
+                }
+                return best;
+            }
+
+            function findTopRightCloseButton(modalEl) {
+                if (!modalEl) return null;
+                var mr = modalEl.getBoundingClientRect();
+                var els = modalEl.querySelectorAll('button, [role="button"], a, div, span, svg');
+                var best = null;
+                var bestScore = -999999;
+                for (var i = 0; i < els.length; i++) {
+                    var el = els[i];
+                    if (!isElVisible(el)) continue;
+                    var r = el.getBoundingClientRect();
+                    var tag = (el.tagName || '').toLowerCase();
+                    var txt = (el.innerText || '').replace(/\s+/g, ' ').trim();
+                    var txtL = txt.toLowerCase();
+                    if (isForbiddenOpenText(txtL)) continue;
+                    if (txtL === 'not now') continue;
+                    if (r.top < mr.top - 12 || r.top >= mr.top + 110) continue;
+                    if (r.left <= mr.left + mr.width * 0.65) continue;
+
+                    var aria = ((el.getAttribute && (el.getAttribute('aria-label') || '')) || '').toLowerCase();
+                    var cls = (el.className && typeof el.className === 'string') ? el.className.toLowerCase() : ((el.className && el.className.baseVal) ? String(el.className.baseVal).toLowerCase() : '');
+                    var isCrossText = txt === '×' || txt === '✕' || txt === '✖' || txtL === 'x';
+                    var isCloseMeta = aria.indexOf('close') !== -1 || aria.indexOf('dismiss') !== -1 || cls.indexOf('close') !== -1;
+                    var isSizedIcon = r.width >= 16 && r.width <= 70 && r.height >= 16 && r.height <= 70;
+                    var isTargetBox = r.width >= 24 && r.width <= 70 && r.height >= 24 && r.height <= 70;
+                    var hasSvg = tag === 'svg' || (el.querySelector && !!el.querySelector('svg'));
+                    if (!isCrossText && !isCloseMeta && !(hasSvg && isSizedIcon)) continue;
+                    if (txtL.length > 2 && !isCloseMeta) continue;
+
+                    // Prefer clickable parent in 24–70px range if matched raw <svg>
+                    var pick = el;
+                    if (tag === 'svg' && el.parentElement && modalEl.contains(el.parentElement)) {
+                        var pr = el.parentElement.getBoundingClientRect();
+                        if (pr.width >= 24 && pr.width <= 70 && pr.height >= 24 && pr.height <= 70) {
+                            pick = el.parentElement;
+                        }
+                    }
+                    var pr2 = pick.getBoundingClientRect();
+                    var score = (isCloseMeta ? 50000 : 0) +
+                        (isCrossText ? 40000 : 0) +
+                        (isTargetBox ? 20000 : 0) +
+                        ((pick.tagName || '').toLowerCase() === 'button' || (pick.getAttribute && pick.getAttribute('role') === 'button') ? 10000 : 0) +
+                        (pr2.right - mr.left) - Math.abs(pr2.top - mr.top) * 20;
+                    if (score > bestScore) {
+                        bestScore = score;
+                        best = pick;
+                    }
+                }
+                return best;
+            }
+
+            function packResult(el, type, method) {
+                el.setAttribute('data-pr-tt-popup-dismiss', '1');
+                var r = el.getBoundingClientRect();
+                return JSON.stringify({
+                    found: r.width > 0 && r.height > 0,
+                    type: type,
+                    method: method,
+                    x: r.left + r.width / 2,
+                    y: r.top + r.height / 2,
+                    width: r.width,
+                    height: r.height,
+                    innerWidth: window.innerWidth,
+                    innerHeight: window.innerHeight
+                });
+            }
+
+            // 1) "... is on TikTok" Popup -> strictly click "Not now" (fallback: top-right ×)
+            if (isOnTikTokModal) {
+                var onTtModal = findModalCard(['is on tiktok', 'discover more trending creators on the app']);
+                var scope = onTtModal || document;
+                var candidates = scope.querySelectorAll('button, [role="button"], div, span, a');
+                var bestNotNow = null;
+                var bestNotNowScore = -999999;
+                for (var j = 0; j < candidates.length; j++) {
+                    var c = candidates[j];
+                    if (!isElVisible(c)) continue;
+                    var ct = (c.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                    if (ct !== 'not now') continue;
+                    var cr = c.getBoundingClientRect();
+                    if (cr.width < 40 || cr.height < 22 || cr.height > 80) continue;
+                    var cTag = (c.tagName || '').toLowerCase();
+                    var cRole = ((c.getAttribute && c.getAttribute('role')) || '').toLowerCase();
+                    var sc = (cTag === 'button' || cRole === 'button' ? 50000 : 0) + Math.min(cr.width * cr.height, 25000);
+                    if (sc > bestNotNowScore) {
+                        bestNotNowScore = sc;
+                        bestNotNow = c;
+                    }
+                }
+                if (bestNotNow) {
+                    return packResult(bestNotNow, 'is_on_tiktok', 'not_now');
+                }
+                var onTtClose = findTopRightCloseButton(onTtModal);
+                if (onTtClose) {
+                    return packResult(onTtClose, 'is_on_tiktok', 'close_x');
+                }
+            }
+
+            // 2) "Join ... on TikTok Lite" Popup -> strictly click top-right × close button
+            if (isLiteModal) {
+                var liteModal = findModalCard(['on tiktok lite', 'follow creators and watch them on the app', 'open tiktok lite']);
+                var liteClose = findTopRightCloseButton(liteModal);
+                if (liteClose) {
+                    return packResult(liteClose, 'tiktok_lite', 'close_x');
+                }
+            }
+
+            return JSON.stringify({ found: false, type: isLiteModal ? 'tiktok_lite' : 'is_on_tiktok', method: 'none', x: 0, y: 0, width: 0, height: 0, innerWidth: window.innerWidth, innerHeight: window.innerHeight });
+        })();
+    """.trimIndent()
+
+    val CLICK_TIKTOK_POPUP_DISMISS_FALLBACK = """
+        (function() {
+            $VISIBILITY_HELPER_JS
+            var el = document.querySelector('[data-pr-tt-popup-dismiss="1"]');
+            if (el && isElVisible(el)) {
+                var txtL = (el.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                if (txtL.indexOf('open tiktok') === -1 && txtL.indexOf('open app') === -1 && txtL.indexOf('watch on tiktok') === -1) {
+                    el.click();
+                    return 'clicked';
+                }
+            }
+            return 'not_found';
         })();
     """.trimIndent()
 
@@ -1107,6 +1302,7 @@ object PrSocialTikTokJsScripts {
                 var r = btn.getBoundingClientRect();
                 if (r.width < 48 || r.height < 24 || r.top < 0 || r.top > window.innerHeight * 0.72) return null;
                 var t = (btn.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                if (t.indexOf('open app') !== -1 || t.indexOf('open tiktok') !== -1 || t.indexOf('tiktok lite') !== -1 || t.indexOf('watch on tiktok') !== -1) return null;
                 if (t !== 'follow' && t !== 'follow back') return null;
                 var didScroll = false;
                 if (r.top < 15 || r.bottom > window.innerHeight - 15) {
@@ -1142,6 +1338,7 @@ object PrSocialTikTokJsScripts {
                 var r = btn.getBoundingClientRect();
                 if (r.width < 48 || r.height < 24 || r.top < 0 || r.top > window.innerHeight * 0.72) return false;
                 var t = (btn.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                if (t.indexOf('open app') !== -1 || t.indexOf('open tiktok') !== -1 || t.indexOf('tiktok lite') !== -1 || t.indexOf('watch on tiktok') !== -1) return false;
                 if (t === 'follow' || t === 'follow back') {
                     btn.click();
                     return true;

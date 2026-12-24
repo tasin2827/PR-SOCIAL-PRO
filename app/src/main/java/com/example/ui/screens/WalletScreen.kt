@@ -80,6 +80,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import com.example.subscription.PaymentMethod
 import com.example.ui.components.AnimatedDialogEntrance
+import com.example.ui.components.AnimatedStatCounter
 import com.example.ui.components.BentoStatTile
 import com.example.ui.components.InstagramLogoBadge
 import com.example.ui.components.ObsidianCard
@@ -226,7 +227,7 @@ fun WalletScreen(
                                     text = "IN-APP WALLET",
                                     style = MaterialTheme.typography.labelSmall.copy(color = TextMuted)
                                 )
-                                Text(
+                                AnimatedStatCounter(
                                     text = profile.formattedBalanceBdt(),
                                     style = MaterialTheme.typography.headlineLarge.copy(
                                         color = SunsetGold,

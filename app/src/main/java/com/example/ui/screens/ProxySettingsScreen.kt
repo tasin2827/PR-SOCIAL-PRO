@@ -402,6 +402,7 @@ fun ProxySettingsScreen(
             }
 
             if (proxyState.savedProfiles.isNotEmpty()) {
+                StaggeredCardReveal(index = 2) {
                 ObsidianCard {
                     Text("Saved Proxy Profiles", style = MaterialTheme.typography.titleMedium)
                     Spacer(Modifier.height(8.dp))
@@ -440,9 +441,11 @@ fun ProxySettingsScreen(
                         }
                     }
                 }
+                }
             }
 
             // Anti-Ban Follow Delay Slider (Captcha Alarm UI removed per request)
+            StaggeredCardReveal(index = 2) {
             ObsidianCard {
                 Text(
                     text = "Anti-Ban Follow Delay: ${stats.antiBanDelaySec}s (+jitter)",
@@ -459,8 +462,10 @@ fun ProxySettingsScreen(
                     )
                 )
             }
+            }
 
             // 24/7 Background Permissions Card
+            StaggeredCardReveal(index = 3) {
             ObsidianCard {
                 Text("24/7 Screen-Off & Termux Persistence", style = MaterialTheme.typography.titleMedium)
                 Spacer(Modifier.height(8.dp))
@@ -505,8 +510,10 @@ fun ProxySettingsScreen(
                     testTag = "disable_battery_opt_button"
                 )
             }
+            }
 
             // Sign Out
+            StaggeredCardReveal(index = 4) {
             ShimmerGradientButton(
                 text = "Sign Out",
                 icon = Icons.Filled.Logout,
@@ -514,6 +521,7 @@ fun ProxySettingsScreen(
                 modifier = Modifier.fillMaxWidth(),
                 testTag = "sign_out_button"
             )
+            }
             Spacer(Modifier.height(12.dp))
         }
     }

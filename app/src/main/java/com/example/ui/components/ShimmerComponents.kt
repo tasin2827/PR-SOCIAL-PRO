@@ -371,6 +371,7 @@ fun StaggeredCardReveal(
 ) {
     val alphaAnim = remember { Animatable(0f) }
     val offsetYAnim = remember { Animatable(18f) }
+    val scaleAnim = remember { Animatable(0.96f) }
 
     LaunchedEffect(Unit) {
         val delayMs = (index * 42L).coerceAtMost(210L)
@@ -381,12 +382,17 @@ fun StaggeredCardReveal(
         launch {
             offsetYAnim.animateTo(0f, animationSpec = tween(260, easing = FastOutSlowInEasing))
         }
+        launch {
+            scaleAnim.animateTo(1f, animationSpec = tween(260, easing = FastOutSlowInEasing))
+        }
     }
 
     Box(
         modifier = modifier.graphicsLayer {
             alpha = alphaAnim.value
             translationY = offsetYAnim.value
+            scaleX = scaleAnim.value
+            scaleY = scaleAnim.value
         }
     ) {
         content()

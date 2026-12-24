@@ -64,9 +64,12 @@ import com.example.stats.StatsRepository
 import com.example.subscription.SubscriptionViewModel
 import com.example.ui.components.InstagramLogoBadge
 import com.example.ui.components.ObsidianCard
+import com.example.ui.components.OnboardingAnchorKeys
+import com.example.ui.components.OnboardingAnchorRegistry
 import com.example.ui.components.PrBrandBadge
 import com.example.ui.components.PulsingStatusDot
 import com.example.ui.components.ShimmerGradientButton
+import com.example.ui.components.onboardingAnchor
 import com.example.ui.theme.AmberWarning
 import com.example.ui.theme.ButtonBlueGlow
 import com.example.ui.theme.ButtonBlueLight
@@ -88,7 +91,8 @@ fun AutomationScreen(
     statsRepo: StatsRepository,
     onStartRequested: (Int) -> Unit,
     onStopRequested: () -> Unit,
-    onRequirePlan: () -> Unit
+    onRequirePlan: () -> Unit,
+    onboardingRegistry: OnboardingAnchorRegistry? = null
 ) {
     val subState by subViewModel.state.collectAsStateWithLifecycle()
     val stats by statsRepo.stats.collectAsStateWithLifecycle()
@@ -277,7 +281,8 @@ fun AutomationScreen(
                 badge = { PrBrandBadge(size = 16.dp) },
                 onSelect = { service.webViewManager.activeLiveWebTab.value = 0 },
                 onClose = {},
-                testTag = "live_web_tab_ig_main"
+                testTag = "live_web_tab_ig_main",
+                modifier = Modifier.onboardingAnchor(onboardingRegistry, OnboardingAnchorKeys.LIVE_TAB_PR_SOCIAL)
             )
             if (isIgViewerOpen) {
                 DynamicBrowserTabPill(
@@ -313,20 +318,26 @@ fun AutomationScreen(
                 )
             }
 
-            ShimmerGradientButton(
-                text = "IG Login",
-                icon = Icons.Filled.Login,
-                onClick = { service.webViewManager.openLoginTab("IG") },
-                minHeight = 40.dp,
-                testTag = "live_web_login_helper"
-            )
-            ShimmerGradientButton(
-                text = "TT Login",
-                icon = Icons.Filled.Login,
-                onClick = { service.webViewManager.openTtLoginTab() },
-                minHeight = 40.dp,
-                testTag = "live_web_tt_login_helper"
-            )
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.onboardingAnchor(onboardingRegistry, OnboardingAnchorKeys.LIVE_LOGIN_BUTTONS)
+            ) {
+                ShimmerGradientButton(
+                    text = "IG Login",
+                    icon = Icons.Filled.Login,
+                    onClick = { service.webViewManager.openLoginTab("IG") },
+                    minHeight = 40.dp,
+                    testTag = "live_web_login_helper"
+                )
+                ShimmerGradientButton(
+                    text = "TT Login",
+                    icon = Icons.Filled.Login,
+                    onClick = { service.webViewManager.openTtLoginTab() },
+                    minHeight = 40.dp,
+                    testTag = "live_web_tt_login_helper"
+                )
+            }
 
             ShimmerGradientButton(
                 text = "",
@@ -419,11 +430,12 @@ private fun DynamicBrowserTabPill(
     badge: @Composable () -> Unit,
     onSelect: () -> Unit,
     onClose: () -> Unit,
-    testTag: String
+    testTag: String,
+    modifier: Modifier = Modifier
 ) {
     val shape = RoundedCornerShape(10.dp)
     Row(
-        modifier = Modifier
+        modifier = modifier
             .clip(shape)
             .background(if (selected) ButtonBlueLight.copy(alpha = 0.24f) else ObsidianCardSolid)
             .border(
@@ -517,8 +529,6 @@ fun PersistentWebViewHost(
             activeTab
             @Suppress("UNUSED_EXPRESSION")
             viewerVersion
-            @Suppress("UNUSED_EXPRESSION")
-            webViewManager.surfViewerVersion.value
             @Suppress("UNUSED_EXPRESSION")
             webViewManager.ttViewerVersion.value
             @Suppress("UNUSED_EXPRESSION")

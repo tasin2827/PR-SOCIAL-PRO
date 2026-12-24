@@ -56,6 +56,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccountBalanceWallet
 import androidx.compose.material.icons.filled.BarChart
 import androidx.compose.material.icons.filled.Dashboard
+import androidx.compose.material.icons.filled.Lightbulb
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayCircle
@@ -116,9 +117,15 @@ import com.example.stats.StatsRepository
 import com.example.subscription.SubscriptionViewModel
 import com.example.ui.components.DeveloperSupportDialog
 import com.example.ui.components.HumanTouchSpeedDialog
+import com.example.ui.components.ONBOARDING_STEPS
 import com.example.ui.components.ObsidianCard
+import com.example.ui.components.OnboardingAnchorKeys
+import com.example.ui.components.OnboardingAnchorRegistry
+import com.example.ui.components.OnboardingGuideOverlay
+import com.example.ui.components.OnboardingPreferences
 import com.example.ui.components.PrBrandBadge
 import com.example.ui.components.ShimmerGradientButton
+import com.example.ui.components.onboardingAnchor
 import com.example.ui.screens.AuthScreen
 import com.example.ui.screens.AutomationScreen
 import com.example.ui.screens.DailyStatsScreen
@@ -576,6 +583,19 @@ private fun MainAuthenticatedShell(
     }
 
     var selectedTab by remember { mutableIntStateOf(0) }
+    val onboardingRegistry = remember { OnboardingAnchorRegistry() }
+    var showOnboarding by remember(uid) {
+        mutableStateOf(!OnboardingPreferences.isCompleted(context))
+    }
+    var onboardingStep by remember(uid) { mutableIntStateOf(0) }
+
+    LaunchedEffect(showOnboarding, onboardingStep, subState.isPlanActive) {
+        if (showOnboarding) {
+            val targetTab = ONBOARDING_STEPS.getOrNull(onboardingStep)?.preferredTab ?: 0
+            selectedTab = if (targetTab == 1 && !subState.isPlanActive) 0 else targetTab
+        }
+    }
+
     LaunchedEffect(subState.isPlanActive, selectedTab) {
         if (!subState.isPlanActive && selectedTab == 1) {
             selectedTab = 0
@@ -730,6 +750,7 @@ private fun MainAuthenticatedShell(
                                     modifier = Modifier
                                         .size(48.dp)
                                         .testTag("top_bar_more_menu")
+                                        .onboardingAnchor(onboardingRegistry, OnboardingAnchorKeys.TOP_BAR_MORE_MENU)
                                 ) {
                                     Icon(
                                         imageVector = Icons.Filled.MoreVert,
@@ -818,6 +839,34 @@ private fun MainAuthenticatedShell(
                                             showHumanTouchDialog = true
                                         },
                                         modifier = Modifier.testTag("menu_item_human_touch")
+                                    )
+                                    HorizontalDivider(color = ButtonBlueLight.copy(alpha = 0.25f))
+                                    DropdownMenuItem(
+                                        text = {
+                                            Column {
+                                                Text(
+                                                    text = "Setup Guide",
+                                                    style = MaterialTheme.typography.labelLarge.copy(color = TextPrimary)
+                                                )
+                                                Text(
+                                                    text = "Replay interactive Bangla / EN tour",
+                                                    style = MaterialTheme.typography.bodySmall.copy(color = TextMuted)
+                                                )
+                                            }
+                                        },
+                                        leadingIcon = {
+                                            Icon(
+                                                imageVector = Icons.Filled.Lightbulb,
+                                                contentDescription = null,
+                                                tint = ButtonBlueGlow
+                                            )
+                                        },
+                                        onClick = {
+                                            showMoreMenu = false
+                                            onboardingStep = 0
+                                            showOnboarding = true
+                                        },
+                                        modifier = Modifier.testTag("menu_item_setup_guide")
                                     )
                                     HorizontalDivider(color = ButtonBlueLight.copy(alpha = 0.25f))
                                     DropdownMenuItem(
@@ -918,7 +967,9 @@ private fun MainAuthenticatedShell(
                             unselectedIconColor = TextMuted,
                             unselectedTextColor = TextMuted
                         ),
-                        modifier = Modifier.testTag(tag)
+                        modifier = Modifier
+                            .testTag(tag)
+                            .onboardingAnchor(onboardingRegistry, tag)
                     )
                 }
             }
@@ -948,7 +999,8 @@ private fun MainAuthenticatedShell(
                         onStopRequested = { onStopAutomation("Stopped by user") },
                         onGoToAutomation = {
                             if (subState.isPlanActive) selectedTab = 1
-                        }
+                        },
+                        onboardingRegistry = onboardingRegistry
                     )
                     1 -> AutomationScreen(
                         service = service,
@@ -956,7 +1008,8 @@ private fun MainAuthenticatedShell(
                         statsRepo = statsRepo,
                         onStartRequested = onStartAutomation,
                         onStopRequested = { onStopAutomation("Stopped by user") },
-                        onRequirePlan = { selectedTab = 0 }
+                        onRequirePlan = { selectedTab = 0 },
+                        onboardingRegistry = onboardingRegistry
                     )
                     2 -> WalletScreen(walletViewModel = walletViewModel)
                     3 -> DailyStatsScreen(statsRepo = statsRepo)
@@ -969,6 +1022,18 @@ private fun MainAuthenticatedShell(
             }
         }
     }
+
+        if (showOnboarding) {
+            OnboardingGuideOverlay(
+                currentStepIndex = onboardingStep,
+                registry = onboardingRegistry,
+                onStepChange = { next -> onboardingStep = next },
+                onComplete = {
+                    OnboardingPreferences.markCompleted(context)
+                    showOnboarding = false
+                }
+            )
+        }
     }
 
     if (showHumanTouchDialog) {
