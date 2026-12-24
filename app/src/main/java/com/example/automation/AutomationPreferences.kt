@@ -52,27 +52,12 @@ enum class AutomationSpeed(
     }
 }
 
-enum class RunMode(
-    val id: String,
-    val label: String
-) {
-    INSTAGRAM_ONLY("INSTAGRAM_ONLY", "Instagram Only"),
-    TIKTOK_ONLY("TIKTOK_ONLY", "TikTok Only"),
-    BOTH_PARALLEL("BOTH_PARALLEL", "Both (IG + TikTok Parallel)");
-
-    companion object {
-        fun fromId(raw: String?): RunMode =
-            entries.firstOrNull { it.id == raw } ?: BOTH_PARALLEL
-    }
-}
-
 data class HumanTouchUiSettings(
     val humanTouchEnabled: Boolean = true,
     val hourlyFollowLimit: Int = 30, // -1 = Unlimited
     val smartIgCooldownEnabled: Boolean = true,
     val speed: AutomationSpeed = AutomationSpeed.FAST,
-    val recentFollowsLastHour: Int = 0,
-    val runMode: RunMode = RunMode.BOTH_PARALLEL
+    val recentFollowsLastHour: Int = 0
 )
 
 class AutomationPreferences private constructor(context: Context) {
@@ -93,7 +78,6 @@ class AutomationPreferences private constructor(context: Context) {
         private const val KEY_SMART_IG_COOLDOWN = "smart_ig_cooldown_enabled"
         private const val KEY_SPEED = "automation_speed"
         private const val KEY_FOLLOW_TIMESTAMPS = "follow_timestamps_ms"
-        private const val KEY_RUN_MODE = "automation_run_mode"
         private const val ONE_HOUR_MS = 3_600_000L
 
         @Volatile
@@ -123,8 +107,7 @@ class AutomationPreferences private constructor(context: Context) {
             hourlyFollowLimit = prefs.getInt(KEY_HOURLY_LIMIT, 30),
             smartIgCooldownEnabled = prefs.getBoolean(KEY_SMART_IG_COOLDOWN, true),
             speed = AutomationSpeed.fromId(prefs.getString(KEY_SPEED, AutomationSpeed.FAST.id)),
-            recentFollowsLastHour = followTimestamps.size,
-            runMode = RunMode.fromId(prefs.getString(KEY_RUN_MODE, RunMode.BOTH_PARALLEL.id))
+            recentFollowsLastHour = followTimestamps.size
         )
     }
 
@@ -145,11 +128,6 @@ class AutomationPreferences private constructor(context: Context) {
 
     fun setSpeed(speed: AutomationSpeed) {
         prefs.edit().putString(KEY_SPEED, speed.id).apply()
-        refreshState()
-    }
-
-    fun setRunMode(mode: RunMode) {
-        prefs.edit().putString(KEY_RUN_MODE, mode.id).apply()
         refreshState()
     }
 
@@ -217,8 +195,7 @@ class AutomationPreferences private constructor(context: Context) {
             hourlyFollowLimit = prefs.getInt(KEY_HOURLY_LIMIT, 30),
             smartIgCooldownEnabled = prefs.getBoolean(KEY_SMART_IG_COOLDOWN, true),
             speed = AutomationSpeed.fromId(prefs.getString(KEY_SPEED, AutomationSpeed.FAST.id)),
-            recentFollowsLastHour = count,
-            runMode = RunMode.fromId(prefs.getString(KEY_RUN_MODE, RunMode.BOTH_PARALLEL.id))
+            recentFollowsLastHour = count
         )
     }
 }

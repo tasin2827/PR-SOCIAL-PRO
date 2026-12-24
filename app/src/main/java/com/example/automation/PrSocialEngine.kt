@@ -41,7 +41,8 @@ class PrSocialEngine(
     private val context: Context,
     private val webViewManager: WebViewManager,
     private val alarmManager: CaptchaAlarmManager,
-    private val scope: CoroutineScope
+    private val scope: CoroutineScope,
+    private val shouldKeepRunningExternal: () -> Boolean = { true }
 ) {
     companion object {
         private val STRICT_FOLLOW_REGEX = Regex("""\bfollow on instagram\b""", RegexOption.IGNORE_CASE)
@@ -84,6 +85,8 @@ class PrSocialEngine(
         }
     }
 
+    private fun shouldKeepRunning(): Boolean = isEngineActiveFlag && shouldKeepRunningExternal()
+
     fun isRunning(): Boolean = isEngineActiveFlag && loopJob?.isActive == true
 
     fun start() {
@@ -109,11 +112,13 @@ class PrSocialEngine(
         statsRepo.appendLog("Automation started -> ${AppConfig.TARGET_URL}")
 
         loopJob = scope.launch {
-            while (isActive && isEngineActiveFlag) {
+            while (isActive && shouldKeepRunning()) {
                 try {
                     runAutomationLoop()
                 } catch (e: CancellationException) {
-                    throw e
+                    if (!shouldKeepRunning()) throw e
+                    statsRepo.appendLog("Transient cancellation ignored while automation should stay active")
+                    delay(1000L)
                 } catch (t: Throwable) {
                     statsRepo.appendLog(
                         "Engine recovered from error: ${t.localizedMessage ?: t::class.java.simpleName}",
@@ -190,7 +195,7 @@ class PrSocialEngine(
             delay(2500L)
         }
 
-        while (scope.isActive && isEngineActiveFlag) {
+        while (scope.isActive && shouldKeepRunning()) {
             try {
                 // If paused for login or captcha, freeze watchdog and wait cleanly
                 if (_state.value.status == EngineStatus.PAUSED_CAPTCHA ||
@@ -497,7 +502,8 @@ class PrSocialEngine(
                     "on_review" -> handleOnReviewState(opened)
                 }
             } catch (e: CancellationException) {
-                throw e
+                if (!shouldKeepRunning()) throw e
+                delay(1000L)
             } catch (t: Throwable) {
                 statsRepo.appendLog(
                     "Loop iteration recovered: ${t.localizedMessage ?: t::class.java.simpleName}",

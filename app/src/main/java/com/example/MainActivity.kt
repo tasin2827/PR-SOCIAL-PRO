@@ -108,8 +108,10 @@ import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.Logout
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.text.style.TextAlign
+import com.example.auth.AccountBlockedException
 import com.example.auth.AuthRepository
 import com.example.auth.AuthViewModel
+import com.example.auth.DeviceMismatchException
 import com.example.auth.UserSecurityStatus
 import com.example.automation.AutomationPreferences
 import com.example.service.AutomationForegroundService
@@ -190,8 +192,8 @@ class MainActivity : ComponentActivity() {
                         } catch (_: Exception) {
                         }
                     },
-                    onStopAutomation = { reason ->
-                        boundServiceState?.stopAutomationAndService(reason)
+                    onStopAutomation = { reason, stopReason ->
+                        boundServiceState?.stopAutomationAndService(reason, stopReason)
                     },
                     onMoveToBack = {
                         moveTaskToBack(true)
@@ -263,7 +265,10 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        if (AutomationForegroundService.isServiceRunning || boundServiceState?.isAnyEngineRunning() == true) {
+        if (AutomationForegroundService.isServiceRunning ||
+            boundServiceState?.isAnyEngineRunning() == true ||
+            AutomationForegroundService.isPersistedRunning(this)
+        ) {
             boundServiceState?.setAppForegroundState(false)
         }
         super.onDestroy()
@@ -281,7 +286,7 @@ class MainActivity : ComponentActivity() {
 private fun PRSocialAppRoot(
     service: AutomationForegroundService?,
     onStartAutomation: (Int) -> Unit,
-    onStopAutomation: (String) -> Unit,
+    onStopAutomation: (String, AutomationForegroundService.StopReason) -> Unit,
     onMoveToBack: () -> Unit
 ) {
     val context = LocalContext.current
@@ -301,7 +306,8 @@ private fun PRSocialAppRoot(
     }
     val liveSecurityStatus by securityFlow.collectAsStateWithLifecycle(initialValue = UserSecurityStatus())
     var sessionConflictMessage by remember { mutableStateOf<String?>(null) }
-    val effectiveBlocked = liveSecurityStatus.isBlocked || (serverBanOverride?.isBlocked == true)
+    val effectiveBlocked = (liveSecurityStatus.fromServer && liveSecurityStatus.isBlocked) ||
+        (serverBanOverride?.isBlocked == true)
     val effectiveBanReason = liveSecurityStatus.banReason.ifBlank { serverBanOverride?.banReason.orEmpty() }
 
     // Request POST_NOTIFICATIONS on Android 13+
@@ -332,9 +338,20 @@ private fun PRSocialAppRoot(
             if (!AuthRepository.isAuthFlowInProgress()) {
                 val check = authRepo.verifyActiveDeviceLock()
                 if (check.isFailure) {
-                    deviceGateError = check.exceptionOrNull()?.localizedMessage
-                    if (AutomationForegroundService.isServiceRunning || service?.isAnyEngineRunning() == true) {
-                        onStopAutomation(deviceGateError ?: "Session invalidated")
+                    val err = check.exceptionOrNull()
+                    if (err is AccountBlockedException || err is DeviceMismatchException) {
+                        deviceGateError = err.localizedMessage
+                        if (AutomationForegroundService.isServiceRunning ||
+                            service?.isAnyEngineRunning() == true ||
+                            AutomationForegroundService.isPersistedRunning(context)
+                        ) {
+                            onStopAutomation(
+                                deviceGateError ?: "Session invalidated",
+                                AutomationForegroundService.StopReason.ACCOUNT_BANNED_OR_SESSION_REPLACED_VERIFIED
+                            )
+                        }
+                    } else {
+                        deviceGateError = null
                     }
                 } else {
                     deviceGateError = null
@@ -363,10 +380,16 @@ private fun PRSocialAppRoot(
         onDispose { rootLifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    // Immediately stop foreground engine if real-time listener detects Admin Ban
+    // Immediately stop foreground engine if server-verified check detects Admin Ban
     LaunchedEffect(effectiveBlocked, service) {
-        if (effectiveBlocked && (AutomationForegroundService.isServiceRunning || service?.isAnyEngineRunning() == true)) {
-            onStopAutomation("Account blocked by Admin")
+        if (effectiveBlocked && (AutomationForegroundService.isServiceRunning ||
+                service?.isAnyEngineRunning() == true ||
+                AutomationForegroundService.isPersistedRunning(context))
+        ) {
+            onStopAutomation(
+                "Account blocked by Admin",
+                AutomationForegroundService.StopReason.ACCOUNT_BANNED_OR_SESSION_REPLACED_VERIFIED
+            )
         }
     }
 
@@ -377,7 +400,10 @@ private fun PRSocialAppRoot(
         val remoteToken = liveSecurityStatus.activeSessionToken.trim()
         val localToken = authRepo.getLocalSessionToken(uid).trim()
         if (liveSecurityStatus.fromServer && localToken.isNotBlank() && remoteToken.isNotBlank() && remoteToken != localToken) {
-            onStopAutomation("Session logged out remotely")
+            onStopAutomation(
+                "Session logged out remotely",
+                AutomationForegroundService.StopReason.ACCOUNT_BANNED_OR_SESSION_REPLACED_VERIFIED
+            )
             authRepo.clearLocalSessionToken(uid)
             authRepo.signOut()
             sessionConflictMessage = AuthRepository.SESSION_CONFLICT_MESSAGE
@@ -396,7 +422,10 @@ private fun PRSocialAppRoot(
         SuspendedAccountScreen(
             banReason = effectiveBanReason,
             onSignOut = {
-                onStopAutomation("Account blocked by Admin")
+                onStopAutomation(
+                    "Account blocked by Admin",
+                    AutomationForegroundService.StopReason.ACCOUNT_BANNED_OR_SESSION_REPLACED_VERIFIED
+                )
                 uiScope.launch { authRepo.clearSessionAndSignOut(user.uid) }
             }
         )
@@ -411,7 +440,10 @@ private fun PRSocialAppRoot(
                 onStopAutomation = onStopAutomation,
                 onMoveToBack = onMoveToBack,
                 onSignOut = {
-                    onStopAutomation("User signed out")
+                    onStopAutomation(
+                        "User signed out",
+                        AutomationForegroundService.StopReason.USER_MANUAL_STOP
+                    )
                     uiScope.launch { authRepo.clearSessionAndSignOut(user.uid) }
                 }
             )
@@ -535,7 +567,7 @@ private fun MainAuthenticatedShell(
     displayName: String,
     service: AutomationForegroundService?,
     onStartAutomation: (Int) -> Unit,
-    onStopAutomation: (String) -> Unit,
+    onStopAutomation: (String, AutomationForegroundService.StopReason) -> Unit,
     onMoveToBack: () -> Unit,
     onSignOut: () -> Unit
 ) {
@@ -641,7 +673,10 @@ private fun MainAuthenticatedShell(
 
     // Keep 24/7 engine alive in background if user presses Back while running
     BackHandler {
-        if (AutomationForegroundService.isServiceRunning || service?.isAnyEngineRunning() == true) {
+        if (AutomationForegroundService.isServiceRunning ||
+            service?.isAnyEngineRunning() == true ||
+            AutomationForegroundService.isPersistedRunning(context)
+        ) {
             onMoveToBack()
         } else if (selectedTab != 0) {
             selectedTab = 0
@@ -996,7 +1031,12 @@ private fun MainAuthenticatedShell(
                         onStartRequested = { hours ->
                             if (subState.isPlanActive) onStartAutomation(hours)
                         },
-                        onStopRequested = { onStopAutomation("Stopped by user") },
+                        onStopRequested = {
+                            onStopAutomation(
+                                "Stopped by user",
+                                AutomationForegroundService.StopReason.USER_MANUAL_STOP
+                            )
+                        },
                         onGoToAutomation = {
                             if (subState.isPlanActive) selectedTab = 1
                         },
@@ -1007,7 +1047,12 @@ private fun MainAuthenticatedShell(
                         subViewModel = subViewModel,
                         statsRepo = statsRepo,
                         onStartRequested = onStartAutomation,
-                        onStopRequested = { onStopAutomation("Stopped by user") },
+                        onStopRequested = {
+                            onStopAutomation(
+                                "Stopped by user",
+                                AutomationForegroundService.StopReason.USER_MANUAL_STOP
+                            )
+                        },
                         onRequirePlan = { selectedTab = 0 },
                         onboardingRegistry = onboardingRegistry
                     )

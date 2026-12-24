@@ -35,10 +35,7 @@ import androidx.core.content.ContextCompat
 import com.example.MainActivity
 import com.example.R
 import com.example.alarm.CaptchaAlarmManager
-import com.example.automation.AutomationPreferences
 import com.example.automation.PrSocialEngine
-import com.example.automation.PrSocialTikTokEngine
-import com.example.automation.RunMode
 import com.example.automation.WebViewManager
 import com.example.config.FirebaseBootstrap
 import com.example.proxy.ProxyManager
@@ -87,8 +84,6 @@ class AutomationForegroundService : Service() {
         private set
     lateinit var engine: PrSocialEngine
         private set
-    lateinit var tiktokEngine: PrSocialTikTokEngine
-        private set
 
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiHighPerfLock: WifiManager.WifiLock? = null
@@ -105,7 +100,8 @@ class AutomationForegroundService : Service() {
     private var silentAudioTrack: AudioTrack? = null
     private var audioKeepAliveJob: Job? = null
     private var screenStateReceiver: BroadcastReceiver? = null
-    private val runPrefs by lazy { getSharedPreferences("pr_social_service_run", Context.MODE_PRIVATE) }
+    private val runPrefs by lazy { getSharedPreferences(PREFS_RUN, Context.MODE_PRIVATE) }
+    private val diagPrefs by lazy { getSharedPreferences("pr_social_engine_diag", Context.MODE_PRIVATE) }
     @Volatile
     private var isAppInForeground = true
 
@@ -132,6 +128,13 @@ class AutomationForegroundService : Service() {
     private val _overlayActive = MutableStateFlow(false)
     val overlayActive: StateFlow<Boolean> = _overlayActive.asStateFlow()
 
+    enum class StopReason {
+        USER_MANUAL_STOP,
+        HOUR_TIMER_EXPIRED,
+        SUBSCRIPTION_EXPIRED_VERIFIED,
+        ACCOUNT_BANNED_OR_SESSION_REPLACED_VERIFIED
+    }
+
     companion object {
         const val CHANNEL_ID = "pr_social_pro_24_7"
         const val NOTIFICATION_ID = 7021
@@ -139,10 +142,25 @@ class AutomationForegroundService : Service() {
         const val ACTION_STOP = "com.tasin.prsocialpro.STOP"
         const val EXTRA_HOURS = "extra_hours"
         const val EXTRA_STOP_REASON = "extra_stop_reason"
+        const val EXTRA_STOP_TYPE = "extra_stop_type"
+
+        const val PREFS_RUN = "pr_social_service_run"
+        const val KEY_SHOULD_BE_RUNNING = "should_be_running"
+        const val KEY_IS_NON_STOP = "is_non_stop"
+        const val KEY_HOUR_END_TIME_MS = "hour_end_time_ms"
 
         @Volatile
         var isServiceRunning: Boolean = false
             private set
+
+        fun isPersistedRunning(context: Context): Boolean {
+            return try {
+                val prefs = context.getSharedPreferences(PREFS_RUN, Context.MODE_PRIVATE)
+                prefs.getBoolean(KEY_SHOULD_BE_RUNNING, prefs.getBoolean("is_active", false))
+            } catch (_: Exception) {
+                false
+            }
+        }
     }
 
     override fun onCreate() {
@@ -153,8 +171,13 @@ class AutomationForegroundService : Service() {
         webViewManager = WebViewManager(this)
         proxyManager = ProxyManager(this)
         alarmManager = CaptchaAlarmManager(this)
-        engine = PrSocialEngine(this, webViewManager, alarmManager, serviceScope)
-        tiktokEngine = PrSocialTikTokEngine(this, webViewManager, alarmManager, serviceScope)
+        engine = PrSocialEngine(
+            context = this,
+            webViewManager = webViewManager,
+            alarmManager = alarmManager,
+            scope = serviceScope,
+            shouldKeepRunningExternal = { isPersistedRunning(this) }
+        )
 
         val firebaseAuth = safeFirebaseAuth()
         firebaseAuth?.addAuthStateListener(authStateListener)
@@ -178,14 +201,6 @@ class AutomationForegroundService : Service() {
                 }
             }
         }
-        serviceScope.launch(Dispatchers.Main) {
-            webViewManager.ttViewerVersion.collectLatest {
-                val viewport = overlayViewport
-                if (overlayRoot != null && viewport != null) {
-                    webViewManager.attachToOverlayViewport(viewport, overlayScreenW, overlayScreenH)
-                }
-            }
-        }
 
         serviceScope.launch {
             proxyManager.refreshNordCountries()
@@ -200,7 +215,10 @@ class AutomationForegroundService : Service() {
         when (intent?.action) {
             ACTION_STOP -> {
                 val reason = intent.getStringExtra(EXTRA_STOP_REASON) ?: "Stopped via notification Stop button"
-                stopAutomationAndService(reason)
+                val stopTypeRaw = intent.getStringExtra(EXTRA_STOP_TYPE)
+                val stopReason = StopReason.entries.firstOrNull { it.name == stopTypeRaw }
+                    ?: StopReason.USER_MANUAL_STOP
+                stopAutomationAndService(reason, stopReason)
                 return START_NOT_STICKY
             }
             ACTION_START -> {
@@ -213,14 +231,25 @@ class AutomationForegroundService : Service() {
                 launchRunPipeline(isNonStop = hours <= 0, endAtMs = endAtMs)
             }
             else -> {
-                val wasActive = runPrefs.getBoolean("is_active", false)
-                val wasNonStop = runPrefs.getBoolean("is_non_stop", false)
-                val savedEndAtMs = runPrefs.getLong("end_at_ms", 0L)
-                val remaining = savedEndAtMs - System.currentTimeMillis()
-                if (wasActive && (wasNonStop || remaining > 5_000L)) {
-                    launchRunPipeline(isNonStop = wasNonStop, endAtMs = savedEndAtMs)
-                } else if (wasActive) {
-                    stopAutomationAndService("Saved run timer expired while service restarted")
+                val shouldBeRunning = runPrefs.getBoolean(
+                    KEY_SHOULD_BE_RUNNING,
+                    runPrefs.getBoolean("is_active", false)
+                )
+                val isNonStop = runPrefs.getBoolean(KEY_IS_NON_STOP, false)
+                val savedEndAtMs = runPrefs.getLong(
+                    KEY_HOUR_END_TIME_MS,
+                    runPrefs.getLong("end_at_ms", 0L)
+                )
+                val timerNotExpired = isNonStop || savedEndAtMs == 0L || savedEndAtMs > System.currentTimeMillis()
+                if (shouldBeRunning && timerNotExpired) {
+                    StatsRepository.getInstance(this)
+                        .appendLog("Service restarted by system — resuming 24/7 Instagram automation")
+                    launchRunPipeline(isNonStop = isNonStop, endAtMs = savedEndAtMs)
+                } else if (shouldBeRunning) {
+                    stopAutomationAndService(
+                        reason = "Selected run timer expired while service restarted",
+                        stopReason = StopReason.HOUR_TIMER_EXPIRED
+                    )
                     return START_NOT_STICKY
                 } else {
                     promoteToForeground("PR Social Pro 24/7 Host Ready")
@@ -239,32 +268,26 @@ class AutomationForegroundService : Service() {
             startSubscriptionMonitor(activeUid)
         }
         serviceScope.launch {
-            val proxyOk = proxyManager.applyProxy()
-            if (!proxyOk && proxyManager.state.value.isFailSafeBlocked) {
-                StatsRepository.getInstance(this@AutomationForegroundService)
-                    .appendLog("Proxy Fail-Safe blocked start: fix proxy in Settings", isError = true)
-                launch(Dispatchers.Main) {
-                    stopAutomationAndService("Proxy Fail-Safe blocked start: fix proxy in Settings")
+            var proxyReady = false
+            while (isActive && isPersistedRunning(this@AutomationForegroundService)) {
+                val proxyOk = proxyManager.applyProxy()
+                if (proxyOk || !proxyManager.state.value.isFailSafeBlocked) {
+                    proxyReady = true
+                    break
                 }
+                val msg = "Proxy Fail-Safe active — retrying in 10s (automation kept ON)"
+                StatsRepository.getInstance(this@AutomationForegroundService)
+                    .appendLog(msg, isError = true)
+                updateNotification(msg)
+                delay(10_000L)
+            }
+            if (!proxyReady || !isPersistedRunning(this@AutomationForegroundService)) {
                 return@launch
             }
             startHourCountdownUntil(isNonStop = isNonStop, endAtMs = endAtMs)
-            val runMode = AutomationPreferences.getInstance(this@AutomationForegroundService).settings.value.runMode
             launch(Dispatchers.Main) {
-                when (runMode) {
-                    RunMode.INSTAGRAM_ONLY -> {
-                        engine.start()
-                    }
-                    RunMode.TIKTOK_ONLY -> {
-                        webViewManager.activeLiveWebTab.value = 4
-                        tiktokEngine.start()
-                    }
-                    RunMode.BOTH_PARALLEL -> {
-                        // Launch IG and TikTok simultaneously in two independent coroutines
-                        engine.start()
-                        tiktokEngine.start()
-                    }
-                }
+                if (!isPersistedRunning(this@AutomationForegroundService)) return@launch
+                engine.start()
                 if (!isAppInForeground || !isScreenInteractive()) {
                     attachFullViewport1PxOverlayHost()
                 }
@@ -272,8 +295,7 @@ class AutomationForegroundService : Service() {
         }
     }
 
-    fun isAnyEngineRunning(): Boolean =
-        engine.isRunning() || tiktokEngine.isRunning()
+    fun isAnyEngineRunning(): Boolean = engine.isRunning()
 
     fun setAppForegroundState(inForeground: Boolean) {
         if (Looper.myLooper() != Looper.getMainLooper()) {
@@ -284,19 +306,33 @@ class AutomationForegroundService : Service() {
         val screenOn = isScreenInteractive()
         if (inForeground && screenOn) {
             removeOverlayHost()
-        } else if (isAnyEngineRunning() || isServiceRunning) {
+        } else if (isAnyEngineRunning() || isServiceRunning || isPersistedRunning(this)) {
             acquireWakeLocks()
             startSilentMediaKeepAlive()
             attachFullViewport1PxOverlayHost()
         }
     }
 
-    fun stopAutomationAndService(reason: String) {
+    fun stopAutomationAndService(reason: String, stopReason: StopReason? = null) {
+        val resolvedReason = stopReason ?: inferAllowedStopReason(reason)
+        if (resolvedReason == null) {
+            val ignoredMsg = "Ignored unauthorized auto-stop request: $reason"
+            StatsRepository.getInstance(this).appendLog(ignoredMsg, isError = true)
+            return
+        }
+
+        val cleanReason = reason.trim().ifBlank { resolvedReason.name }
+        val timeLabel = SimpleDateFormat("HH:mm:ss", Locale.US).format(java.util.Date())
+        diagPrefs.edit()
+            .putString("last_stop_reason", "[${resolvedReason.name}] $cleanReason")
+            .putString("last_stop_time_label", timeLabel)
+            .putLong("last_stop_timestamp_ms", System.currentTimeMillis())
+            .commit()
+
         clearActiveRunState()
         countdownJob?.cancel()
         stopSilentMediaKeepAlive()
-        engine.stopEngine(reason)
-        tiktokEngine.stopEngine(reason)
+        engine.stopEngine(cleanReason)
         removeOverlayHost()
         releaseWakeLocks()
         isServiceRunning = false
@@ -304,28 +340,36 @@ class AutomationForegroundService : Service() {
         stopSelf()
     }
 
+    private fun inferAllowedStopReason(reason: String): StopReason? {
+        val lower = reason.lowercase(Locale.US)
+        return when {
+            lower.contains("user") || lower.contains("notification stop") || lower.contains("signed out") ->
+                StopReason.USER_MANUAL_STOP
+            lower.contains("timer completed") || lower.contains("timer expired") ->
+                StopReason.HOUR_TIMER_EXPIRED
+            lower.contains("subscription expired") ->
+                StopReason.SUBSCRIPTION_EXPIRED_VERIFIED
+            lower.contains("blocked by admin") || lower.contains("session logged out remotely") ||
+                lower.contains("device mismatch") || lower.contains("account suspended") ->
+                StopReason.ACCOUNT_BANNED_OR_SESSION_REPLACED_VERIFIED
+            else -> null
+        }
+    }
+
     private fun buildCombinedStatusLine(): String {
         val snap = StatsRepository.getInstance(this).stats.value
-        val counts = "IG: ${snap.todayIgTasks} • TT: ${snap.todayTiktokTasks}"
-        val igActive = engine.isRunning()
-        val ttActive = tiktokEngine.isRunning()
-        return when {
-            igActive && ttActive -> "$counts | ${engine.state.value.stepText}"
-            ttActive -> "$counts | ${tiktokEngine.state.value.stepText}"
-            else -> "$counts | ${engine.state.value.stepText}"
-        }
+        return "IG: ${snap.todayIgTasks} | ${engine.state.value.stepText}"
     }
 
     private fun startHourCountdownUntil(isNonStop: Boolean, endAtMs: Long) {
         countdownJob?.cancel()
         if (isNonStop) {
             engine.updateCountdownState(0L, isNonStop = true)
-            tiktokEngine.updateCountdownState(0L, isNonStop = true)
             updateNotification("Running 24/7 Non-Stop • ${buildCombinedStatusLine()}")
             countdownJob = serviceScope.launch {
-                while (true) {
+                while (isActive) {
                     delay(5_000L)
-                    if (!isServiceRunning) break
+                    if (!isPersistedRunning(this@AutomationForegroundService)) break
                     updateNotification("Running 24/7 Non-Stop • ${buildCombinedStatusLine()}")
                 }
             }
@@ -333,14 +377,17 @@ class AutomationForegroundService : Service() {
         }
 
         countdownJob = serviceScope.launch {
-            while (true) {
-                val left = (endAtMs - System.currentTimeMillis()).coerceAtLeast(0L)
+            while (isActive && isPersistedRunning(this@AutomationForegroundService)) {
+                val now = System.currentTimeMillis()
+                val left = (endAtMs - now).coerceAtLeast(0L)
                 engine.updateCountdownState(left, isNonStop = false)
-                tiktokEngine.updateCountdownState(left, isNonStop = false)
                 updateNotification("${formatDuration(left)} left • ${buildCombinedStatusLine()}")
-                if (left <= 0L) {
+                if (endAtMs > 0L && now >= endAtMs) {
                     launch(Dispatchers.Main) {
-                        stopAutomationAndService("Selected run timer completed")
+                        stopAutomationAndService(
+                            reason = "Selected run timer completed",
+                            stopReason = StopReason.HOUR_TIMER_EXPIRED
+                        )
                     }
                     break
                 }
@@ -351,18 +398,22 @@ class AutomationForegroundService : Service() {
 
     private fun saveActiveRunState(isActive: Boolean, isNonStop: Boolean, endAtMs: Long) {
         runPrefs.edit()
+            .putBoolean(KEY_SHOULD_BE_RUNNING, isActive)
             .putBoolean("is_active", isActive)
-            .putBoolean("is_non_stop", isNonStop)
+            .putBoolean(KEY_IS_NON_STOP, isNonStop)
+            .putLong(KEY_HOUR_END_TIME_MS, endAtMs)
             .putLong("end_at_ms", endAtMs)
-            .apply()
+            .commit()
     }
 
     private fun clearActiveRunState() {
         runPrefs.edit()
+            .putBoolean(KEY_SHOULD_BE_RUNNING, false)
             .putBoolean("is_active", false)
-            .putBoolean("is_non_stop", false)
+            .putBoolean(KEY_IS_NON_STOP, false)
+            .putLong(KEY_HOUR_END_TIME_MS, 0L)
             .putLong("end_at_ms", 0L)
-            .apply()
+            .commit()
     }
 
     private fun isScreenInteractive(): Boolean {
@@ -380,7 +431,7 @@ class AutomationForegroundService : Service() {
             override fun onReceive(context: Context?, intent: Intent?) {
                 when (intent?.action) {
                     Intent.ACTION_SCREEN_OFF -> {
-                        if (isAnyEngineRunning() || isServiceRunning) {
+                        if (isAnyEngineRunning() || isServiceRunning || isPersistedRunning(this@AutomationForegroundService)) {
                             acquireWakeLocks()
                             mainHandler.post {
                                 attachFullViewport1PxOverlayHost()
@@ -391,7 +442,7 @@ class AutomationForegroundService : Service() {
                     Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> {
                         if (isAppInForeground && isScreenInteractive()) {
                             mainHandler.post { removeOverlayHost() }
-                        } else if (isAnyEngineRunning() || isServiceRunning) {
+                        } else if (isAnyEngineRunning() || isServiceRunning || isPersistedRunning(this@AutomationForegroundService)) {
                             acquireWakeLocks()
                             mainHandler.post {
                                 attachFullViewport1PxOverlayHost()
@@ -474,15 +525,18 @@ class AutomationForegroundService : Service() {
 
             val isBlocked = (snap.getBoolean("isBlocked") == true) || (snap.getBoolean("banned") == true)
             if (isBlocked) {
-                if (!snap.metadata.isFromCache && (isAnyEngineRunning() || isServiceRunning)) {
+                if (!snap.metadata.isFromCache && (isAnyEngineRunning() || isServiceRunning || isPersistedRunning(this))) {
                     mainHandler.post {
                         StatsRepository.getInstance(this@AutomationForegroundService)
                             .appendLog("Account blocked by Admin — automation stopped", isError = true)
-                        stopAutomationAndService("Account blocked by Admin")
+                        stopAutomationAndService(
+                            reason = "Account blocked by Admin",
+                            stopReason = StopReason.ACCOUNT_BANNED_OR_SESSION_REPLACED_VERIFIED
+                        )
                     }
                     return@addSnapshotListener
                 }
-                if (isAnyEngineRunning() || isServiceRunning) {
+                if (isAnyEngineRunning() || isServiceRunning || isPersistedRunning(this)) {
                     serviceScope.launch { verifyWithServerBeforeStopping(uid, docRef) }
                 }
                 return@addSnapshotListener
@@ -495,13 +549,13 @@ class AutomationForegroundService : Service() {
             verifiedStatus = status
             verifiedExpiresAtMs = expMs
 
-            if (!isAnyEngineRunning() && !isServiceRunning) return@addSnapshotListener
+            if (!isAnyEngineRunning() && !isServiceRunning && !isPersistedRunning(this)) return@addSnapshotListener
 
-            val isAdminRevoked = status in setOf("none", "revoked", "free") && expMs <= 0L
             val currentServerNow = trueServerNowMs()
             val isServerExpired = currentServerNow > 0L && expMs > 0L && currentServerNow >= expMs
 
-            if (!isAdminRevoked && !isServerExpired) {
+            // Guard: ONLY trigger expiry check when trueServerNowMs > 0 and verified expiresAt is in the past
+            if (!isServerExpired) {
                 return@addSnapshotListener
             }
 
@@ -511,9 +565,9 @@ class AutomationForegroundService : Service() {
         }
 
         expiryCheckJob = serviceScope.launch {
-            while (true) {
+            while (isActive) {
                 delay(30_000L)
-                if (!isAnyEngineRunning()) continue
+                if (!isAnyEngineRunning() && !isPersistedRunning(this@AutomationForegroundService)) continue
                 if (!hasVerifiedServerTime) {
                     syncVerifiedServerOffset(uid)
                 }
@@ -542,11 +596,14 @@ class AutomationForegroundService : Service() {
 
             val isBlocked = (freshSnap.getBoolean("isBlocked") == true) || (freshSnap.getBoolean("banned") == true)
             if (isBlocked) {
-                if (isAnyEngineRunning() || isServiceRunning) {
+                if (isAnyEngineRunning() || isServiceRunning || isPersistedRunning(this)) {
                     mainHandler.post {
                         StatsRepository.getInstance(this@AutomationForegroundService)
                             .appendLog("Account blocked by Admin — automation stopped", isError = true)
-                        stopAutomationAndService("Account blocked by Admin")
+                        stopAutomationAndService(
+                            reason = "Account blocked by Admin",
+                            stopReason = StopReason.ACCOUNT_BANNED_OR_SESSION_REPLACED_VERIFIED
+                        )
                     }
                 }
                 return
@@ -560,19 +617,17 @@ class AutomationForegroundService : Service() {
             verifiedStatus = status
             verifiedExpiresAtMs = expMs
 
-            val isAdminRevoked = status in setOf("none", "revoked", "free") && expMs <= 0L
             val isServerExpired = serverNow > 0L && expMs > 0L && serverNow >= expMs
 
-            if ((isAdminRevoked || isServerExpired) && (isAnyEngineRunning() || isServiceRunning)) {
-                val reason = if (isAdminRevoked) {
-                    "Plan revoked by Admin"
-                } else {
-                    "Subscription expired (server verified)"
-                }
+            if (isServerExpired && (isAnyEngineRunning() || isServiceRunning || isPersistedRunning(this))) {
+                val reason = "Subscription expired (server verified)"
                 mainHandler.post {
                     StatsRepository.getInstance(this@AutomationForegroundService)
                         .appendLog("$reason — automation stopped", isError = true)
-                    stopAutomationAndService(reason)
+                    stopAutomationAndService(
+                        reason = reason,
+                        stopReason = StopReason.SUBSCRIPTION_EXPIRED_VERIFIED
+                    )
                 }
             }
         } catch (e: CancellationException) {
@@ -628,7 +683,7 @@ class AutomationForegroundService : Service() {
         timerKeepAliveJob = serviceScope.launch(Dispatchers.Main) {
             while (true) {
                 try {
-                    if (isAnyEngineRunning() || isServiceRunning) {
+                    if (isAnyEngineRunning() || isServiceRunning || isPersistedRunning(this@AutomationForegroundService)) {
                         acquireWakeLocks()
                         startSilentMediaKeepAlive()
                         if (!isAppInForeground || !isScreenInteractive()) {
@@ -684,48 +739,28 @@ class AutomationForegroundService : Service() {
         }
 
         if (silentAudioTrack == null) {
-            try {
-                val sampleRate = 8000
-                val minBytes = AudioTrack.getMinBufferSize(
-                    sampleRate,
-                    AudioFormat.CHANNEL_OUT_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT
-                ).coerceAtLeast(3200)
-                val attrs = AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                    .build()
-                val format = AudioFormat.Builder()
-                    .setSampleRate(sampleRate)
-                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                    .build()
-                val track = AudioTrack.Builder()
-                    .setAudioAttributes(attrs)
-                    .setAudioFormat(format)
-                    .setBufferSizeInBytes(minBytes * 2)
-                    .setTransferMode(AudioTrack.MODE_STREAM)
-                    .build()
-                track.setVolume(0.0005f)
-                track.play()
-                silentAudioTrack = track
-            } catch (_: Throwable) {
-            }
+            silentAudioTrack = createSilentAudioTrack()
         }
 
         if (audioKeepAliveJob?.isActive != true) {
             audioKeepAliveJob = serviceScope.launch(Dispatchers.IO) {
                 val silentChunk = ByteArray(1600) // ~100ms of 8kHz 16-bit mono PCM silence
                 var tickCount = 0
-                while (isActive && (isServiceRunning || isAnyEngineRunning())) {
+                while (isActive && (isServiceRunning || isAnyEngineRunning() || isPersistedRunning(this@AutomationForegroundService))) {
                     try {
-                        val tr = silentAudioTrack
+                        var tr = silentAudioTrack
+                        if (tr == null) {
+                            tr = createSilentAudioTrack()
+                            silentAudioTrack = tr
+                        }
                         if (tr != null) {
                             if (tr.playState != AudioTrack.PLAYSTATE_PLAYING) {
                                 tr.play()
                             }
                             val written = tr.write(silentChunk, 0, silentChunk.size, AudioTrack.WRITE_BLOCKING)
                             if (written < 0) {
+                                releaseSilentAudioTrack(tr)
+                                silentAudioTrack = createSilentAudioTrack()
                                 delay(250L)
                             }
                         } else {
@@ -744,10 +779,56 @@ class AutomationForegroundService : Service() {
                     } catch (ce: CancellationException) {
                         throw ce
                     } catch (_: Throwable) {
+                        releaseSilentAudioTrack(silentAudioTrack)
+                        silentAudioTrack = createSilentAudioTrack()
                         delay(500L)
                     }
                 }
             }
+        }
+    }
+
+    private fun createSilentAudioTrack(): AudioTrack? {
+        return try {
+            val sampleRate = 8000
+            val minBytes = AudioTrack.getMinBufferSize(
+                sampleRate,
+                AudioFormat.CHANNEL_OUT_MONO,
+                AudioFormat.ENCODING_PCM_16BIT
+            ).coerceAtLeast(3200)
+            val attrs = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                .build()
+            val format = AudioFormat.Builder()
+                .setSampleRate(sampleRate)
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                .build()
+            AudioTrack.Builder()
+                .setAudioAttributes(attrs)
+                .setAudioFormat(format)
+                .setBufferSizeInBytes(minBytes * 2)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .build()
+                .also {
+                    it.setVolume(0.001f)
+                    it.play()
+                }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun releaseSilentAudioTrack(track: AudioTrack?) {
+        if (track == null) return
+        try {
+            if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                track.pause()
+            }
+            track.stop()
+            track.release()
+        } catch (_: Exception) {
         }
     }
 
@@ -950,15 +1031,24 @@ class AutomationForegroundService : Service() {
         _overlayActive.value = false
     }
 
-    private fun promoteToForeground(content: String) {
+    private fun promoteToForeground(content: String, mediaPlaybackOnly: Boolean = false) {
         try {
             val notification = buildNotification(content)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                startForeground(
-                    NOTIFICATION_ID,
-                    notification,
+                val fgsType = if (mediaPlaybackOnly) {
                     ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
-                )
+                } else {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                }
+                try {
+                    startForeground(NOTIFICATION_ID, notification, fgsType)
+                } catch (_: Exception) {
+                    startForeground(
+                        NOTIFICATION_ID,
+                        notification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                    )
+                }
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
@@ -971,7 +1061,9 @@ class AutomationForegroundService : Service() {
         try {
             promoteToForeground(content)
         } catch (_: Exception) {
-            isServiceRunning = false
+            if (!isPersistedRunning(this)) {
+                isServiceRunning = false
+            }
         }
     }
 
@@ -997,6 +1089,7 @@ class AutomationForegroundService : Service() {
         val stopIntent = Intent(this, AutomationForegroundService::class.java).apply {
             action = ACTION_STOP
             putExtra(EXTRA_STOP_REASON, "Stopped via notification Stop button")
+            putExtra(EXTRA_STOP_TYPE, StopReason.USER_MANUAL_STOP.name)
         }
         val stopPi = PendingIntent.getService(
             this,
@@ -1039,15 +1132,11 @@ class AutomationForegroundService : Service() {
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         // NEVER stop active timer or service on task removal; keep 1px overlay host alive
-        if (isServiceRunning || isAnyEngineRunning()) {
+        if (isServiceRunning || isAnyEngineRunning() || isPersistedRunning(this)) {
             setAppForegroundState(false)
             val status = engine.state.value
-            val isNonStop = status.isNonStop || tiktokEngine.state.value.isNonStop
-            val remaining = if (status.remainingTimerMs > 0L) {
-                status.remainingTimerMs
-            } else {
-                tiktokEngine.state.value.remainingTimerMs
-            }
+            val isNonStop = status.isNonStop || runPrefs.getBoolean(KEY_IS_NON_STOP, false)
+            val remaining = status.remainingTimerMs
             val line = buildCombinedStatusLine()
             val label = if (isNonStop) "Running 24/7 Non-Stop • $line"
             else "${formatDuration(remaining)} left • $line"
@@ -1057,25 +1146,14 @@ class AutomationForegroundService : Service() {
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
-            fgsType == ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC &&
-            (isServiceRunning || isAnyEngineRunning())
-        ) {
-            try {
-                promoteToForeground("PR Social Pro 24/7 Active")
-                StatsRepository.getInstance(this)
-                    .appendLog("Switched foreground mode to mediaPlayback for unlimited 24/7 run")
-                return
-            } catch (_: Exception) {
-            }
-        }
-        try {
+        if (isPersistedRunning(this) || isServiceRunning || isAnyEngineRunning()) {
+            // Re-promote to mediaPlayback only to bypass Android 15 6h dataSync limit — NEVER stop automation
+            promoteToForeground("PR Social Pro 24/7 Active", mediaPlaybackOnly = true)
             StatsRepository.getInstance(this)
-                .appendLog("Android foreground time limit reached (type=$fgsType) — stopping cleanly", isError = true)
-            stopAutomationAndService("Android foreground service timeout (fgsType=$fgsType)")
-        } catch (_: Exception) {
-            stopSelf()
+                .appendLog("Android timeout (fgsType=$fgsType) — re-promoted to mediaPlayback, keeping automation ON")
+            return
         }
+        super.onTimeout(startId, fgsType)
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {

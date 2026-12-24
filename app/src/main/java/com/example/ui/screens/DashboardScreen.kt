@@ -100,8 +100,6 @@ import coil.compose.AsyncImage
 import com.example.automation.AutomationPreferences
 import com.example.automation.AutomationUiState
 import com.example.automation.EngineStatus
-import com.example.automation.RunMode
-import com.example.automation.TikTokUiState
 import com.example.config.AppConfig
 import com.example.service.AutomationForegroundService
 import com.example.stats.StatsRepository
@@ -167,25 +165,15 @@ fun DashboardScreen(
     val humanTouchSettings by automationPrefs.settings.collectAsStateWithLifecycle()
 
     val fallbackEngineFlow = remember { MutableStateFlow(AutomationUiState()) }
-    val fallbackTiktokFlow = remember { MutableStateFlow(TikTokUiState()) }
     val fallbackAlarmFlow = remember { MutableStateFlow(false) }
     val engineState by (service?.engine?.state ?: fallbackEngineFlow).collectAsStateWithLifecycle()
-    val tiktokState by (service?.tiktokEngine?.state ?: fallbackTiktokFlow).collectAsStateWithLifecycle()
     val isAlarmRinging by (service?.alarmManager?.isRinging ?: fallbackAlarmFlow).collectAsStateWithLifecycle()
-    val isIgActive = engineState.status != EngineStatus.IDLE
-    val isTtActive = tiktokState.status != EngineStatus.IDLE
-    val isEngineActive = isIgActive || isTtActive
-    val combinedStatus = when {
-        engineState.status == EngineStatus.PAUSED_CAPTCHA || tiktokState.status == EngineStatus.PAUSED_CAPTCHA -> EngineStatus.PAUSED_CAPTCHA
-        engineState.status == EngineStatus.PAUSED_LOGIN || tiktokState.status == EngineStatus.PAUSED_LOGIN -> EngineStatus.PAUSED_LOGIN
-        engineState.status == EngineStatus.RUNNING || tiktokState.status == EngineStatus.RUNNING -> EngineStatus.RUNNING
-        else -> EngineStatus.IDLE
-    }
-    val combinedStepText = when {
-        !isEngineActive -> "Ready • ${humanTouchSettings.runMode.label}"
-        isIgActive && isTtActive -> "${engineState.stepText}\n${tiktokState.stepText}"
-        isTtActive -> tiktokState.stepText
-        else -> engineState.stepText
+    val isEngineActive = engineState.status != EngineStatus.IDLE
+    val combinedStatus = engineState.status
+    val combinedStepText = if (!isEngineActive) {
+        "Ready • Instagram Follow Automation"
+    } else {
+        engineState.stepText
     }
 
     val proxySummary = remember(state.syncDiagnostic) {
@@ -532,10 +520,10 @@ fun DashboardScreen(
                                     modifier = Modifier.weight(1f)
                                 )
                                 BentoStatTile(
-                                    label = "IG / TT",
-                                    value = "${stats.todayIgTasks} • ${stats.todayTiktokTasks}",
+                                    label = "Today IG",
+                                    value = "${stats.todayIgTasks}",
                                     valueColor = SunsetGold,
-                                    subtitle = "IG #${stats.todayIgTasks} • TT #${stats.todayTiktokTasks}",
+                                    subtitle = "Instagram Follows",
                                     tabularValue = true,
                                     animateValue = true,
                                     leadingBadge = {
@@ -591,10 +579,8 @@ fun DashboardScreen(
                                     modifier = Modifier.weight(1f)
                                 )
                                 val heroTimerValue = when {
-                                    isEngineActive && (engineState.isNonStop || tiktokState.isNonStop) -> "24/7 ∞"
-                                    isEngineActive -> formatRemainingMs(
-                                        if (engineState.remainingTimerMs > 0L) engineState.remainingTimerMs else tiktokState.remainingTimerMs
-                                    )
+                                    isEngineActive && engineState.isNonStop -> "24/7 ∞"
+                                    isEngineActive -> formatRemainingMs(engineState.remainingTimerMs)
                                     state.isPlanActive -> formatRemainingMs(state.remainingTimeMs)
                                     else -> "Inactive"
                                 }
@@ -674,10 +660,8 @@ fun DashboardScreen(
                             Spacer(Modifier.width(8.dp))
                             val timerLabel = when {
                                 !isEngineActive -> if (stats.selectedHours < 0) "Non-Stop ∞" else "${stats.selectedHours}H Timer"
-                                engineState.isNonStop || tiktokState.isNonStop -> "24/7 ∞"
-                                else -> formatRemainingMs(
-                                    if (engineState.remainingTimerMs > 0L) engineState.remainingTimerMs else tiktokState.remainingTimerMs
-                                )
+                                engineState.isNonStop -> "24/7 ∞"
+                                else -> formatRemainingMs(engineState.remainingTimerMs)
                             }
                             Text(
                                 text = timerLabel,
@@ -735,62 +719,6 @@ fun DashboardScreen(
                                     .fillMaxWidth()
                                     .onboardingAnchor(onboardingRegistry, OnboardingAnchorKeys.MODE_HOUR_SECTION)
                             ) {
-                            Text(
-                                text = "AUTOMATION MODE",
-                                style = MaterialTheme.typography.labelSmall.copy(color = TextMuted)
-                            )
-                            Spacer(Modifier.height(6.dp))
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .horizontalScroll(rememberScrollState()),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                RunMode.entries.forEach { mode ->
-                                    val selected = humanTouchSettings.runMode == mode
-                                    val modeShape = RoundedCornerShape(12.dp)
-                                    val modeBorderColor by animateColorAsState(
-                                        targetValue = if (selected) ButtonBlueLight else ChipSlateBorder,
-                                        animationSpec = tween(200),
-                                        label = "mode_border_${mode.id}"
-                                    )
-                                    val modeTextColor by animateColorAsState(
-                                        targetValue = if (selected) ButtonBlueGlow else TextMuted,
-                                        animationSpec = tween(200),
-                                        label = "mode_text_${mode.id}"
-                                    )
-                                    val modeTag = when (mode) {
-                                        RunMode.INSTAGRAM_ONLY -> "mode_option_instagram"
-                                        RunMode.TIKTOK_ONLY -> "mode_option_tiktok"
-                                        RunMode.BOTH_PARALLEL -> "mode_option_both"
-                                    }
-                                    Box(
-                                        modifier = Modifier
-                                            .testTag(modeTag)
-                                            .heightIn(min = 48.dp)
-                                            .clip(modeShape)
-                                            .background(Color.Transparent, modeShape)
-                                            .border(
-                                                width = if (selected) 2.dp else 1.dp,
-                                                color = modeBorderColor,
-                                                shape = modeShape
-                                            )
-                                            .clickable { automationPrefs.setRunMode(mode) }
-                                            .padding(horizontal = 14.dp, vertical = 10.dp),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Text(
-                                            text = mode.label,
-                                            style = MaterialTheme.typography.labelLarge.copy(
-                                                color = modeTextColor,
-                                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
-                                            ),
-                                            maxLines = 1
-                                        )
-                                    }
-                                }
-                            }
-                            Spacer(Modifier.height(12.dp))
                             Text(
                                 text = "RUN DURATION",
                                 style = MaterialTheme.typography.labelSmall.copy(color = TextMuted)
@@ -877,7 +805,6 @@ fun DashboardScreen(
                                         icon = Icons.Filled.NotificationsOff,
                                         onClick = {
                                             service?.engine?.resumeAfterUserAction()
-                                            service?.tiktokEngine?.resumeAfterUserAction()
                                         },
                                         modifier = Modifier.weight(1f),
                                         testTag = "resume_automation_button"
@@ -1328,7 +1255,6 @@ fun DashboardScreen(
                     text = "Stop Alarm & Resume",
                     onClick = {
                         service?.engine?.resumeAfterUserAction()
-                        service?.tiktokEngine?.resumeAfterUserAction()
                     }
                 )
             }

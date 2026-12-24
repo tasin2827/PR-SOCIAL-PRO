@@ -203,20 +203,20 @@ val ONBOARDING_STEPS: List<OnboardingStepSpec> = listOf(
         primaryAnchor = OnboardingAnchorKeys.LIVE_LOGIN_BUTTONS,
         fallbackAnchor = OnboardingAnchorKeys.NAV_AUTOMATION,
         preferredTab = 1,
-        titleBn = "IG ও TT লগইন",
-        bodyBn = "উপরের IG Login ও TT Login বাটনে ট্যাপ করে Instagram এবং TikTok অ্যাকাউন্টে লগইন করে রাখুন।",
-        titleEn = "IG & TT Login",
-        bodyEn = "Tap IG Login and TT Login to keep both your Instagram and TikTok accounts signed in."
+        titleBn = "Instagram লগইন",
+        bodyBn = "উপরের IG Login বাটনে ট্যাপ করে আপনার Instagram অ্যাকাউন্টে লগইন করে রাখুন।",
+        titleEn = "Instagram Login",
+        bodyEn = "Tap IG Login to keep your Instagram account signed in inside the live browser."
     ),
     OnboardingStepSpec(
         id = 5,
         primaryAnchor = OnboardingAnchorKeys.MODE_HOUR_SECTION,
         fallbackAnchor = OnboardingAnchorKeys.NAV_DASHBOARD,
         preferredTab = 0,
-        titleBn = "মোড ও সময় বেছে নিন",
-        bodyBn = "Instagram Only, TikTok Only বা Both (IG + TT Parallel) মোড এবং কত ঘণ্টা চলবে তা সিলেক্ট করুন।",
-        titleEn = "Select Mode & Timer",
-        bodyEn = "Choose Instagram Only, TikTok Only, or Both (Parallel) and pick how many hours to run."
+        titleBn = "সময় বেছে নিন",
+        bodyBn = "ড্যাশবোর্ড থেকে কত ঘণ্টা অটোমেশন চলবে (১–২৪ ঘণ্টা বা Non-Stop) তা সিলেক্ট করুন।",
+        titleEn = "Select Run Timer",
+        bodyEn = "Pick how many hours to run (1–24H or Non-Stop ∞) right on the Dashboard."
     ),
     OnboardingStepSpec(
         id = 6,

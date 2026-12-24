@@ -41,7 +41,6 @@ data class LogEntry(
 data class StatsSnapshot(
     val todayTasks: Int = 0,
     val todayIgTasks: Int = 0,
-    val todayTiktokTasks: Int = 0,
     val todayTwitterTasks: Int = 0,
     val todaySurfTasks: Int = 0,
     val todayEarningsUsd: Double = 0.0,
@@ -67,7 +66,6 @@ class StatsRepository private constructor(private val context: Context) {
         val TODAY_DATE = stringPreferencesKey("today_date")
         val TODAY_TASKS = intPreferencesKey("today_tasks")
         val TODAY_IG_TASKS = intPreferencesKey("today_ig_tasks")
-        val TODAY_TIKTOK_TASKS = intPreferencesKey("today_tiktok_tasks")
         val TODAY_TWITTER_TASKS = intPreferencesKey("today_twitter_tasks")
         val TODAY_SURF_TASKS = intPreferencesKey("today_surf_tasks")
         val TODAY_EARNINGS = stringPreferencesKey("today_earnings")
@@ -92,7 +90,6 @@ class StatsRepository private constructor(private val context: Context) {
         val storedDay = prefs[Keys.TODAY_DATE] ?: currentDay
         var todayTasks = prefs[Keys.TODAY_TASKS] ?: 0
         var todayIgTasks = prefs[Keys.TODAY_IG_TASKS] ?: todayTasks
-        var todayTiktokTasks = prefs[Keys.TODAY_TIKTOK_TASKS] ?: 0
         var todayTwitterTasks = prefs[Keys.TODAY_TWITTER_TASKS] ?: 0
         var todaySurfTasks = prefs[Keys.TODAY_SURF_TASKS] ?: 0
         var todayEarnings = prefs[Keys.TODAY_EARNINGS]?.toDoubleOrNull() ?: 0.0
@@ -105,7 +102,6 @@ class StatsRepository private constructor(private val context: Context) {
             }
             todayTasks = 0
             todayIgTasks = 0
-            todayTiktokTasks = 0
             todayTwitterTasks = 0
             todaySurfTasks = 0
             todayEarnings = 0.0
@@ -113,7 +109,6 @@ class StatsRepository private constructor(private val context: Context) {
                 it[Keys.TODAY_DATE] = currentDay
                 it[Keys.TODAY_TASKS] = 0
                 it[Keys.TODAY_IG_TASKS] = 0
-                it[Keys.TODAY_TIKTOK_TASKS] = 0
                 it[Keys.TODAY_TWITTER_TASKS] = 0
                 it[Keys.TODAY_SURF_TASKS] = 0
                 it[Keys.TODAY_EARNINGS] = "0.0"
@@ -124,7 +119,6 @@ class StatsRepository private constructor(private val context: Context) {
         _stats.value = StatsSnapshot(
             todayTasks = todayTasks,
             todayIgTasks = todayIgTasks,
-            todayTiktokTasks = todayTiktokTasks,
             todayTwitterTasks = todayTwitterTasks,
             todaySurfTasks = todaySurfTasks,
             todayEarningsUsd = todayEarnings,
@@ -147,9 +141,7 @@ class StatsRepository private constructor(private val context: Context) {
         val newTodayTasks = current.todayTasks + 1
         val isTwitter = platform.equals("X", ignoreCase = true) || platform.equals("TWITTER", ignoreCase = true)
         val isSurf = platform.equals("SURF", ignoreCase = true) || platform.equals("SF", ignoreCase = true)
-        val isTikTok = platform.equals("TT", ignoreCase = true) || platform.equals("TIKTOK", ignoreCase = true)
-        val newIgTasks = if (isTwitter || isSurf || isTikTok) current.todayIgTasks else current.todayIgTasks + 1
-        val newTiktokTasks = if (isTikTok) current.todayTiktokTasks + 1 else current.todayTiktokTasks
+        val newIgTasks = if (isTwitter || isSurf) current.todayIgTasks else current.todayIgTasks + 1
         val newTwTasks = if (isTwitter) current.todayTwitterTasks + 1 else current.todayTwitterTasks
         val newSurfTasks = if (isSurf) current.todaySurfTasks + 1 else current.todaySurfTasks
         val newTodayEarnings = current.todayEarningsUsd + rewardUsd.coerceAtLeast(0.0)
@@ -164,7 +156,6 @@ class StatsRepository private constructor(private val context: Context) {
         _stats.value = current.copy(
             todayTasks = newTodayTasks,
             todayIgTasks = newIgTasks,
-            todayTiktokTasks = newTiktokTasks,
             todayTwitterTasks = newTwTasks,
             todaySurfTasks = newSurfTasks,
             todayEarningsUsd = newTodayEarnings,
@@ -178,7 +169,6 @@ class StatsRepository private constructor(private val context: Context) {
                 it[Keys.TODAY_DATE] = today
                 it[Keys.TODAY_TASKS] = newTodayTasks
                 it[Keys.TODAY_IG_TASKS] = newIgTasks
-                it[Keys.TODAY_TIKTOK_TASKS] = newTiktokTasks
                 it[Keys.TODAY_TWITTER_TASKS] = newTwTasks
                 it[Keys.TODAY_SURF_TASKS] = newSurfTasks
                 it[Keys.TODAY_EARNINGS] = newTodayEarnings.toString()

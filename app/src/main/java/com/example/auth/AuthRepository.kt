@@ -360,8 +360,9 @@ class AuthRepository(
             return
         }
 
+        val isFromServer = !snap.metadata.isFromCache
         val isBlocked = (snap.getBoolean("isBlocked") == true) || (snap.getBoolean("banned") == true)
-        if (isBlocked) {
+        if (isBlocked && isFromServer) {
             val reason = snap.getString("banReason")?.trim().orEmpty()
             clearLocalSessionToken(user.uid)
             auth?.signOut()
@@ -383,7 +384,7 @@ class AuthRepository(
             updatedAtMs > 0L && (System.currentTimeMillis() - updatedAtMs) <= ACTIVE_SESSION_TIMEOUT_MS
         }
 
-        if (remoteToken.isNotBlank() && remoteToken != localToken && isWithinActiveWindow) {
+        if (isFromServer && remoteToken.isNotBlank() && remoteToken != localToken && isWithinActiveWindow) {
             clearLocalSessionToken(user.uid)
             auth?.signOut()
             throw DeviceMismatchException(SESSION_CONFLICT_MESSAGE)
