@@ -12,6 +12,9 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.PixelFormat
 import android.media.AudioAttributes
 import android.media.AudioFormat
@@ -63,6 +66,9 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -126,6 +132,7 @@ abstract class BaseCloneWorkerService : Service() {
     private var countdownJob: Job? = null
     private var timerKeepAliveJob: Job? = null
     private var statusPublishJob: Job? = null
+    private var previewCaptureJob: Job? = null
     private var proxyWatchJob: Job? = null
     private var subscriptionListener: ListenerRegistration? = null
     private var expiryCheckJob: Job? = null
@@ -160,6 +167,47 @@ abstract class BaseCloneWorkerService : Service() {
                     WebView.setDataDirectorySuffix("pr_clone_$slotId")
                     suffixInitialized = true
                 }
+            }
+        }
+
+        fun previewFile(context: Context, slotId: Int): File =
+            File(context.applicationContext.filesDir, "clone_preview_${slotId}.jpg")
+
+        fun renderWebViewPreviewBytes(webView: WebView?, targetWidthPx: Int = 360, quality: Int = 45): ByteArray? {
+            if (webView == null) return null
+            var bmp: Bitmap? = null
+            return try {
+                val w = webView.width
+                val h = webView.height
+                if (w <= 0 || h <= 0) return null
+                val scale = targetWidthPx.toFloat() / w.toFloat()
+                val targetH = (h.toFloat() * scale).toInt().coerceIn(220, 720)
+                bmp = Bitmap.createBitmap(targetWidthPx, targetH, Bitmap.Config.RGB_565)
+                val canvas = Canvas(bmp)
+                canvas.drawColor(Color.WHITE)
+                canvas.scale(scale, scale)
+                webView.draw(canvas)
+                val baos = ByteArrayOutputStream()
+                bmp.compress(Bitmap.CompressFormat.JPEG, quality, baos)
+                baos.toByteArray()
+            } catch (_: Throwable) {
+                null
+            } finally {
+                runCatching { bmp?.recycle() }
+            }
+        }
+
+        fun writePreviewAtomic(context: Context, slotId: Int, bytes: ByteArray) {
+            try {
+                val dst = previewFile(context, slotId)
+                val tmp = File(dst.parentFile, "${dst.name}.tmp")
+                FileOutputStream(tmp).use { fos ->
+                    fos.write(bytes)
+                    fos.flush()
+                }
+                if (dst.exists()) dst.delete()
+                tmp.renameTo(dst)
+            } catch (_: Throwable) {
             }
         }
     }
@@ -214,6 +262,7 @@ abstract class BaseCloneWorkerService : Service() {
         registerScreenStateReceiver()
         startWebViewTimerKeepAlive()
         startStatusPublisher()
+        startPreviewPublisher()
         setupSubscriptionSecurityMonitor()
 
         serviceScope.launch(Dispatchers.Main) {
@@ -555,6 +604,47 @@ abstract class BaseCloneWorkerService : Service() {
                 publishLiveStatus()
                 delay(2_000L)
             }
+        }
+    }
+
+    private fun startPreviewPublisher() {
+        previewCaptureJob?.cancel()
+        previewCaptureJob = serviceScope.launch {
+            delay(1_200L)
+            while (isActive) {
+                val shouldCapture = isAppInForeground ||
+                    engine.isRunning() ||
+                    isCloneServiceRunning ||
+                    CloneProfileRepository.isPersistedRunning(this@BaseCloneWorkerService, slotId)
+                if (shouldCapture) {
+                    capturePreviewNow()
+                }
+                delay(2_000L)
+            }
+        }
+    }
+
+    fun capturePreviewNow() {
+        if (!::webViewManager.isInitialized) return
+        val captureTask = Runnable {
+            val activeTab = webViewManager.activeLiveWebTab.value
+            val viewer = webViewManager.viewerWebView
+            val viewerUrl = viewer.url.orEmpty()
+            val targetView = if (activeTab == 1 && viewerUrl.isNotBlank() && viewerUrl != "about:blank") {
+                viewer
+            } else {
+                webViewManager.mainWebView
+            }
+            val bytes = renderWebViewPreviewBytes(targetView, targetWidthPx = 360, quality = 45)
+                ?: return@Runnable
+            serviceScope.launch(Dispatchers.IO) {
+                writePreviewAtomic(this@BaseCloneWorkerService, slotId, bytes)
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            captureTask.run()
+        } else {
+            mainHandler.post(captureTask)
         }
     }
 
@@ -1079,6 +1169,7 @@ abstract class BaseCloneWorkerService : Service() {
         expiryCheckJob?.cancel()
         proxyWatchJob?.cancel()
         statusPublishJob?.cancel()
+        previewCaptureJob?.cancel()
         countdownJob?.cancel()
         timerKeepAliveJob?.cancel()
         stopSilentMediaKeepAlive()

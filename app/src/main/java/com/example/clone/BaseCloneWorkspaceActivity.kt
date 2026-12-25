@@ -4,11 +4,17 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
+import android.graphics.Color as AndroidColor
 import android.os.Bundle
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 import android.view.View
 import android.view.ViewGroup
+import android.webkit.CookieManager
+import android.webkit.WebSettings
+import android.webkit.WebView
 import android.widget.FrameLayout
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -54,6 +60,7 @@ import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -73,7 +80,9 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.automation.AutomationUiState
 import com.example.automation.EngineStatus
+import com.example.automation.WebViewManager
 import com.example.config.AppConfig
+import kotlinx.coroutines.delay
 import com.example.ui.components.HoldToStopButton
 import com.example.ui.components.PulsingStatusDot
 import com.example.ui.components.ShimmerGradientButton
@@ -150,6 +159,8 @@ abstract class BaseCloneWorkspaceActivity : ComponentActivity() {
     }
 
     override fun onStop() {
+        boundService?.capturePreviewNow()
+        runCatching { CookieManager.getInstance().flush() }
         super.onStop()
         boundService?.setAppForegroundState(false)
     }
@@ -199,13 +210,47 @@ private fun CloneWorkspaceScreen(
     var selectedHours by remember { mutableIntStateOf(4) }
     var isFullscreen by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
+    var mountedContainer by remember { mutableStateOf<FrameLayout?>(null) }
 
+    val mainThreadHandler = remember { Handler(Looper.getMainLooper()) }
     val isRunning = engineState.status != EngineStatus.IDLE
+
+    // Flush IG cookies & refresh preview thumbnail every 2s while workspace is visible
+    LaunchedEffect(service) {
+        if (service == null) return@LaunchedEffect
+        while (true) {
+            delay(2_000L)
+            runCatching { CookieManager.getInstance().flush() }
+            service.capturePreviewNow()
+        }
+    }
+
+    fun switchCloneTab(targetTab: Int) {
+        val svc = service ?: return
+        val wvm = svc.webViewManager
+        mainThreadHandler.post {
+            wvm.activeLiveWebTab.value = targetTab
+            if (targetTab == 1) {
+                ensureCleanInstagramViewerSettings(wvm.viewerWebView)
+            }
+            applyCloneTabPresentation(
+                container = mountedContainer,
+                wvm = wvm,
+                tab = targetTab,
+                loadInstagramIfNeeded = (targetTab == 1)
+            )
+            runCatching { CookieManager.getInstance().flush() }
+            svc.capturePreviewNow()
+        }
+    }
 
     BackHandler {
         if (isFullscreen) isFullscreen = false
         else if (showSettings) showSettings = false
-        else onBackKeepRunning()
+        else {
+            service?.capturePreviewNow()
+            onBackKeepRunning()
+        }
     }
 
     val isProxyDownActive = proxyState.proxyEnabled && proxyState.isProxyDown
@@ -394,29 +439,43 @@ private fun CloneWorkspaceScreen(
                     SlimTabChip(
                         label = "PR Social",
                         selected = activeTab == 0,
-                        onClick = { service?.webViewManager?.activeLiveWebTab?.value = 0 }
+                        onClick = { switchCloneTab(0) }
                     )
                     SlimTabChip(
                         label = "IG Login",
                         selected = activeTab == 1,
-                        onClick = {
-                            service?.webViewManager?.openLoginTab(AppConfig.INSTAGRAM_LOGIN_URL)
-                        }
+                        onClick = { switchCloneTab(1) }
                     )
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     IconButton(
                         onClick = {
-                            service?.webViewManager?.loadInMainTab(AppConfig.TASKS_URL)
-                            service?.webViewManager?.activeLiveWebTab?.value = 0
+                            val wvm = service?.webViewManager ?: return@IconButton
+                            mainThreadHandler.post {
+                                if (activeTab == 1) {
+                                    ensureCleanInstagramViewerSettings(wvm.viewerWebView)
+                                    wvm.viewerWebView.loadUrl(AppConfig.INSTAGRAM_LOGIN_URL)
+                                    applyCloneTabPresentation(mountedContainer, wvm, 1, loadInstagramIfNeeded = false)
+                                } else {
+                                    wvm.mainWebView.loadUrl(AppConfig.TARGET_URL)
+                                    applyCloneTabPresentation(mountedContainer, wvm, 0, loadInstagramIfNeeded = false)
+                                }
+                                runCatching { CookieManager.getInstance().flush() }
+                            }
                         }
                     ) {
                         Icon(Icons.Filled.Home, contentDescription = "Home", tint = TextSecondary, modifier = Modifier.size(18.dp))
                     }
                     IconButton(
                         onClick = {
-                            if (activeTab == 1) service?.webViewManager?.viewerWebView?.reload()
-                            else service?.webViewManager?.reloadMainTab()
+                            if (activeTab == 1) {
+                                service?.webViewManager?.viewerWebView?.let { viewer ->
+                                    ensureCleanInstagramViewerSettings(viewer)
+                                    viewer.reload()
+                                }
+                            } else {
+                                service?.webViewManager?.reloadMainTab()
+                            }
                         }
                     ) {
                         Icon(Icons.Filled.Refresh, contentDescription = "Refresh", tint = TextSecondary, modifier = Modifier.size(18.dp))
@@ -451,24 +510,26 @@ private fun CloneWorkspaceScreen(
                                 ViewGroup.LayoutParams.MATCH_PARENT,
                                 ViewGroup.LayoutParams.MATCH_PARENT
                             )
+                            mountedContainer = this
                         }
                     },
                     update = { container ->
+                        // Explicitly read activeTab & viewerVersion so Compose ALWAYS re-runs update on tab switch
+                        val currentTab = activeTab
+                        val currentViewerVer = viewerVersion
+                        mountedContainer = container
                         val wvm = service.webViewManager
-                        val all = wvm.allWebViews()
-                        all.forEach { wv ->
-                            if (wv.parent !== container) {
-                                runCatching { (wv.parent as? ViewGroup)?.removeView(wv) }
-                                container.addView(
-                                    wv,
-                                    FrameLayout.LayoutParams(
-                                        ViewGroup.LayoutParams.MATCH_PARENT,
-                                        ViewGroup.LayoutParams.MATCH_PARENT
-                                    )
-                                )
-                            }
+                        if (currentTab == 1) {
+                            ensureCleanInstagramViewerSettings(wvm.viewerWebView)
                         }
-                        wvm.syncActiveTabPresentation(container)
+                        applyCloneTabPresentation(
+                            container = container,
+                            wvm = wvm,
+                            tab = currentTab,
+                            loadInstagramIfNeeded = (currentTab == 1)
+                        )
+                        @Suppress("UNUSED_EXPRESSION")
+                        currentViewerVer
                     },
                     modifier = Modifier.fillMaxSize()
                 )
@@ -637,7 +698,105 @@ private fun CloneWorkspaceScreen(
     }
 
     DisposableEffect(Unit) {
-        onDispose { }
+        onDispose {
+            service?.capturePreviewNow()
+            runCatching { CookieManager.getInstance().flush() }
+        }
+    }
+}
+
+private fun ensureCleanInstagramViewerSettings(viewer: WebView) {
+    runCatching {
+        viewer.setBackgroundColor(AndroidColor.WHITE)
+        val settings = viewer.settings
+        settings.javaScriptEnabled = true
+        settings.domStorageEnabled = true
+        settings.databaseEnabled = true
+        settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+        val currentUa = settings.userAgentString.orEmpty()
+        val cleanedUa = currentUa
+            .replace("; wv", "")
+            .replace(Regex("""Version/\d+(\.\d+)*\s*"""), "")
+            .replace(Regex("""\s{2,}"""), " ")
+            .trim()
+        if (cleanedUa.isNotBlank() && cleanedUa != currentUa) {
+            settings.userAgentString = cleanedUa
+        }
+        CookieManager.getInstance().setAcceptThirdPartyCookies(viewer, true)
+    }
+}
+
+private fun applyCloneTabPresentation(
+    container: FrameLayout?,
+    wvm: WebViewManager,
+    tab: Int,
+    loadInstagramIfNeeded: Boolean
+) {
+    val main = wvm.mainWebView
+    val viewer = wvm.viewerWebView
+    if (container != null) {
+        listOf(main, viewer).forEach { wv ->
+            if (wv.parent !== container) {
+                runCatching { (wv.parent as? ViewGroup)?.removeView(wv) }
+                container.addView(
+                    wv,
+                    FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
+                )
+            }
+        }
+    }
+    if (tab == 1) {
+        main.setBackgroundColor(AndroidColor.WHITE)
+        main.visibility = View.VISIBLE
+        main.alpha = 0f
+        main.translationX = 10000f
+
+        viewer.setBackgroundColor(AndroidColor.WHITE)
+        viewer.visibility = View.VISIBLE
+        viewer.alpha = 1f
+        viewer.translationX = 0f
+        viewer.isClickable = true
+        viewer.isFocusable = true
+        viewer.isFocusableInTouchMode = true
+        viewer.onResume()
+        viewer.resumeTimers()
+        if (container != null && viewer.parent === container) {
+            container.bringChildToFront(viewer)
+        }
+        viewer.requestFocus()
+        if (loadInstagramIfNeeded) {
+            val curUrl = viewer.url.orEmpty()
+            if (curUrl.isBlank() || curUrl == "about:blank" || !curUrl.contains("instagram.com", ignoreCase = true)) {
+                viewer.post {
+                    val latest = viewer.url.orEmpty()
+                    if (latest.isBlank() || latest == "about:blank" || !latest.contains("instagram.com", ignoreCase = true)) {
+                        viewer.loadUrl(AppConfig.INSTAGRAM_LOGIN_URL)
+                    }
+                }
+            }
+        }
+    } else {
+        viewer.setBackgroundColor(AndroidColor.WHITE)
+        viewer.visibility = View.VISIBLE
+        viewer.alpha = 0f
+        viewer.translationX = 10000f
+
+        main.setBackgroundColor(AndroidColor.WHITE)
+        main.visibility = View.VISIBLE
+        main.alpha = 1f
+        main.translationX = 0f
+        main.isClickable = true
+        main.isFocusable = true
+        main.isFocusableInTouchMode = true
+        main.onResume()
+        main.resumeTimers()
+        if (container != null && main.parent === container) {
+            container.bringChildToFront(main)
+        }
+        main.requestFocus()
     }
 }
 
