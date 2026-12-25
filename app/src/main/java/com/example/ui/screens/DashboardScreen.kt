@@ -56,7 +56,6 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Key
-import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.NotificationsOff
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
@@ -101,9 +100,6 @@ import coil.compose.AsyncImage
 import com.example.automation.AutomationPreferences
 import com.example.automation.AutomationUiState
 import com.example.automation.EngineStatus
-import com.example.clone.CloneManagerDialog
-import com.example.clone.CloneProfileRepository
-import com.example.clone.MAX_CLONE_SLOTS
 import com.example.config.AppConfig
 import com.example.service.AutomationForegroundService
 import com.example.stats.StatsRepository
@@ -195,15 +191,12 @@ fun DashboardScreen(
 
     val codeInputs = remember { mutableStateMapOf<String, String>() }
     var selectedPackageForBuy by remember { mutableStateOf<SubscriptionPackage?>(null) }
-    var showCloneManager by remember { mutableStateOf(false) }
-    var cloneCount by remember { mutableIntStateOf(CloneProfileRepository.loadProfiles(context).size) }
     var overlayRefreshTick by remember { mutableIntStateOf(0) }
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 overlayRefreshTick++
-                cloneCount = CloneProfileRepository.loadProfiles(context).size
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -286,50 +279,8 @@ fun DashboardScreen(
                                     )
                                 }
                             }
-                            Spacer(Modifier.width(8.dp))
-                            Row(
-                                modifier = Modifier
-                                    .testTag("dashboard_clones_btn")
-                                    .heightIn(min = 48.dp)
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(DashboardCardColor)
-                                    .border(1.dp, ButtonBlueLight.copy(alpha = 0.7f), RoundedCornerShape(12.dp))
-                                    .clickable { showCloneManager = true }
-                                    .padding(horizontal = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Filled.Layers,
-                                    contentDescription = "Automation Clones",
-                                    tint = ButtonBlueGlow,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Text(
-                                    text = "Clones ($cloneCount/$MAX_CLONE_SLOTS)",
-                                    style = MaterialTheme.typography.labelSmall.copy(
-                                        color = ButtonBlueGlow,
-                                        fontWeight = FontWeight.Bold
-                                    ),
-                                    maxLines = 1
-                                )
-                            }
                         }
                     }
-                }
-            }
-
-            if (showCloneManager) {
-                item {
-                    CloneManagerDialog(
-                        onDismiss = {
-                            showCloneManager = false
-                            cloneCount = CloneProfileRepository.loadProfiles(context).size
-                        },
-                        onProfilesChanged = {
-                            cloneCount = CloneProfileRepository.loadProfiles(context).size
-                        }
-                    )
                 }
             }
 

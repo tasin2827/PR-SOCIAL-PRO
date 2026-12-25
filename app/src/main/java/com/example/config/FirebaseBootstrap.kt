@@ -1,13 +1,46 @@
 package com.example.config
 
+import android.app.ActivityManager
+import android.app.Application
 import android.content.Context
+import android.os.Build
+import android.os.Process
 import com.example.R
 import com.google.firebase.FirebaseApp
 import com.google.firebase.FirebaseOptions
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.FirebaseFirestoreSettings
+import com.google.firebase.firestore.MemoryCacheSettings
+import java.io.File
 
 object FirebaseBootstrap {
+
+    private val firestoreLock = Any()
+    private val configuredSecondaryDbIds = mutableSetOf<String>()
+
+    private fun currentProcessName(context: Context): String {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val name = runCatching { Application.getProcessName() }.getOrNull()
+            if (!name.isNullOrBlank()) return name
+        }
+        val procFile = runCatching {
+            File("/proc/self/cmdline").readText().trim('\u0000', ' ', '\n', '\r')
+        }.getOrNull()
+        if (!procFile.isNullOrBlank()) return procFile
+        return runCatching {
+            val pid = Process.myPid()
+            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            am?.runningAppProcesses?.firstOrNull { it.pid == pid }?.processName.orEmpty()
+        }.getOrDefault("")
+    }
+
+    fun isMainProcess(context: Context): Boolean {
+        val appCtx = context.applicationContext
+        val name = currentProcessName(appCtx)
+        if (name.isBlank()) return true
+        return !name.contains(':') && name == appCtx.packageName
+    }
 
     fun ensureInitialized(context: Context): Boolean {
         val appCtx = context.applicationContext
@@ -64,11 +97,28 @@ object FirebaseBootstrap {
         if (!ensureInitialized(context)) {
             null
         } else {
-            val dbId = context.applicationContext.getString(R.string.firestore_database_id).trim()
-            if (dbId.isBlank() || dbId == "(default)") {
-                FirebaseFirestore.getInstance()
-            } else {
-                FirebaseFirestore.getInstance(dbId)
+            val appCtx = context.applicationContext
+            val dbId = appCtx.getString(R.string.firestore_database_id).trim()
+            val dbKey = if (dbId.isBlank() || dbId == "(default)") "(default)" else dbId
+            synchronized(firestoreLock) {
+                val db = if (dbKey == "(default)") {
+                    FirebaseFirestore.getInstance()
+                } else {
+                    FirebaseFirestore.getInstance(dbKey)
+                }
+                // Secondary processes (:clone1..:clone30) MUST use in-memory cache so they never
+                // collide with the main process's exclusive SQLite offline persistence lock.
+                if (!isMainProcess(appCtx) && dbKey !in configuredSecondaryDbIds) {
+                    try {
+                        db.firestoreSettings = FirebaseFirestoreSettings.Builder()
+                            .setLocalCacheSettings(MemoryCacheSettings.newBuilder().build())
+                            .build()
+                    } catch (_: IllegalStateException) {
+                        // Settings already locked by an earlier call in this process.
+                    }
+                    configuredSecondaryDbIds.add(dbKey)
+                }
+                db
             }
         }
     } catch (_: Exception) {

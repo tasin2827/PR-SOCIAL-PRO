@@ -15,17 +15,20 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Dashboard
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.FullscreenExit
 import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Login
 import androidx.compose.material.icons.filled.Refresh
@@ -38,7 +41,9 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -46,6 +51,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -55,9 +61,15 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.automation.EngineStatus
 import com.example.automation.WebViewManager
+import com.example.clone.CloneManagerDialog
+import com.example.clone.CloneProfileRepository
+import com.example.clone.MAX_CLONE_SLOTS
 import com.example.config.AppConfig
 import com.example.service.AutomationForegroundService
 import com.example.stats.StatsRepository
@@ -74,12 +86,14 @@ import com.example.ui.theme.AmberWarning
 import com.example.ui.theme.ButtonBlueGlow
 import com.example.ui.theme.ButtonBlueLight
 import com.example.ui.theme.CrimsonError
+import com.example.ui.theme.DashboardCardColor
 import com.example.ui.theme.EmeraldActive
 import com.example.ui.theme.ObsidianBackground
 import com.example.ui.theme.ObsidianCardSolid
 import com.example.ui.theme.SunsetBorderBrush
 import com.example.ui.theme.SunsetGold
 import com.example.ui.theme.TabularNumericStyle
+import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import java.util.Locale
@@ -172,7 +186,20 @@ fun AutomationScreen(
     val viewerVersion by service.webViewManager.viewerVersion.collectAsStateWithLifecycle()
     val overlayActive by service.overlayActive.collectAsStateWithLifecycle()
 
+    val context = LocalContext.current
     var isFullscreen by remember { mutableStateOf(false) }
+    var showCloneManager by remember { mutableStateOf(false) }
+    var cloneCount by remember { mutableIntStateOf(CloneProfileRepository.loadProfiles(context).size) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                cloneCount = CloneProfileRepository.loadProfiles(context).size
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     BackHandler(enabled = isFullscreen) {
         isFullscreen = false
@@ -251,6 +278,60 @@ fun AutomationScreen(
                         )
                     }
                 }
+            }
+
+            // Isolated Multi-Process Automation Clones entry (moved from Dashboard to Automation)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("automation_clones_btn")
+                    .heightIn(min = 48.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(DashboardCardColor)
+                    .border(1.dp, ButtonBlueLight.copy(alpha = 0.65f), RoundedCornerShape(12.dp))
+                    .clickable { showCloneManager = true }
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Layers,
+                        contentDescription = "Automation Clones",
+                        tint = ButtonBlueGlow,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Column {
+                        Text(
+                            text = "Clones ($cloneCount/$MAX_CLONE_SLOTS)",
+                            style = MaterialTheme.typography.labelLarge.copy(
+                                color = ButtonBlueGlow,
+                                fontWeight = FontWeight.Bold
+                            ),
+                            maxLines = 1
+                        )
+                        Text(
+                            text = if (cloneCount == 0) {
+                                "Tap to add isolated clone accounts"
+                            } else {
+                                "Tap to open, add or manage clones"
+                            },
+                            style = MaterialTheme.typography.labelSmall.copy(color = TextMuted),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                    contentDescription = "Open Clone Manager",
+                    tint = ButtonBlueGlow,
+                    modifier = Modifier.size(20.dp)
+                )
             }
         }
 
@@ -368,6 +449,18 @@ fun AutomationScreen(
                         service.engine.resumeAfterUserAction()
                     }
                 )
+            }
+        )
+    }
+
+    if (showCloneManager) {
+        CloneManagerDialog(
+            onDismiss = {
+                showCloneManager = false
+                cloneCount = CloneProfileRepository.loadProfiles(context).size
+            },
+            onProfilesChanged = {
+                cloneCount = CloneProfileRepository.loadProfiles(context).size
             }
         )
     }
