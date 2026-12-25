@@ -33,7 +33,13 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONTokener
 import kotlin.coroutines.resume
 
-class WebViewManager(private val context: Context) {
+class WebViewManager(
+    private val context: Context,
+    private val autoLoadInitialUrl: Boolean = true,
+    private val customUserAgentProvider: (() -> String)? = null,
+    private val keepAwakeProvider: (() -> Boolean)? = null,
+    private val onLogCallback: ((String, Boolean) -> Unit)? = null
+) {
 
     companion object {
         const val MOBILE_UA =
@@ -177,8 +183,48 @@ class WebViewManager(private val context: Context) {
     var viewerWebView: WebView = createConfiguredWebView(isMainTab = false)
         private set
 
+    private fun resolvedUserAgent(): String =
+        customUserAgentProvider?.invoke()?.takeIf { it.isNotBlank() }
+            ?: resolveMatchedChromeUserAgent(context)
+
+    private fun shouldKeepAwake(): Boolean =
+        keepAwakeProvider?.invoke()
+            ?: (com.example.service.AutomationForegroundService.isServiceRunning ||
+                com.example.service.AutomationForegroundService.isPersistedRunning(context))
+
+    private fun emitLog(message: String, isError: Boolean = false) {
+        if (onLogCallback != null) {
+            onLogCallback.invoke(message, isError)
+        } else {
+            runCatching {
+                com.example.stats.StatsRepository.getInstance(context).appendLog(message, isError = isError)
+            }
+        }
+    }
+
+    fun applyUserAgent(userAgent: String) {
+        val clean = userAgent.trim().ifBlank { resolveMatchedChromeUserAgent(context) }
+        runOnMain {
+            runCatching { mainWebView.settings.userAgentString = clean }
+            runCatching { viewerWebView.settings.userAgentString = clean }
+        }
+    }
+
+    fun loadInitialTargetIfBlank() {
+        runOnMain {
+            val current = mainWebView.url.orEmpty()
+            if (current.isBlank() || current == "about:blank") {
+                mainWebView.loadUrl(AppConfig.TARGET_URL)
+            }
+        }
+    }
+
     init {
-        mainWebView.loadUrl(AppConfig.TARGET_URL)
+        if (autoLoadInitialUrl) {
+            mainWebView.loadUrl(AppConfig.TARGET_URL)
+        } else {
+            mainWebView.loadUrl("about:blank")
+        }
         viewerWebView.loadUrl("about:blank")
     }
 
@@ -192,14 +238,12 @@ class WebViewManager(private val context: Context) {
 
     private inner class KeepAliveWebView(ctx: Context) : WebView(ctx) {
         override fun onWindowVisibilityChanged(visibility: Int) {
-            val keepAwake = com.example.service.AutomationForegroundService.isServiceRunning ||
-                com.example.service.AutomationForegroundService.isPersistedRunning(context)
+            val keepAwake = shouldKeepAwake()
             super.onWindowVisibilityChanged(if (keepAwake) View.VISIBLE else visibility)
         }
 
         override fun onVisibilityChanged(changedView: View, visibility: Int) {
-            val keepAwake = com.example.service.AutomationForegroundService.isServiceRunning ||
-                com.example.service.AutomationForegroundService.isPersistedRunning(context)
+            val keepAwake = shouldKeepAwake()
             if (keepAwake && changedView === this) {
                 super.onVisibilityChanged(changedView, View.VISIBLE)
             } else {
@@ -225,7 +269,7 @@ class WebViewManager(private val context: Context) {
                 domStorageEnabled = true
                 databaseEnabled = true
                 // Match exact device Chromium version so User-Agent aligns with Sec-CH-UA client hints
-                userAgentString = resolveMatchedChromeUserAgent(context)
+                userAgentString = resolvedUserAgent()
                 useWideViewPort = true
                 loadWithOverviewMode = true
                 cacheMode = WebSettings.LOAD_DEFAULT
@@ -310,10 +354,7 @@ class WebViewManager(private val context: Context) {
                     detail: RenderProcessGoneDetail?
                 ): Boolean {
                     val tabName = if (isMainTab) "PR Social" else "Instagram"
-                    runCatching {
-                        com.example.stats.StatsRepository.getInstance(context)
-                            .appendLog("$tabName WebView renderer crashed — recreating & resuming loop", isError = true)
-                    }
+                    emitLog("$tabName WebView renderer crashed — recreating & resuming loop", isError = true)
                     if (isMainTab) recreateMainWebViewAfterCrash()
                     else recreateViewerWebView(switchToMainTab = true)
                     return true
@@ -334,7 +375,7 @@ class WebViewManager(private val context: Context) {
                             settings.javaScriptEnabled = true
                             settings.domStorageEnabled = true
                             settings.databaseEnabled = true
-                            settings.userAgentString = resolveMatchedChromeUserAgent(context)
+                            settings.userAgentString = resolvedUserAgent()
                             if (WebViewFeature.isFeatureSupported(WebViewFeature.REQUESTED_WITH_HEADER_ALLOW_LIST)) {
                                 WebSettingsCompat.setRequestedWithHeaderOriginAllowList(settings, emptySet())
                             }
@@ -662,9 +703,7 @@ class WebViewManager(private val context: Context) {
             withContext(Dispatchers.Main) {
                 suspendCancellableCoroutine { cont ->
                     try {
-                        if (com.example.service.AutomationForegroundService.isServiceRunning ||
-                            com.example.service.AutomationForegroundService.isPersistedRunning(context)
-                        ) {
+                        if (shouldKeepAwake()) {
                             if (webView.width <= 0 || webView.height <= 0) {
                                 ensureSizedIfDetached()
                             }
@@ -1005,9 +1044,7 @@ class WebViewManager(private val context: Context) {
                 } catch (_: Exception) {
                 }
             }
-            if (com.example.service.AutomationForegroundService.isServiceRunning ||
-                com.example.service.AutomationForegroundService.isPersistedRunning(context)
-            ) {
+            if (shouldKeepAwake()) {
                 ensureSizedIfDetached()
                 keepWebViewsAwake()
             }
