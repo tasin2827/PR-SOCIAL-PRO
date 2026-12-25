@@ -21,6 +21,7 @@ import java.util.concurrent.TimeUnit
 
 data class CloneProxyRuntimeState(
     val slotId: Int,
+    val proxyEnabled: Boolean = false,
     val hasConfig: Boolean = false,
     val isConnected: Boolean = false,
     val isProxyDown: Boolean = false,
@@ -30,14 +31,13 @@ data class CloneProxyRuntimeState(
     val countryCode: String = "",
     val countryFlag: String = "",
     val latencyMs: Long = 0L,
-    val statusText: String = "No proxy configured"
+    val statusText: String = "Direct IP mode"
 )
 
 /**
  * Process-local proxy controller inside `:cloneN`.
- * STRICT NO-LEAK RULE:
- *  - NEVER calls clearProxyOverride() for clones.
- *  - When no proxy is set OR proxy fails/drops, routes WebView traffic to blackhole 127.0.0.1:1.
+ * - When proxyEnabled == false: runs in Direct IP mode (clearProxyOverride safely).
+ * - When proxyEnabled == true: STRICT NO-LEAK fail-safe routes dropped/invalid proxies to 127.0.0.1:1.
  */
 class CloneProxyController(
     private val context: Context,
@@ -53,21 +53,57 @@ class CloneProxyController(
     val state: StateFlow<CloneProxyRuntimeState> = _state.asStateFlow()
 
     init {
-        // Engage blackhole IMMEDIATELY on construction so zero direct traffic can ever leave :cloneN
-        engageBlackhole("Proxy not applied yet — traffic blocked")
+        val initialCfg = CloneProxyRepository.loadProxy(context, slotId)
+        if (initialCfg.proxyEnabled) {
+            engageBlackhole("Proxy enabled — awaiting verified connection")
+            _state.value = CloneProxyRuntimeState(
+                slotId = slotId,
+                proxyEnabled = true,
+                hasConfig = initialCfg.isConfigured(),
+                isConnected = false,
+                isProxyDown = false,
+                statusText = "Connecting proxy..."
+            )
+        } else {
+            clearWebViewOverride()
+            _state.value = CloneProxyRuntimeState(
+                slotId = slotId,
+                proxyEnabled = false,
+                hasConfig = initialCfg.isConfigured(),
+                isConnected = true,
+                isProxyDown = false,
+                statusText = "Direct IP mode"
+            )
+        }
     }
 
     suspend fun applySavedProxy(verifyExitIp: Boolean = true): Boolean = withContext(Dispatchers.IO) {
         val cfg = CloneProxyRepository.loadProxy(context, slotId)
-        if (!cfg.isConfigured()) {
+        if (!cfg.proxyEnabled) {
             bridge.stop()
-            engageBlackhole("Proxy required — add a proxy in Settings")
+            clearWebViewOverride()
             _state.value = CloneProxyRuntimeState(
                 slotId = slotId,
+                proxyEnabled = false,
+                hasConfig = cfg.isConfigured(),
+                isConnected = true,
+                isProxyDown = false,
+                localPort = -1,
+                statusText = "Direct IP mode"
+            )
+            return@withContext true
+        }
+
+        if (!cfg.isConfigured()) {
+            bridge.stop()
+            engageBlackhole("Proxy enabled but incomplete — traffic blocked")
+            _state.value = CloneProxyRuntimeState(
+                slotId = slotId,
+                proxyEnabled = true,
                 hasConfig = false,
                 isConnected = false,
-                isProxyDown = false,
-                statusText = "Proxy Required"
+                isProxyDown = true,
+                statusText = "Proxy Enabled — Enter Host & Port in Settings"
             )
             return@withContext false
         }
@@ -77,6 +113,7 @@ class CloneProxyController(
             bridge.stop()
             engageBlackhole("Proxy resolution failed — traffic blocked (retrying)")
             _state.value = _state.value.copy(
+                proxyEnabled = true,
                 hasConfig = true,
                 isConnected = false,
                 isProxyDown = true,
@@ -98,10 +135,11 @@ class CloneProxyController(
             if (verifyExitIp) {
                 val probed = probeThroughLocalPort(port, cfg)
                 if (!probed.success) {
-                    // Fail-safe: keep blackhole engaged and NEVER fall back to direct IP
+                    // Fail-safe: keep blackhole engaged and NEVER fall back to direct IP while proxyEnabled == true
                     bridge.stop()
                     engageBlackhole("Proxy health check failed — traffic blocked")
                     _state.value = _state.value.copy(
+                        proxyEnabled = true,
                         hasConfig = true,
                         isConnected = false,
                         isProxyDown = true,
@@ -130,6 +168,7 @@ class CloneProxyController(
 
             _state.value = CloneProxyRuntimeState(
                 slotId = slotId,
+                proxyEnabled = true,
                 hasConfig = true,
                 isConnected = true,
                 isProxyDown = false,
@@ -146,6 +185,7 @@ class CloneProxyController(
             bridge.stop()
             engageBlackhole("Proxy bridge error — traffic blocked")
             _state.value = _state.value.copy(
+                proxyEnabled = true,
                 hasConfig = true,
                 isConnected = false,
                 isProxyDown = true,
@@ -159,9 +199,28 @@ class CloneProxyController(
     suspend fun healthCheckActiveBridge(): Boolean = withContext(Dispatchers.IO) {
         val port = bridge.localPort
         val cfg = CloneProxyRepository.loadProxy(context, slotId)
+        if (!cfg.proxyEnabled) {
+            bridge.stop()
+            clearWebViewOverride()
+            _state.value = CloneProxyRuntimeState(
+                slotId = slotId,
+                proxyEnabled = false,
+                hasConfig = cfg.isConfigured(),
+                isConnected = true,
+                isProxyDown = false,
+                statusText = "Direct IP mode"
+            )
+            return@withContext true
+        }
         if (!cfg.isConfigured()) {
-            engageBlackhole("Proxy removed — traffic blocked")
-            _state.value = CloneProxyRuntimeState(slotId = slotId, hasConfig = false, statusText = "Proxy Required")
+            engageBlackhole("Proxy incomplete — traffic blocked")
+            _state.value = CloneProxyRuntimeState(
+                slotId = slotId,
+                proxyEnabled = true,
+                hasConfig = false,
+                isProxyDown = true,
+                statusText = "Proxy Incomplete"
+            )
             return@withContext false
         }
         if (port <= 0) {
@@ -171,6 +230,7 @@ class CloneProxyController(
         if (probed.success) {
             val cc = probed.countryCode.ifBlank { cfg.verifiedCountryCode }
             _state.value = _state.value.copy(
+                proxyEnabled = true,
                 hasConfig = true,
                 isConnected = true,
                 isProxyDown = false,
@@ -183,10 +243,11 @@ class CloneProxyController(
             )
             true
         } else {
-            // Keep blackhole engaged!
+            // Keep blackhole engaged while proxyEnabled == true!
             bridge.stop()
             engageBlackhole("Proxy dropped — traffic blocked")
             _state.value = _state.value.copy(
+                proxyEnabled = true,
                 hasConfig = true,
                 isConnected = false,
                 isProxyDown = true,
@@ -274,9 +335,25 @@ class CloneProxyController(
         }
     }
 
+    private fun clearWebViewOverride() {
+        try {
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
+                ProxyController.getInstance().clearProxyOverride(
+                    ContextCompat.getMainExecutor(context),
+                    Runnable { }
+                )
+            }
+        } catch (_: Exception) {
+        }
+    }
+
     fun shutdown() {
         bridge.stop()
-        // Intentionally NEVER calls clearProxyOverride() to guarantee zero direct IP leaks in :cloneN
-        engageBlackhole("Clone service stopped")
+        val cfg = CloneProxyRepository.loadProxy(context, slotId)
+        if (cfg.proxyEnabled) {
+            engageBlackhole("Clone service stopped")
+        } else {
+            clearWebViewOverride()
+        }
     }
 }

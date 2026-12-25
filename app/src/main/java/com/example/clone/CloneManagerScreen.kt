@@ -117,6 +117,7 @@ fun CloneManagerScreen(
 
     val duplicateKeys = remember(proxies) {
         proxies.values
+            .filter { it.proxyEnabled }
             .map { it.hostPortKey() }
             .filter { it.isNotBlank() }
             .groupingBy { it }
@@ -248,11 +249,18 @@ fun CloneManagerScreen(
                 items(profiles, key = { it.slotId }) { profile ->
                     val status = statuses[profile.slotId] ?: CloneLiveStatus(slotId = profile.slotId)
                     val proxyCfg = proxies[profile.slotId] ?: CloneProxyConfig()
-                    val isDup = proxyCfg.hostPortKey().isNotBlank() && proxyCfg.hostPortKey() in duplicateKeys
+                    val isDup = proxyCfg.proxyEnabled &&
+                        proxyCfg.hostPortKey().isNotBlank() &&
+                        proxyCfg.hostPortKey() in duplicateKeys
+                    val isProxyDownActive = proxyCfg.proxyEnabled && status.isProxyDown
+                    val displayStateLabel = when {
+                        isProxyDownActive -> "Proxy Down"
+                        status.stateLabel == "Proxy Required" -> if (status.isRunning) "Running" else "Stopped"
+                        else -> status.stateLabel
+                    }
 
                     val dotColor = when {
-                        status.isProxyRequired -> CrimsonError
-                        status.isProxyDown -> AmberWarning
+                        isProxyDownActive -> AmberWarning
                         status.isRunning -> EmeraldActive
                         else -> ButtonBlueGlow
                     }
@@ -269,6 +277,28 @@ fun CloneManagerScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
+                            // Crisp blue-bordered Serial Number Badge (#1..#30)
+                            Box(
+                                modifier = Modifier
+                                    .size(40.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(DashboardCardColor)
+                                    .border(1.5.dp, ButtonBlueLight, RoundedCornerShape(12.dp))
+                                    .testTag("clone_serial_${profile.slotId}"),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "#${profile.slotId}",
+                                    style = MaterialTheme.typography.labelLarge.copy(
+                                        color = ButtonBlueGlow,
+                                        fontWeight = FontWeight.Bold,
+                                        fontFeatureSettings = TabularNumericStyle.fontFeatureSettings
+                                    )
+                                )
+                            }
+
+                            Spacer(Modifier.width(12.dp))
+
                             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
@@ -285,7 +315,7 @@ fun CloneManagerScreen(
                                         overflow = TextOverflow.Ellipsis
                                     )
                                     Text(
-                                        text = status.stateLabel,
+                                        text = displayStateLabel,
                                         style = MaterialTheme.typography.labelSmall.copy(
                                             color = dotColor,
                                             fontWeight = FontWeight.SemiBold
@@ -294,13 +324,16 @@ fun CloneManagerScreen(
                                 }
 
                                 Text(
-                                    text = if (proxyCfg.isConfigured()) {
-                                        "IP: ${proxyCfg.shortLabel()}"
-                                    } else {
-                                        "No Proxy — Tap to open & add proxy"
+                                    text = when {
+                                        !proxyCfg.proxyEnabled -> "Direct IP (No proxy required)"
+                                        proxyCfg.isConfigured() -> "IP: ${proxyCfg.shortLabel()}"
+                                        else -> "Proxy Incomplete — Tap to configure"
                                     },
                                     style = MaterialTheme.typography.bodySmall.copy(
-                                        color = if (proxyCfg.isConfigured()) TextSecondary else AmberWarning,
+                                        color = when {
+                                            proxyCfg.proxyEnabled && !proxyCfg.isConfigured() -> AmberWarning
+                                            else -> TextSecondary
+                                        },
                                         fontFeatureSettings = TabularNumericStyle.fontFeatureSettings
                                     ),
                                     maxLines = 1,
@@ -324,10 +357,6 @@ fun CloneManagerScreen(
                                             color = EmeraldActive,
                                             fontFeatureSettings = TabularNumericStyle.fontFeatureSettings
                                         )
-                                    )
-                                    Text(
-                                        text = "Slot #${profile.slotId}",
-                                        style = MaterialTheme.typography.labelSmall.copy(color = TextMuted)
                                     )
                                 }
 

@@ -21,6 +21,7 @@ enum class CloneProxyType(val label: String) {
 }
 
 data class CloneProxyConfig(
+    val proxyEnabled: Boolean = false,
     val type: CloneProxyType = CloneProxyType.SOCKS5,
     val host: String = "",
     val port: Int = 0,
@@ -44,7 +45,10 @@ data class CloneProxyConfig(
         }
     }
 
+    fun isActiveProxy(): Boolean = proxyEnabled && isConfigured()
+
     fun hostPortKey(): String {
+        if (!proxyEnabled) return ""
         val h = host.trim().lowercase(Locale.US)
         return if (h.isNotBlank() && port in 1..65535) "$h:$port" else ""
     }
@@ -53,7 +57,8 @@ data class CloneProxyConfig(
         val flag = countryCodeToFlag(verifiedCountryCode.ifBlank { if (type == CloneProxyType.NORD_VPN) nordCountryCode else "" })
         val displayIp = verifiedIp.ifBlank { host.trim() }
         return when {
-            !isConfigured() -> "No Proxy"
+            !proxyEnabled -> "Direct IP"
+            !isConfigured() -> "Proxy Incomplete"
             displayIp.isNotBlank() && flag.isNotBlank() -> "$displayIp • $flag ${verifiedCountryCode.ifBlank { nordCountryCode }}"
             displayIp.isNotBlank() -> displayIp
             type == CloneProxyType.NORD_VPN -> "Nord ${nordCountryCode.ifBlank { "VPN" }}"

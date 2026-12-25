@@ -171,7 +171,7 @@ abstract class BaseCloneWorkerService : Service() {
         ensureWebViewSuffix(slotId)
         super.onCreate()
         createNotificationChannel()
-        promoteToForeground("Clone #$slotId Ready")
+        promoteToForeground("[Clone #$slotId] Ready")
 
         val profile = CloneProfileRepository.getProfile(this, slotId)
         _cloneName.value = profile?.name ?: "Clone #$slotId"
@@ -295,22 +295,23 @@ abstract class BaseCloneWorkerService : Service() {
 
         proxyWatchJob?.cancel()
         proxyWatchJob = serviceScope.launch {
-            // Strict No-Leak Gate: Wait for a verified working proxy before starting engine
+            // Optional Proxy Gate: Proceed immediately on Direct IP when proxyEnabled is OFF;
+            // enforce strict no-leak retry loop when proxyEnabled is ON.
             while (isActive && CloneProfileRepository.isPersistedRunning(this@BaseCloneWorkerService, slotId)) {
-                val ok = proxyController.applySavedProxy(verifyExitIp = true)
-                if (ok) {
+                val proxyCfg = CloneProxyRepository.loadProxy(this@BaseCloneWorkerService, slotId)
+                val ok = proxyController.applySavedProxy(verifyExitIp = proxyCfg.proxyEnabled)
+                if (!proxyCfg.proxyEnabled || ok) {
                     isProxyMonitorPausedEngine = false
                     webViewManager.loadInitialTargetIfBlank()
                     break
                 }
-                val hasCfg = CloneProxyRepository.loadProxy(this@BaseCloneWorkerService, slotId).isConfigured()
-                val msg = if (!hasCfg) {
-                    "Proxy Required — add a proxy in Settings"
+                val msg = if (!proxyCfg.isConfigured()) {
+                    "Proxy Incomplete — finish proxy setup in Settings"
                 } else {
                     "Proxy Down — Traffic Blocked (Retrying in 10s...)"
                 }
                 appendCloneLog(msg, isError = true)
-                updateNotification("${_cloneName.value}: $msg")
+                updateNotification("[Clone #$slotId] $msg")
                 publishLiveStatus()
                 delay(10_000L)
             }
@@ -326,9 +327,16 @@ abstract class BaseCloneWorkerService : Service() {
                 }
             }
 
-            // Periodic proxy health monitor — NEVER calls clearProxyOverride()!
+            // Periodic proxy health monitor (only active when Proxy is enabled for this clone)
             while (isActive && CloneProfileRepository.isPersistedRunning(this@BaseCloneWorkerService, slotId)) {
                 delay(30_000L)
+                val proxyCfg = CloneProxyRepository.loadProxy(this@BaseCloneWorkerService, slotId)
+                if (!proxyCfg.proxyEnabled) {
+                    if (isProxyMonitorPausedEngine) {
+                        isProxyMonitorPausedEngine = false
+                    }
+                    continue
+                }
                 val healthy = proxyController.healthCheckActiveBridge()
                 if (!healthy) {
                     isProxyMonitorPausedEngine = true
@@ -336,9 +344,20 @@ abstract class BaseCloneWorkerService : Service() {
                     launch(Dispatchers.Main) {
                         engine.stopEngine("Proxy Down — paused to prevent IP leak")
                     }
-                    // Retry every 10s until proxy recovers
+                    // Retry every 10s until proxy recovers or user disables proxy
                     while (isActive && CloneProfileRepository.isPersistedRunning(this@BaseCloneWorkerService, slotId)) {
                         delay(10_000L)
+                        val latestCfg = CloneProxyRepository.loadProxy(this@BaseCloneWorkerService, slotId)
+                        if (!latestCfg.proxyEnabled) {
+                            proxyController.applySavedProxy(verifyExitIp = false)
+                            isProxyMonitorPausedEngine = false
+                            appendCloneLog("Proxy disabled — resuming on Direct IP")
+                            launch(Dispatchers.Main) {
+                                webViewManager.loadInitialTargetIfBlank()
+                                engine.start()
+                            }
+                            break
+                        }
                         if (proxyController.applySavedProxy(verifyExitIp = true)) {
                             appendCloneLog("Proxy recovered — resuming automation")
                             isProxyMonitorPausedEngine = false
@@ -545,9 +564,9 @@ abstract class BaseCloneWorkerService : Service() {
             val es = engine.state.value
             val rt = CloneProfileRepository.readRuntime(this, slotId)
             val running = engine.isRunning() || isCloneServiceRunning || rt.shouldBeRunning
+            val proxyDown = ps.proxyEnabled && ps.isProxyDown
             val stateLabel = when {
-                !ps.hasConfig -> "Proxy Required"
-                ps.isProxyDown -> "Proxy Down"
+                proxyDown -> "Proxy Down"
                 running -> "Running"
                 else -> "Stopped"
             }
@@ -556,15 +575,15 @@ abstract class BaseCloneWorkerService : Service() {
                 CloneLiveStatus(
                     slotId = slotId,
                     isRunning = running,
-                    isProxyRequired = !ps.hasConfig,
-                    isProxyDown = ps.isProxyDown,
+                    isProxyRequired = false,
+                    isProxyDown = proxyDown,
                     stateLabel = stateLabel,
-                    stepText = if (ps.isProxyDown) ps.statusText else es.stepText,
+                    stepText = if (proxyDown) ps.statusText else es.stepText,
                     followsDone = _followsDone.value,
                     balanceText = _balanceText.value,
-                    verifiedIp = ps.verifiedIp,
-                    countryCode = ps.countryCode,
-                    countryFlag = ps.countryFlag,
+                    verifiedIp = if (ps.proxyEnabled) ps.verifiedIp else "",
+                    countryCode = if (ps.proxyEnabled) ps.countryCode else "",
+                    countryFlag = if (ps.proxyEnabled) ps.countryFlag else "",
                     lastStopReason = rt.lastStopReason,
                     lastStopTimeLabel = rt.lastStopTimeLabel,
                     remainingTimerMs = es.remainingTimerMs,
@@ -997,7 +1016,7 @@ abstract class BaseCloneWorkerService : Service() {
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle("${_cloneName.value} • Isolated Clone")
+            .setContentTitle("[Clone #$slotId] ${_cloneName.value}")
             .setContentText(content)
             .setOngoing(true)
             .setOnlyAlertOnce(true)

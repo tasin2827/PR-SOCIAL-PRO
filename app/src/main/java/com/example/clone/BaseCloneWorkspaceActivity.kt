@@ -47,10 +47,10 @@ import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -208,15 +208,14 @@ private fun CloneWorkspaceScreen(
         else onBackKeepRunning()
     }
 
+    val isProxyDownActive = proxyState.proxyEnabled && proxyState.isProxyDown
     val statusDotColor = when {
-        !proxyState.hasConfig -> CrimsonError
-        proxyState.isProxyDown -> AmberWarning
+        isProxyDownActive -> AmberWarning
         isRunning -> EmeraldActive
         else -> ButtonBlueGlow
     }
     val statusText = when {
-        !proxyState.hasConfig -> "Proxy Required"
-        proxyState.isProxyDown -> "Proxy Down"
+        isProxyDownActive -> "Proxy Down"
         isRunning -> "Running"
         else -> "Stopped"
     }
@@ -225,7 +224,12 @@ private fun CloneWorkspaceScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(ObsidianBackground)
-            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal))
+            .then(
+                if (isFullscreen) Modifier
+                else Modifier.windowInsetsPadding(
+                    WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal)
+                )
+            )
     ) {
         // 1. TOP HEADER BAR
         if (!isFullscreen) {
@@ -252,15 +256,37 @@ private fun CloneWorkspaceScreen(
                         )
                     }
                     Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = cloneName,
-                            style = MaterialTheme.typography.titleMedium.copy(
-                                color = TextPrimary,
-                                fontWeight = FontWeight.Bold
-                            ),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(DashboardCardColor)
+                                    .border(1.dp, ButtonBlueLight.copy(alpha = 0.85f), RoundedCornerShape(8.dp))
+                                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "#$slotId",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        color = ButtonBlueGlow,
+                                        fontWeight = FontWeight.Bold,
+                                        fontFeatureSettings = TabularNumericStyle.fontFeatureSettings
+                                    )
+                                )
+                            }
+                            Text(
+                                text = cloneName,
+                                style = MaterialTheme.typography.titleMedium.copy(
+                                    color = TextPrimary,
+                                    fontWeight = FontWeight.Bold
+                                ),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -274,32 +300,38 @@ private fun CloneWorkspaceScreen(
                     }
                 }
 
-                // Live Proxy IP pill
+                // Live Proxy IP / Direct IP pill
                 val pillColor = when {
-                    !proxyState.hasConfig || proxyState.isProxyDown -> CrimsonError
+                    !proxyState.proxyEnabled -> ButtonBlueGlow
+                    proxyState.isProxyDown -> CrimsonError
                     else -> EmeraldActive
                 }
                 val pillLabel = when {
-                    !proxyState.hasConfig -> "No Proxy"
+                    !proxyState.proxyEnabled -> "Direct IP"
                     proxyState.isProxyDown -> "Proxy Down"
                     proxyState.verifiedIp.isNotBlank() && proxyState.countryCode.isNotBlank() ->
                         "${proxyState.verifiedIp} • ${proxyState.countryCode}"
                     proxyState.verifiedIp.isNotBlank() -> proxyState.verifiedIp
                     else -> "Connecting..."
                 }
+                val pillDot = when {
+                    !proxyState.proxyEnabled -> "●"
+                    proxyState.isProxyDown -> "🔴"
+                    else -> "🟢"
+                }
                 Row(
                     modifier = Modifier
                         .clip(RoundedCornerShape(999.dp))
                         .background(pillColor.copy(alpha = 0.14f))
-                        .border(1.dp, pillColor.copy(alpha = 0.5f), RoundedCornerShape(999.dp))
+                        .border(1.dp, pillColor.copy(alpha = 0.55f), RoundedCornerShape(999.dp))
                         .clickable { showSettings = true }
                         .padding(horizontal = 9.dp, vertical = 5.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     Text(
-                        text = if (proxyState.hasConfig && !proxyState.isProxyDown) "🟢" else "🔴",
-                        style = MaterialTheme.typography.labelSmall
+                        text = pillDot,
+                        style = MaterialTheme.typography.labelSmall.copy(color = pillColor)
                     )
                     Text(
                         text = pillLabel,
@@ -345,74 +377,73 @@ private fun CloneWorkspaceScreen(
             }
         }
 
-        // Slim WebView Tab Bar
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(DashboardCardColor)
-                .padding(horizontal = 8.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
+        // Slim WebView Tab Bar (hidden in Fullscreen)
+        if (!isFullscreen) {
             Row(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(DashboardCardColor)
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                SlimTabChip(
-                    label = "PR Social",
-                    selected = activeTab == 0,
-                    onClick = { service?.webViewManager?.activeLiveWebTab?.value = 0 }
-                )
-                SlimTabChip(
-                    label = "IG Login",
-                    selected = activeTab == 1,
-                    onClick = {
-                        if (proxyState.hasConfig) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    SlimTabChip(
+                        label = "PR Social",
+                        selected = activeTab == 0,
+                        onClick = { service?.webViewManager?.activeLiveWebTab?.value = 0 }
+                    )
+                    SlimTabChip(
+                        label = "IG Login",
+                        selected = activeTab == 1,
+                        onClick = {
                             service?.webViewManager?.openLoginTab(AppConfig.INSTAGRAM_LOGIN_URL)
-                        } else {
-                            showSettings = true
                         }
-                    }
-                )
-            }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                IconButton(
-                    onClick = {
-                        if (proxyState.hasConfig) {
+                    )
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(
+                        onClick = {
                             service?.webViewManager?.loadInMainTab(AppConfig.TASKS_URL)
                             service?.webViewManager?.activeLiveWebTab?.value = 0
                         }
+                    ) {
+                        Icon(Icons.Filled.Home, contentDescription = "Home", tint = TextSecondary, modifier = Modifier.size(18.dp))
                     }
-                ) {
-                    Icon(Icons.Filled.Home, contentDescription = "Home", tint = TextSecondary, modifier = Modifier.size(18.dp))
-                }
-                IconButton(
-                    onClick = {
-                        if (activeTab == 1) service?.webViewManager?.viewerWebView?.reload()
-                        else service?.webViewManager?.reloadMainTab()
+                    IconButton(
+                        onClick = {
+                            if (activeTab == 1) service?.webViewManager?.viewerWebView?.reload()
+                            else service?.webViewManager?.reloadMainTab()
+                        }
+                    ) {
+                        Icon(Icons.Filled.Refresh, contentDescription = "Refresh", tint = TextSecondary, modifier = Modifier.size(18.dp))
                     }
-                ) {
-                    Icon(Icons.Filled.Refresh, contentDescription = "Refresh", tint = TextSecondary, modifier = Modifier.size(18.dp))
-                }
-                IconButton(onClick = { isFullscreen = !isFullscreen }) {
-                    Icon(
-                        imageVector = if (isFullscreen) Icons.Filled.FullscreenExit else Icons.Filled.Fullscreen,
-                        contentDescription = "Fullscreen",
-                        tint = ButtonBlueGlow,
-                        modifier = Modifier.size(20.dp)
-                    )
+                    IconButton(
+                        onClick = { isFullscreen = true },
+                        modifier = Modifier.testTag("clone_fullscreen_enter_btn")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Fullscreen,
+                            contentDescription = "Enter Fullscreen",
+                            tint = ButtonBlueGlow,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
                 }
             }
         }
 
-        // 2. LARGE FULL-SPACE LIVE WEBVIEW (or Proxy Required / Down overlay)
+        // 2. LARGE FULL-SPACE LIVE WEBVIEW (mounted continuously across Direct IP & Fullscreen)
         Box(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
                 .background(Color.White)
         ) {
-            if (service != null && proxyState.hasConfig && !overlayActive) {
+            if (service != null && !overlayActive) {
                 AndroidView(
                     factory = { ctx ->
                         FrameLayout(ctx).apply {
@@ -443,46 +474,8 @@ private fun CloneWorkspaceScreen(
                 )
             }
 
-            // Strict No-Leak Gate Overlay when NO proxy is configured yet
-            if (!proxyState.hasConfig) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(ObsidianBackground),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
-                        modifier = Modifier.padding(24.dp)
-                    ) {
-                        Icon(
-                            Icons.Filled.Warning,
-                            contentDescription = null,
-                            tint = AmberWarning,
-                            modifier = Modifier.size(44.dp)
-                        )
-                        Text(
-                            text = "Proxy Required",
-                            style = MaterialTheme.typography.titleLarge.copy(
-                                color = TextPrimary,
-                                fontWeight = FontWeight.Bold
-                            )
-                        )
-                        Text(
-                            text = "Tap Settings above to add a proxy for Clone #$slotId.\npr.social will NOT load on your real IP.",
-                            style = MaterialTheme.typography.bodyMedium.copy(color = TextSecondary),
-                            textAlign = TextAlign.Center
-                        )
-                        ShimmerGradientButton(
-                            text = "Add Proxy",
-                            icon = Icons.Filled.Settings,
-                            onClick = { showSettings = true },
-                            modifier = Modifier.testTag("clone_add_proxy_cta")
-                        )
-                    }
-                }
-            } else if (proxyState.isProxyDown) {
+            // Show Proxy Down warning ONLY when user explicitly enabled Proxy for this clone
+            if (isProxyDownActive) {
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopCenter)
@@ -498,6 +491,39 @@ private fun CloneWorkspaceScreen(
                         ),
                         textAlign = TextAlign.Center,
                         modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            }
+
+            // Translucent floating Exit Fullscreen pill at top-right
+            if (isFullscreen) {
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.End))
+                        .padding(10.dp)
+                        .testTag("clone_fullscreen_exit_btn")
+                        .minimumInteractiveComponentSize()
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(ObsidianCardSolid.copy(alpha = 0.78f))
+                        .border(1.dp, ButtonBlueLight.copy(alpha = 0.7f), RoundedCornerShape(999.dp))
+                        .clickable { isFullscreen = false }
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.FullscreenExit,
+                        contentDescription = "Exit Fullscreen",
+                        tint = ButtonBlueGlow,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = "Exit Fullscreen",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            color = TextPrimary,
+                            fontWeight = FontWeight.SemiBold
+                        )
                     )
                 }
             }
@@ -586,12 +612,9 @@ private fun CloneWorkspaceScreen(
                     )
                 } else {
                     ShimmerGradientButton(
-                        text = if (proxyState.hasConfig) "Start Clone" else "Add Proxy to Start",
-                        icon = if (proxyState.hasConfig) Icons.Filled.PlayArrow else Icons.Filled.Settings,
-                        onClick = {
-                            if (proxyState.hasConfig) onStartClone(selectedHours)
-                            else showSettings = true
-                        },
+                        text = "Start Clone",
+                        icon = Icons.Filled.PlayArrow,
+                        onClick = { onStartClone(selectedHours) },
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("clone_start_btn")

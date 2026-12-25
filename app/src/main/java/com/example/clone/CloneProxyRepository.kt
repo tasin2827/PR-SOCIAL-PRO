@@ -37,6 +37,7 @@ object CloneProxyRepository {
             val type = CloneProxyType.entries.firstOrNull { it.name == o.optString("type") }
                 ?: CloneProxyType.SOCKS5
             CloneProxyConfig(
+                proxyEnabled = o.optBoolean("proxyEnabled", false),
                 type = type,
                 host = o.optString("host", ""),
                 port = o.optInt("port", 0),
@@ -59,6 +60,7 @@ object CloneProxyRepository {
 
     fun saveProxy(context: Context, slotId: Int, config: CloneProxyConfig) {
         val json = JSONObject().apply {
+            put("proxyEnabled", config.proxyEnabled)
             put("type", config.type.name)
             put("host", config.host.trim())
             put("port", config.port)
@@ -119,6 +121,7 @@ object CloneProxyRepository {
                 context,
                 targetProfile.slotId,
                 CloneProxyConfig(
+                    proxyEnabled = true,
                     type = p.type,
                     host = p.host,
                     port = p.port,

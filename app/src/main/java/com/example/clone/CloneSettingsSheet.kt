@@ -102,6 +102,7 @@ fun CloneSettingsSheet(
     val initialProxy = remember(slotId) { CloneProxyRepository.loadProxy(context, slotId) }
 
     var cloneName by remember { mutableStateOf(initialProfile.name) }
+    var proxyEnabled by remember { mutableStateOf(initialProxy.proxyEnabled) }
     var selectedType by remember { mutableStateOf(initialProxy.type) }
     var quickPasteText by remember { mutableStateOf("") }
     var quickParseNote by remember { mutableStateOf<String?>(null) }
@@ -143,8 +144,8 @@ fun CloneSettingsSheet(
         }
     }
 
-    val duplicateSlots = remember(slotId, host, portText, selectedType) {
-        if (selectedType == CloneProxyType.NORD_VPN) emptyList()
+    val duplicateSlots = remember(slotId, proxyEnabled, host, portText, selectedType) {
+        if (!proxyEnabled || selectedType == CloneProxyType.NORD_VPN) emptyList()
         else {
             val port = portText.trim().toIntOrNull() ?: 0
             CloneProxyRepository.findDuplicateSlots(context, slotId, host, port)
@@ -155,6 +156,7 @@ fun CloneSettingsSheet(
         val portNum = portText.trim().toIntOrNull() ?: if (selectedType == CloneProxyType.NORD_VPN) 89 else 0
         val res = testResult
         return CloneProxyConfig(
+            proxyEnabled = proxyEnabled,
             type = selectedType,
             host = if (selectedType == CloneProxyType.NORD_VPN) "" else host.trim(),
             port = portNum,
@@ -234,24 +236,76 @@ fun CloneSettingsSheet(
                     .testTag("clone_name_input")
             )
 
-            // Proxy Section
+            // Proxy Section (Optional)
             ObsidianCard(contentPadding = PaddingValues(14.dp)) {
                 Text(
-                    text = "ISOLATED PROXY (REQUIRED — NO IP LEAK)",
+                    text = "ISOLATED PROXY (OPTIONAL)",
                     style = MaterialTheme.typography.labelSmall.copy(
                         color = ButtonBlueGlow,
                         fontWeight = FontWeight.Bold
                     )
                 )
-                Spacer(Modifier.height(8.dp))
-
-                // Protocol Chips
+                Spacer(Modifier.height(6.dp))
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                        Text(
+                            text = "Use Proxy for Clone #$slotId (Optional)",
+                            style = MaterialTheme.typography.bodyMedium.copy(
+                                color = TextPrimary,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        )
+                        Text(
+                            text = if (proxyEnabled) {
+                                "Strict proxy routing enforced for :clone$slotId"
+                            } else {
+                                "Direct IP mode (No proxy required)"
+                            },
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                color = if (proxyEnabled) EmeraldActive else TextMuted
+                            )
+                        )
+                    }
+                    Switch(
+                        checked = proxyEnabled,
+                        onCheckedChange = { enabled ->
+                            proxyEnabled = enabled
+                            saveError = null
+                        },
+                        colors = SwitchDefaults.colors(checkedTrackColor = ButtonBlueLight),
+                        modifier = Modifier.testTag("clone_proxy_enabled_switch")
+                    )
+                }
+
+                if (!proxyEnabled) {
+                    Spacer(Modifier.height(8.dp))
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(DashboardCardColor)
+                            .border(1.dp, ButtonBlueLight.copy(alpha = 0.35f), RoundedCornerShape(10.dp))
+                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                    ) {
+                        Text(
+                            text = "Direct IP mode (No proxy required). Clone #$slotId can open and start immediately using your normal connection. Turn the switch ON anytime to attach an isolated proxy.",
+                            style = MaterialTheme.typography.bodySmall.copy(color = TextSecondary)
+                        )
+                    }
+                } else {
+                    Spacer(Modifier.height(10.dp))
+
+                    // Protocol Chips
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
                     CloneProxyType.entries.forEach { pt ->
                         val selected = selectedType == pt
                         Box(
@@ -574,6 +628,7 @@ fun CloneSettingsSheet(
                         )
                     }
                 }
+                }
             }
 
             // Per-Clone User-Agent Section
@@ -757,11 +812,11 @@ fun CloneSettingsSheet(
             }
 
             ShimmerGradientButton(
-                text = "Save & Apply Proxy",
+                text = if (proxyEnabled) "Save & Apply Proxy" else "Save Settings (Direct IP)",
                 icon = Icons.Filled.Save,
                 onClick = {
                     val draftProxy = buildDraftProxy()
-                    if (!draftProxy.isConfigured()) {
+                    if (proxyEnabled && !draftProxy.isConfigured()) {
                         saveError = if (selectedType == CloneProxyType.NORD_VPN) {
                             "Enter NordVPN service username and password"
                         } else {

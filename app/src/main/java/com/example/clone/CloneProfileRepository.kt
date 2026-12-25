@@ -133,9 +133,9 @@ object CloneProfileRepository {
             CloneLiveStatus(
                 slotId = nextSlot,
                 isRunning = false,
-                isProxyRequired = true,
-                stateLabel = "Proxy Required",
-                stepText = "Tap Settings to add a proxy",
+                isProxyRequired = false,
+                stateLabel = "Stopped",
+                stepText = "Ready • Direct IP",
                 updatedAtMs = System.currentTimeMillis()
             )
         )
@@ -202,17 +202,19 @@ object CloneProfileRepository {
     fun readStatus(context: Context, slotId: Int): CloneLiveStatus {
         val raw = readTextSafe(statusFile(context, slotId))
         val proxyCfg = CloneProxyRepository.loadProxy(context, slotId)
-        val hasProxy = proxyCfg.isConfigured()
+        val proxyOn = proxyCfg.proxyEnabled
+        val proxyReady = !proxyOn || proxyCfg.isConfigured()
         if (raw.isNullOrBlank()) {
             return CloneLiveStatus(
                 slotId = slotId,
                 isRunning = false,
-                isProxyRequired = !hasProxy,
-                stateLabel = if (hasProxy) "Stopped" else "Proxy Required",
-                stepText = if (hasProxy) "Ready" else "Add a proxy in Settings",
-                verifiedIp = proxyCfg.verifiedIp,
-                countryCode = proxyCfg.verifiedCountryCode.ifBlank { if (proxyCfg.type == CloneProxyType.NORD_VPN) proxyCfg.nordCountryCode else "" },
-                countryFlag = countryCodeToFlag(proxyCfg.verifiedCountryCode.ifBlank { if (proxyCfg.type == CloneProxyType.NORD_VPN) proxyCfg.nordCountryCode else "" })
+                isProxyRequired = false,
+                isProxyDown = proxyOn && !proxyReady,
+                stateLabel = "Stopped",
+                stepText = if (proxyOn) "Ready • Proxy" else "Ready • Direct IP",
+                verifiedIp = if (proxyOn) proxyCfg.verifiedIp else "",
+                countryCode = if (proxyOn) proxyCfg.verifiedCountryCode.ifBlank { if (proxyCfg.type == CloneProxyType.NORD_VPN) proxyCfg.nordCountryCode else "" } else "",
+                countryFlag = if (proxyOn) countryCodeToFlag(proxyCfg.verifiedCountryCode.ifBlank { if (proxyCfg.type == CloneProxyType.NORD_VPN) proxyCfg.nordCountryCode else "" }) else ""
             )
         }
         return try {
@@ -220,26 +222,25 @@ object CloneProfileRepository {
             val isRunning = o.optBoolean("isRunning", false)
             val updatedAt = o.optLong("updatedAtMs", 0L)
             val freshRunning = isRunning && (System.currentTimeMillis() - updatedAt < 20_000L || readRuntime(context, slotId).shouldBeRunning)
-            val isProxyDown = o.optBoolean("isProxyDown", false)
+            val isProxyDown = proxyOn && o.optBoolean("isProxyDown", false)
             val stateLabel = when {
-                !hasProxy -> "Proxy Required"
                 isProxyDown && freshRunning -> "Proxy Down"
                 freshRunning -> "Running"
                 else -> o.optString("stateLabel", "Stopped").ifBlank { "Stopped" }
             }
-            val code = o.optString("countryCode").ifBlank { proxyCfg.verifiedCountryCode }
+            val code = if (proxyOn) o.optString("countryCode").ifBlank { proxyCfg.verifiedCountryCode } else ""
             CloneLiveStatus(
                 slotId = slotId,
                 isRunning = freshRunning,
-                isProxyRequired = !hasProxy,
+                isProxyRequired = false,
                 isProxyDown = isProxyDown,
                 stateLabel = stateLabel,
-                stepText = o.optString("stepText", if (hasProxy) "Ready" else "Add proxy"),
+                stepText = o.optString("stepText", "Ready"),
                 followsDone = o.optInt("followsDone", 0),
                 balanceText = o.optString("balanceText", "$0.0000"),
-                verifiedIp = o.optString("verifiedIp").ifBlank { proxyCfg.verifiedIp },
+                verifiedIp = if (proxyOn) o.optString("verifiedIp").ifBlank { proxyCfg.verifiedIp } else "",
                 countryCode = code,
-                countryFlag = o.optString("countryFlag").ifBlank { countryCodeToFlag(code) },
+                countryFlag = if (proxyOn) o.optString("countryFlag").ifBlank { countryCodeToFlag(code) } else "",
                 lastStopReason = o.optString("lastStopReason", ""),
                 lastStopTimeLabel = o.optString("lastStopTimeLabel", ""),
                 remainingTimerMs = o.optLong("remainingTimerMs", 0L),
@@ -247,7 +248,7 @@ object CloneProfileRepository {
                 updatedAtMs = updatedAt
             )
         } catch (_: Exception) {
-            CloneLiveStatus(slotId = slotId, isProxyRequired = !hasProxy)
+            CloneLiveStatus(slotId = slotId, isProxyRequired = false)
         }
     }
 
