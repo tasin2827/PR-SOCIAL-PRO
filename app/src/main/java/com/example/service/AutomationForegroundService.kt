@@ -40,6 +40,7 @@ import com.example.automation.WebViewManager
 import com.example.config.FirebaseBootstrap
 import com.example.proxy.ProxyManager
 import com.example.stats.StatsRepository
+import com.example.subscription.SubscriptionRepository
 import com.google.firebase.Timestamp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.DocumentSnapshot
@@ -108,7 +109,7 @@ class AutomationForegroundService : Service() {
     private var countdownJob: Job? = null
     private var timerKeepAliveJob: Job? = null
     private var expiryCheckJob: Job? = null
-    private var subscriptionListener: ListenerRegistration? = null
+    private var subscriptionMonitorJob: Job? = null
     private var monitoredUid: String? = null
     @Volatile
     private var serverTimeOffsetMs: Long = 0L
@@ -264,7 +265,7 @@ class AutomationForegroundService : Service() {
         acquireWakeLocks()
         startSilentMediaKeepAlive()
         val activeUid = safeFirebaseAuth()?.currentUser?.uid
-        if (activeUid != monitoredUid || subscriptionListener == null) {
+        if (activeUid != monitoredUid || subscriptionMonitorJob == null) {
             startSubscriptionMonitor(activeUid)
         }
         serviceScope.launch {
@@ -495,6 +496,7 @@ class AutomationForegroundService : Service() {
             val localMid = (before + after) / 2L
             serverTimeOffsetMs = serverMs - localMid
             hasVerifiedServerTime = true
+            SubscriptionRepository.updateSharedServerTimeOffset(serverTimeOffsetMs)
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
@@ -503,64 +505,71 @@ class AutomationForegroundService : Service() {
     }
 
     private fun startSubscriptionMonitor(uid: String? = safeFirebaseAuth()?.currentUser?.uid) {
-        subscriptionListener?.remove()
-        subscriptionListener = null
+        subscriptionMonitorJob?.cancel()
+        subscriptionMonitorJob = null
         expiryCheckJob?.cancel()
         expiryCheckJob = null
         monitoredUid = uid
         verifiedExpiresAtMs = 0L
         verifiedStatus = null
-        if (uid.isNullOrBlank()) return
+        if (uid.isNullOrBlank()) {
+            SubscriptionRepository.stopSharedUserListener()
+            return
+        }
         val db = FirebaseBootstrap.firestore(this) ?: return
         val docRef = db.collection("users").document(uid)
+
+        SubscriptionRepository.startSharedUserListener(this, uid)
 
         serviceScope.launch {
             syncVerifiedServerOffset(uid)
         }
 
-        subscriptionListener = docRef.addSnapshotListener(MetadataChanges.INCLUDE) { snap, err ->
-            // NEVER stop on Firestore offline/timeout errors
-            if (err != null) return@addSnapshotListener
-            if (snap == null || !snap.exists()) return@addSnapshotListener
+        subscriptionMonitorJob = serviceScope.launch {
+            SubscriptionRepository.sharedPlanState.collect { snap ->
+                if (snap == null || snap.uid != uid || !snap.exists) return@collect
 
-            val isBlocked = (snap.getBoolean("isBlocked") == true) || (snap.getBoolean("banned") == true)
-            if (isBlocked) {
-                if (!snap.metadata.isFromCache && (isAnyEngineRunning() || isServiceRunning || isPersistedRunning(this))) {
-                    mainHandler.post {
-                        StatsRepository.getInstance(this@AutomationForegroundService)
-                            .appendLog("Account blocked by Admin — automation stopped", isError = true)
-                        stopAutomationAndService(
-                            reason = "Account blocked by Admin",
-                            stopReason = StopReason.ACCOUNT_BANNED_OR_SESSION_REPLACED_VERIFIED
-                        )
+                // NEVER stop automation based on stale local cache snapshots
+                if (snap.isFromCache) return@collect
+
+                if (snap.isBlocked) {
+                    if (isAnyEngineRunning() || isServiceRunning || isPersistedRunning(this@AutomationForegroundService)) {
+                        mainHandler.post {
+                            StatsRepository.getInstance(this@AutomationForegroundService)
+                                .appendLog("Account blocked by Admin — automation stopped", isError = true)
+                            stopAutomationAndService(
+                                reason = "Account blocked by Admin",
+                                stopReason = StopReason.ACCOUNT_BANNED_OR_SESSION_REPLACED_VERIFIED
+                            )
+                        }
                     }
-                    return@addSnapshotListener
+                    return@collect
                 }
-                if (isAnyEngineRunning() || isServiceRunning || isPersistedRunning(this)) {
-                    serviceScope.launch { verifyWithServerBeforeStopping(uid, docRef) }
+
+                verifiedStatus = snap.planStatus
+                verifiedExpiresAtMs = snap.expiresAtMs
+
+                if (!isAnyEngineRunning() && !isServiceRunning && !isPersistedRunning(this@AutomationForegroundService)) {
+                    return@collect
                 }
-                return@addSnapshotListener
-            }
 
-            // NEVER stop based on stale local cache snapshots
-            if (snap.metadata.isFromCache) return@addSnapshotListener
+                // Immediately verify with server when Admin sets planType == "none" / revokedAt / clears expiry
+                if (snap.isRevoked || snap.planType == "none" || snap.expiresAtMs <= 0L) {
+                    serviceScope.launch {
+                        verifyWithServerBeforeStopping(uid, docRef)
+                    }
+                    return@collect
+                }
 
-            val (status, expMs) = parsePlanFromSnap(snap)
-            verifiedStatus = status
-            verifiedExpiresAtMs = expMs
+                val currentServerNow = trueServerNowMs()
+                val isServerExpired = currentServerNow > 0L && snap.expiresAtMs > 0L && currentServerNow >= snap.expiresAtMs
+                if (!isServerExpired) {
+                    return@collect
+                }
 
-            if (!isAnyEngineRunning() && !isServiceRunning && !isPersistedRunning(this)) return@addSnapshotListener
-
-            val currentServerNow = trueServerNowMs()
-            val isServerExpired = currentServerNow > 0L && expMs > 0L && currentServerNow >= expMs
-
-            // Guard: ONLY trigger expiry check when trueServerNowMs > 0 and verified expiresAt is in the past
-            if (!isServerExpired) {
-                return@addSnapshotListener
-            }
-
-            serviceScope.launch {
-                verifyWithServerBeforeStopping(uid, docRef)
+                serviceScope.launch {
+                    verifyWithServerBeforeStopping(uid, docRef)
+                }
             }
         }
 
@@ -594,8 +603,11 @@ class AutomationForegroundService : Service() {
             val freshSnap = docRef.get(Source.SERVER).await()
             if (!freshSnap.exists()) return
 
-            val isBlocked = (freshSnap.getBoolean("isBlocked") == true) || (freshSnap.getBoolean("banned") == true)
-            if (isBlocked) {
+            // Publish verified server state to shared StateFlow so MainActivity & Dashboard sync instantly
+            SubscriptionRepository.publishUserSnapshot(uid, freshSnap)
+            val parsed = SubscriptionRepository.parseAuthoritativePlan(uid, freshSnap)
+
+            if (parsed.isBlocked) {
                 if (isAnyEngineRunning() || isServiceRunning || isPersistedRunning(this)) {
                     mainHandler.post {
                         StatsRepository.getInstance(this@AutomationForegroundService)
@@ -609,15 +621,29 @@ class AutomationForegroundService : Service() {
                 return
             }
 
+            verifiedStatus = parsed.planStatus
+            verifiedExpiresAtMs = parsed.expiresAtMs
+
+            if (parsed.isRevoked || parsed.planType == "none" || parsed.expiresAtMs <= 0L) {
+                if (isAnyEngineRunning() || isServiceRunning || isPersistedRunning(this)) {
+                    val reason = "Subscription revoked by Admin (server verified)"
+                    mainHandler.post {
+                        StatsRepository.getInstance(this@AutomationForegroundService)
+                            .appendLog("$reason — automation stopped", isError = true)
+                        stopAutomationAndService(
+                            reason = reason,
+                            stopReason = StopReason.SUBSCRIPTION_EXPIRED_VERIFIED
+                        )
+                    }
+                }
+                return
+            }
+
             if (!hasVerifiedServerTime) {
                 syncVerifiedServerOffset(uid)
             }
             val serverNow = trueServerNowMs()
-            val (status, expMs) = parsePlanFromSnap(freshSnap)
-            verifiedStatus = status
-            verifiedExpiresAtMs = expMs
-
-            val isServerExpired = serverNow > 0L && expMs > 0L && serverNow >= expMs
+            val isServerExpired = serverNow > 0L && parsed.expiresAtMs > 0L && serverNow >= parsed.expiresAtMs
 
             if (isServerExpired && (isAnyEngineRunning() || isServiceRunning || isPersistedRunning(this))) {
                 val reason = "Subscription expired (server verified)"
@@ -638,11 +664,8 @@ class AutomationForegroundService : Service() {
     }
 
     private fun parsePlanFromSnap(snap: DocumentSnapshot): Pair<String, Long> {
-        val status = (snap.getString("planStatus") ?: snap.getString("planType"))?.lowercase() ?: "free"
-        val expMs = parseFlexibleTimeMs(snap.get("planExpiresAt"))
-            ?: parseFlexibleTimeMs(snap.get("expiresAt"))
-            ?: 0L
-        return status to expMs
+        val parsed = SubscriptionRepository.parseAuthoritativePlan(monitoredUid.orEmpty(), snap)
+        return parsed.planStatus to parsed.expiresAtMs
     }
 
     private fun parseFlexibleTimeMs(raw: Any?): Long? {
@@ -1177,7 +1200,8 @@ class AutomationForegroundService : Service() {
         }
         screenStateReceiver = null
         try { safeFirebaseAuth()?.removeAuthStateListener(authStateListener) } catch (_: Exception) {}
-        subscriptionListener?.remove()
+        subscriptionMonitorJob?.cancel()
+        subscriptionMonitorJob = null
         expiryCheckJob?.cancel()
         countdownJob?.cancel()
         timerKeepAliveJob?.cancel()

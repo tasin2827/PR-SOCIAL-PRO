@@ -37,7 +37,7 @@ class SubscriptionViewModel @JvmOverloads constructor(
     }
 
     private var pendingTrialOpenedAtMs: Long = 0L
-    private var lastUserSnap: DocumentSnapshot? = null
+    private var lastPlanSnap: AuthoritativePlanSnapshot? = null
     private var lastPayments: List<PaymentRequestRecord> = emptyList()
     private var currentUid: String? = null
 
@@ -48,6 +48,8 @@ class SubscriptionViewModel @JvmOverloads constructor(
     fun bindUser(uid: String) {
         if (currentUid == uid) return
         currentUid = uid
+        SubscriptionRepository.startSharedUserListener(getApplication(), uid)
+
         viewModelScope.launch {
             val deviceId = repository.hardwareDeviceId()
             val deviceClaimed = repository.checkDeviceTrialClaimed(deviceId)
@@ -60,9 +62,20 @@ class SubscriptionViewModel @JvmOverloads constructor(
         }
 
         viewModelScope.launch {
-            repository.observeUserDocument(uid).collectLatest { snap ->
-                lastUserSnap = snap
-                recomputePlanState()
+            SubscriptionRepository.sharedServerTimeOffsetMs.collectLatest { offset ->
+                if (_state.value.serverTimeOffsetMs != offset) {
+                    _state.value = _state.value.copy(serverTimeOffsetMs = offset)
+                    recomputePlanState()
+                }
+            }
+        }
+
+        viewModelScope.launch {
+            SubscriptionRepository.sharedPlanState.collectLatest { snap ->
+                if (snap != null && snap.uid == uid) {
+                    lastPlanSnap = snap
+                    recomputePlanState()
+                }
             }
         }
 
@@ -100,7 +113,6 @@ class SubscriptionViewModel @JvmOverloads constructor(
                         safeCurrentUserEmail()
                     )
                 }
-                checkAndSelfHeal(uid)
                 recomputePlanState()
             }
         }
@@ -116,7 +128,7 @@ class SubscriptionViewModel @JvmOverloads constructor(
             val offset = repository.measureServerTimeOffsetMs(uid)
             val serverUserSnap = repository.fetchUserDocumentFromServer(uid)
             if (serverUserSnap != null) {
-                lastUserSnap = serverUserSnap
+                lastPlanSnap = SubscriptionRepository.parseAuthoritativePlan(uid, serverUserSnap)
             }
             val (pkgs, diag) = repository.fetchPackagesFromServerWithFallbacks()
             val paymentCfg = repository.fetchPaymentSettingsFromServer()
@@ -131,7 +143,6 @@ class SubscriptionViewModel @JvmOverloads constructor(
                 paymentSettings = paymentCfg,
                 syncDiagnostic = diag
             )
-            checkAndSelfHeal(uid)
             recomputePlanState()
             _isBusy.value = false
         }
@@ -142,7 +153,7 @@ class SubscriptionViewModel @JvmOverloads constructor(
         viewModelScope.launch {
             val serverUserSnap = repository.fetchUserDocumentFromServer(uid)
             if (serverUserSnap != null) {
-                lastUserSnap = serverUserSnap
+                lastPlanSnap = SubscriptionRepository.parseAuthoritativePlan(uid, serverUserSnap)
             }
             val (pkgs, diag) = repository.fetchPackagesFromServerWithFallbacks()
             val paymentCfg = repository.fetchPaymentSettingsFromServer()
@@ -161,16 +172,6 @@ class SubscriptionViewModel @JvmOverloads constructor(
             )
             recomputePlanState()
         }
-    }
-
-    private suspend fun checkAndSelfHeal(uid: String) {
-        val approved = lastPayments.firstOrNull {
-            it.status.lowercase() in setOf("approved", "accepted", "active", "verified", "completed", "success")
-        } ?: return
-        val currentExp = repository.parseFlexibleTimeMs(lastUserSnap?.get("planExpiresAt"))
-            ?: repository.parseFlexibleTimeMs(lastUserSnap?.get("expiresAt"))
-            ?: 0L
-        repository.selfHealApprovedPlan(uid, approved, currentExp)
     }
 
     fun markTelegramTrialOpened() {
@@ -209,6 +210,10 @@ class SubscriptionViewModel @JvmOverloads constructor(
             val result = repository.activateFourHourTrial(offset)
             _isBusy.value = false
             result.onSuccess { expiresAtMs ->
+                val uid = currentUid
+                if (!uid.isNullOrBlank()) {
+                    SubscriptionRepository.refreshSharedUserFromServer(getApplication(), uid)
+                }
                 val remaining = (expiresAtMs - (System.currentTimeMillis() + offset)).coerceAtLeast(0L)
                 _state.value = _state.value.copy(
                     deviceTrialClaimed = true,
@@ -253,6 +258,10 @@ class SubscriptionViewModel @JvmOverloads constructor(
             val result = repository.redeemActivationCode(code, pkg, _state.value.serverTimeOffsetMs)
             _isBusy.value = false
             result.onSuccess { msg ->
+                val uid = currentUid
+                if (!uid.isNullOrBlank()) {
+                    SubscriptionRepository.refreshSharedUserFromServer(getApplication(), uid)
+                }
                 _actionMessage.value = msg
             }.onFailure { err ->
                 _actionMessage.value = err.localizedMessage ?: "Activation code invalid."
@@ -274,21 +283,38 @@ class SubscriptionViewModel @JvmOverloads constructor(
     }
 
     private fun recomputePlanState() {
-        val snap = lastUserSnap
+        val snap = lastPlanSnap ?: SubscriptionRepository.sharedPlanState.value
         val nowMs = System.currentTimeMillis() + _state.value.serverTimeOffsetMs
-        val expiresAtMs = repository.parseFlexibleTimeMs(snap?.get("planExpiresAt"))
-            ?: repository.parseFlexibleTimeMs(snap?.get("expiresAt"))
-            ?: 0L
-        val status = (snap?.getString("planStatus") ?: snap?.getString("planType"))?.lowercase() ?: "free"
-        val pkgName = snap?.getString("activePackageName") ?: "Free Tier"
-        val hasUsedTrial = (snap?.getBoolean("hasUsedTrial") == true) || _state.value.deviceTrialClaimed
+        if (snap == null) {
+            _state.value = _state.value.copy(paymentRequests = lastPayments)
+            return
+        }
+        val hasUsedTrial = snap.hasUsedTrial || _state.value.deviceTrialClaimed
+        if (snap.isBlocked || snap.isRevoked || snap.planType == "none") {
+            _state.value = _state.value.copy(
+                isPlanActive = false,
+                planStatus = when {
+                    snap.isBlocked -> "blocked"
+                    snap.isRevoked -> "revoked"
+                    snap.expiresAtMs > 0L -> "expired"
+                    else -> "free"
+                },
+                activePackageName = "Free Tier",
+                expiresAtMs = 0L,
+                remainingTimeMs = 0L,
+                hasUsedTrial = hasUsedTrial,
+                paymentRequests = lastPayments
+            )
+            return
+        }
+        val expiresAtMs = snap.expiresAtMs
         val remaining = (expiresAtMs - nowMs).coerceAtLeast(0L)
-        val active = (status == "active" || status == "trial") && remaining > 0L
+        val active = (snap.planStatus == "active" || snap.planStatus == "trial") && remaining > 0L
 
         _state.value = _state.value.copy(
             isPlanActive = active,
-            planStatus = if (active) status else if (expiresAtMs > 0L) "expired" else "free",
-            activePackageName = if (active) pkgName else "Free Tier",
+            planStatus = if (active) snap.planStatus else if (expiresAtMs > 0L) "expired" else "free",
+            activePackageName = if (active) snap.activePackageName else "Free Tier",
             expiresAtMs = expiresAtMs,
             remainingTimeMs = remaining,
             hasUsedTrial = hasUsedTrial,

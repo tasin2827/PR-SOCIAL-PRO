@@ -123,6 +123,7 @@ import com.example.auth.UserSecurityStatus
 import com.example.automation.AutomationPreferences
 import com.example.service.AutomationForegroundService
 import com.example.stats.StatsRepository
+import com.example.subscription.SubscriptionRepository
 import com.example.subscription.SubscriptionViewModel
 import com.example.ui.components.DeveloperSupportDialog
 import com.example.ui.components.HumanTouchSpeedDialog
@@ -336,6 +337,11 @@ private fun PRSocialAppRoot(
     // Verify active session lock and Admin Ban whenever an existing session becomes active
     LaunchedEffect(currentUser?.uid) {
         val uid = currentUser?.uid
+        if (uid.isNullOrBlank()) {
+            SubscriptionRepository.stopSharedUserListener()
+        } else {
+            SubscriptionRepository.startSharedUserListener(context.applicationContext, uid)
+        }
         serverBanOverride = null
         if (!uid.isNullOrBlank()) {
             val serverSec = authRepo.fetchServerSecurityStatus(uid)
@@ -725,9 +731,29 @@ private fun MainAuthenticatedShell(
         }
     }
 
-    LaunchedEffect(subState.isPlanActive, selectedTab) {
+    LaunchedEffect(subState.isPlanActive, subState.planStatus, selectedTab) {
         if (!subState.isPlanActive && selectedTab == 1) {
             selectedTab = 0
+        }
+        if (!subState.isPlanActive && (subState.planStatus == "revoked" || subState.planStatus == "blocked")) {
+            val sharedSnap = SubscriptionRepository.sharedPlanState.value
+            if (sharedSnap != null && sharedSnap.uid == uid && !sharedSnap.isFromCache &&
+                (AutomationForegroundService.isServiceRunning ||
+                    service?.isAnyEngineRunning() == true ||
+                    AutomationForegroundService.isPersistedRunning(context))
+            ) {
+                val reason = if (subState.planStatus == "blocked") {
+                    "Account blocked by Admin"
+                } else {
+                    "Subscription revoked by Admin"
+                }
+                val stopType = if (subState.planStatus == "blocked") {
+                    AutomationForegroundService.StopReason.ACCOUNT_BANNED_OR_SESSION_REPLACED_VERIFIED
+                } else {
+                    AutomationForegroundService.StopReason.SUBSCRIPTION_EXPIRED_VERIFIED
+                }
+                onStopAutomation(reason, stopType)
+            }
         }
     }
     val fallbackBoolFlow = remember { kotlinx.coroutines.flow.MutableStateFlow(false) }

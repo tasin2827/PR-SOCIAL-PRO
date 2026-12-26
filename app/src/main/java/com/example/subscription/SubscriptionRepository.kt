@@ -19,11 +19,18 @@ import com.google.firebase.firestore.MetadataChanges
 import com.google.firebase.firestore.SetOptions
 import com.google.firebase.firestore.Source
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
+import com.google.firebase.firestore.ListenerRegistration
 import java.io.ByteArrayOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -32,6 +39,33 @@ import java.util.TimeZone
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.round
+
+data class AuthoritativePlanSnapshot(
+    val uid: String = "",
+    val isFromCache: Boolean = true,
+    val exists: Boolean = false,
+    val isBlocked: Boolean = false,
+    val isRevoked: Boolean = false,
+    val planType: String = "none",
+    val planStatus: String = "none",
+    val activePackageName: String = "Free Tier",
+    val expiresAtMs: Long = 0L,
+    val revokedAtMs: Long = 0L,
+    val updatedAtMs: Long = 0L,
+    val hasUsedTrial: Boolean = false,
+    val rawDoc: DocumentSnapshot? = null
+) {
+    fun isExplicitlyInactive(): Boolean {
+        return isBlocked ||
+            isRevoked ||
+            planType == "none" ||
+            planStatus == "none" ||
+            planStatus == "revoked" ||
+            planStatus == "expired" ||
+            planStatus == "free" ||
+            expiresAtMs <= 0L
+    }
+}
 
 class SubscriptionRepository(
     private val context: Context,
@@ -47,6 +81,268 @@ class SubscriptionRepository(
         private val PACKAGE_COLLECTIONS = listOf(
             "packages", "plans", "subscription_packages", "app_packages", "app_config", "settings"
         )
+
+        private val sharedLock = Any()
+        private val _sharedPlanState = MutableStateFlow<AuthoritativePlanSnapshot?>(null)
+        val sharedPlanState: StateFlow<AuthoritativePlanSnapshot?> = _sharedPlanState.asStateFlow()
+
+        private val _sharedServerTimeOffsetMs = MutableStateFlow(0L)
+        val sharedServerTimeOffsetMs: StateFlow<Long> = _sharedServerTimeOffsetMs.asStateFlow()
+
+        private var sharedUserListener: ListenerRegistration? = null
+        private var sharedListenedUid: String? = null
+        private val sharedScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+        fun updateSharedServerTimeOffset(offsetMs: Long) {
+            _sharedServerTimeOffsetMs.value = offsetMs
+        }
+
+        fun startSharedUserListener(context: Context, uid: String?) {
+            if (uid.isNullOrBlank()) {
+                stopSharedUserListener()
+                return
+            }
+            val appCtx = context.applicationContext
+            synchronized(sharedLock) {
+                if (sharedListenedUid == uid && sharedUserListener != null) return
+                sharedUserListener?.remove()
+                sharedUserListener = null
+                sharedListenedUid = uid
+                if (_sharedPlanState.value?.uid != uid) {
+                    _sharedPlanState.value = null
+                }
+                val firestore = FirebaseBootstrap.firestore(appCtx) ?: return
+                val ref = firestore.collection("users").document(uid)
+                sharedUserListener = ref.addSnapshotListener(MetadataChanges.INCLUDE) { snap, err ->
+                    // NEVER revoke/clear on transient offline, UNAVAILABLE, or timeout errors
+                    if (err != null) {
+                        handleFirestoreError(err, OperationType.GET, ref.path)
+                        return@addSnapshotListener
+                    }
+                    if (snap == null) return@addSnapshotListener
+                    publishUserSnapshot(uid, snap)
+                }
+            }
+        }
+
+        fun stopSharedUserListener() {
+            synchronized(sharedLock) {
+                sharedUserListener?.remove()
+                sharedUserListener = null
+                sharedListenedUid = null
+                _sharedPlanState.value = null
+            }
+        }
+
+        fun publishUserSnapshot(uid: String, snap: DocumentSnapshot) {
+            if (uid.isBlank()) return
+            val parsed = parseAuthoritativePlan(uid, snap)
+            val current = _sharedPlanState.value
+            // Never let a stale local cache snapshot overwrite an already-verified server snapshot for the same user
+            if (parsed.isFromCache && current != null && current.uid == uid && !current.isFromCache) {
+                return
+            }
+            // If cached and document doesn't exist locally yet, ignore so UI doesn't flash revoked offline
+            if (parsed.isFromCache && !parsed.exists) {
+                return
+            }
+            _sharedPlanState.value = parsed
+        }
+
+        suspend fun refreshSharedUserFromServer(context: Context, uid: String): AuthoritativePlanSnapshot? {
+            if (uid.isBlank()) return null
+            val firestore = FirebaseBootstrap.firestore(context.applicationContext) ?: return null
+            return try {
+                val snap = firestore.collection("users").document(uid).get(Source.SERVER).await()
+                val parsed = parseAuthoritativePlan(uid, snap)
+                _sharedPlanState.value = parsed
+                parsed
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        fun parseAuthoritativePlan(uid: String, doc: DocumentSnapshot): AuthoritativePlanSnapshot {
+            val isFromCache = doc.metadata.isFromCache
+            if (!doc.exists()) {
+                return AuthoritativePlanSnapshot(
+                    uid = uid,
+                    isFromCache = isFromCache,
+                    exists = false,
+                    planType = "none",
+                    planStatus = "free",
+                    activePackageName = "Free Tier",
+                    expiresAtMs = 0L,
+                    rawDoc = doc
+                )
+            }
+
+            val isBlocked = (doc.getBoolean("isBlocked") == true) || (doc.getBoolean("banned") == true)
+            val rawPlanType = doc.getString("planType")?.trim()?.lowercase(Locale.US).orEmpty()
+            val rawPlanStatus = doc.getString("planStatus")?.trim()?.lowercase(Locale.US).orEmpty()
+            val revokedAtMs = parseExpiryMillis(doc.get("revokedAt")) ?: 0L
+            val updatedAtMs = parseExpiryMillis(doc.get("updatedAt")) ?: 0L
+            val hasUsedTrial = doc.getBoolean("hasUsedTrial") == true
+
+            val expPrimary = parseExpiryMillis(doc.get("expiresAt"))
+            val expSecondary = parseExpiryMillis(doc.get("planExpiresAt"))
+
+            val explicitlyNone = rawPlanType == "none" ||
+                rawPlanType == "revoked" ||
+                rawPlanStatus == "none" ||
+                rawPlanStatus == "revoked"
+            val explicitlyActive = !explicitlyNone && (
+                rawPlanType == "active" ||
+                    rawPlanType == "trial" ||
+                    rawPlanStatus == "active" ||
+                    rawPlanStatus == "trial"
+                )
+            val rawExpMs = when {
+                expPrimary != null && expSecondary != null -> maxOf(expPrimary, expSecondary)
+                else -> expPrimary ?: expSecondary ?: 0L
+            }
+            val reapprovedAfterRevoke = revokedAtMs > 0L &&
+                updatedAtMs > revokedAtMs &&
+                explicitlyActive &&
+                rawExpMs > 0L
+            val isRevoked = explicitlyNone || (revokedAtMs > 0L && !reapprovedAfterRevoke)
+
+            if (isBlocked) {
+                return AuthoritativePlanSnapshot(
+                    uid = uid,
+                    isFromCache = isFromCache,
+                    exists = true,
+                    isBlocked = true,
+                    isRevoked = true,
+                    planType = "none",
+                    planStatus = "blocked",
+                    activePackageName = "Free Tier",
+                    expiresAtMs = 0L,
+                    revokedAtMs = revokedAtMs,
+                    updatedAtMs = updatedAtMs,
+                    hasUsedTrial = hasUsedTrial,
+                    rawDoc = doc
+                )
+            }
+
+            if (isRevoked) {
+                return AuthoritativePlanSnapshot(
+                    uid = uid,
+                    isFromCache = isFromCache,
+                    exists = true,
+                    isBlocked = false,
+                    isRevoked = true,
+                    planType = "none",
+                    planStatus = "revoked",
+                    activePackageName = "Free Tier",
+                    expiresAtMs = 0L,
+                    revokedAtMs = revokedAtMs,
+                    updatedAtMs = updatedAtMs,
+                    hasUsedTrial = hasUsedTrial,
+                    rawDoc = doc
+                )
+            }
+
+            if (rawExpMs <= 0L || !explicitlyActive) {
+                return AuthoritativePlanSnapshot(
+                    uid = uid,
+                    isFromCache = isFromCache,
+                    exists = true,
+                    isBlocked = false,
+                    isRevoked = false,
+                    planType = "none",
+                    planStatus = if (rawExpMs > 0L) "expired" else "free",
+                    activePackageName = "Free Tier",
+                    expiresAtMs = rawExpMs,
+                    revokedAtMs = revokedAtMs,
+                    updatedAtMs = updatedAtMs,
+                    hasUsedTrial = hasUsedTrial,
+                    rawDoc = doc
+                )
+            }
+
+            val resolvedStatus = rawPlanStatus.takeIf { it == "active" || it == "trial" }
+                ?: rawPlanType.takeIf { it == "active" || it == "trial" }
+                ?: "active"
+            val pkgName = doc.getString("activePackageName")
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?: if (resolvedStatus == "trial") "4-Hour Free Trial" else "Pro Plan"
+
+            return AuthoritativePlanSnapshot(
+                uid = uid,
+                isFromCache = isFromCache,
+                exists = true,
+                isBlocked = false,
+                isRevoked = false,
+                planType = resolvedStatus,
+                planStatus = resolvedStatus,
+                activePackageName = pkgName,
+                expiresAtMs = rawExpMs,
+                revokedAtMs = revokedAtMs,
+                updatedAtMs = updatedAtMs,
+                hasUsedTrial = hasUsedTrial,
+                rawDoc = doc
+            )
+        }
+
+        fun parseExpiryMillis(raw: Any?): Long? {
+            return when (raw) {
+                is Timestamp -> raw.toDate().time
+                is Double -> {
+                    if (!raw.isFinite() || raw <= 0.0) null
+                    else {
+                        val v = raw.toLong()
+                        if (v in 1L..9_999_999_999L) v * 1000L else v
+                    }
+                }
+                is Float -> {
+                    if (!raw.isFinite() || raw <= 0f) null
+                    else {
+                        val v = raw.toLong()
+                        if (v in 1L..9_999_999_999L) v * 1000L else v
+                    }
+                }
+                is Number -> {
+                    val v = raw.toLong()
+                    if (v <= 0L) null
+                    else if (v in 1L..9_999_999_999L) v * 1000L else v
+                }
+                is String -> {
+                    val trimmed = raw.trim()
+                    if (trimmed.isEmpty()) return null
+                    trimmed.toLongOrNull()?.let { v ->
+                        return if (v <= 0L) null
+                        else if (v in 1L..9_999_999_999L) v * 1000L else v
+                    }
+                    trimmed.toDoubleOrNull()?.takeIf { it.isFinite() && it > 0.0 }?.let { d ->
+                        val v = d.toLong()
+                        return if (v in 1L..9_999_999_999L) v * 1000L else v
+                    }
+                    val patterns = listOf(
+                        "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",
+                        "yyyy-MM-dd'T'HH:mm:ss'Z'",
+                        "yyyy-MM-dd'T'HH:mm:ssXXX",
+                        "yyyy-MM-dd'T'HH:mm:ss.SSSXXX",
+                        "yyyy-MM-dd HH:mm:ss",
+                        "yyyy-MM-dd"
+                    )
+                    for (p in patterns) {
+                        try {
+                            val sdf = SimpleDateFormat(p, Locale.US).apply {
+                                timeZone = TimeZone.getTimeZone("UTC")
+                            }
+                            sdf.parse(trimmed)?.let { return it.time }
+                        } catch (_: Exception) {
+                        }
+                    }
+                    null
+                }
+                else -> null
+            }
+        }
     }
 
     private fun requireUid(): String =
@@ -84,11 +380,13 @@ class SubscriptionRepository(
             val after = System.currentTimeMillis()
             val serverMs = snap.getTimestamp("serverPing")?.toDate()?.time ?: return 0L
             val localMid = (before + after) / 2L
-            serverMs - localMid
+            val offset = serverMs - localMid
+            updateSharedServerTimeOffset(offset)
+            offset
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
-            0L
+            _sharedServerTimeOffsetMs.value
         }
     }
 
@@ -105,6 +403,9 @@ class SubscriptionRepository(
                 handleFirestoreError(err, OperationType.GET, ref.path)
                 return@addSnapshotListener
             }
+            if (snap != null) {
+                publishUserSnapshot(uid, snap)
+            }
             trySend(snap)
         }
         awaitClose { reg.remove() }
@@ -113,7 +414,9 @@ class SubscriptionRepository(
     suspend fun fetchUserDocumentFromServer(uid: String): DocumentSnapshot? {
         val firestore = db ?: return null
         return try {
-            firestore.collection("users").document(uid).get(Source.SERVER).await()
+            val snap = firestore.collection("users").document(uid).get(Source.SERVER).await()
+            publishUserSnapshot(uid, snap)
+            snap
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
@@ -481,40 +784,17 @@ class SubscriptionRepository(
         }
     }
 
+    /**
+     * Disabled as a plan-unlock override: users/{uid} is the single authoritative source of truth.
+     * Old "approved" payment_requests documents MUST NEVER re-enable a plan when Admin sets
+     * planType == "none", sets revokedAt, blocks the user, or clears expiresAt/planExpiresAt.
+     */
+    @Suppress("UNUSED_PARAMETER")
     suspend fun selfHealApprovedPlan(
         uid: String,
         request: PaymentRequestRecord,
         currentExpiresAtMs: Long
-    ): Result<Unit> {
-        if (request.status.lowercase() !in APPROVED_STATUSES) return Result.success(Unit)
-        val baseTime = maxOf(request.updatedAtMs, request.createdAtMs, System.currentTimeMillis())
-        val computedExpiry = request.explicitExpiresAtMs
-            ?: (baseTime + request.durationDays.coerceAtLeast(1) * 86_400_000L)
-        if (computedExpiry <= currentExpiresAtMs) return Result.success(Unit)
-
-        val firestore = db ?: return Result.failure(IllegalStateException("Firebase not initialized."))
-        val userRef = firestore.collection("users").document(uid)
-        val expiryTimestamp = Timestamp(Date(computedExpiry))
-        return try {
-            userRef.update(
-                mapOf(
-                    "planStatus" to "active",
-                    "planType" to "active",
-                    "activePackageName" to request.packageName.take(100),
-                    "planExpiresAt" to expiryTimestamp,
-                    "expiresAt" to expiryTimestamp,
-                    "approvedRequestId" to request.id,
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, userRef.path)
-            Result.failure(e)
-        }
-    }
+    ): Result<Unit> = Result.success(Unit)
 
     suspend fun activateFourHourTrial(serverOffsetMs: Long = 0L): Result<Long> {
         val firestore = db ?: return Result.failure(IllegalStateException("Firebase not initialized."))
@@ -939,36 +1219,5 @@ class SubscriptionRepository(
         )
     }
 
-    fun parseFlexibleTimeMs(raw: Any?): Long? {
-        return when (raw) {
-            is Timestamp -> raw.toDate().time
-            is Number -> {
-                val v = raw.toLong()
-                if (v in 1L..9_999_999_999L) v * 1000L else v
-            }
-            is String -> {
-                val trimmed = raw.trim()
-                trimmed.toLongOrNull()?.let { v ->
-                    return if (v in 1L..9_999_999_999L) v * 1000L else v
-                }
-                val patterns = listOf(
-                    "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",
-                    "yyyy-MM-dd'T'HH:mm:ss'Z'",
-                    "yyyy-MM-dd HH:mm:ss",
-                    "yyyy-MM-dd"
-                )
-                for (p in patterns) {
-                    try {
-                        val sdf = SimpleDateFormat(p, Locale.US).apply {
-                            timeZone = TimeZone.getTimeZone("UTC")
-                        }
-                        sdf.parse(trimmed)?.let { return it.time }
-                    } catch (_: Exception) {
-                    }
-                }
-                null
-            }
-            else -> null
-        }
-    }
+    fun parseFlexibleTimeMs(raw: Any?): Long? = parseExpiryMillis(raw)
 }
