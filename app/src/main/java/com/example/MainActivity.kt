@@ -20,13 +20,17 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -48,6 +52,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import android.app.Application
 import androidx.lifecycle.ViewModel
@@ -88,6 +93,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
@@ -95,6 +101,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.delay
@@ -410,43 +417,133 @@ private fun PRSocialAppRoot(
         }
     }
 
-    val user = currentUser
-    if (user == null) {
-        val authVm: AuthViewModel = viewModel()
-        AuthScreen(
-            viewModel = authVm,
-            initialDeviceError = deviceGateError,
-            onClearDeviceError = { deviceGateError = null }
-        )
-    } else if (effectiveBlocked) {
-        SuspendedAccountScreen(
-            banReason = effectiveBanReason,
-            onSignOut = {
-                onStopAutomation(
-                    "Account blocked by Admin",
-                    AutomationForegroundService.StopReason.ACCOUNT_BANNED_OR_SESSION_REPLACED_VERIFIED
-                )
-                uiScope.launch { authRepo.clearSessionAndSignOut(user.uid) }
-            }
-        )
-    } else {
-        key(user.uid) {
-            MainAuthenticatedShell(
-                uid = user.uid,
-                email = user.email ?: "user@prsocial.app",
-                displayName = user.displayName.orEmpty(),
-                service = service,
-                onStartAutomation = onStartAutomation,
-                onStopAutomation = onStopAutomation,
-                onMoveToBack = onMoveToBack,
+    var showEntryReveal by remember { mutableStateOf(true) }
+    LaunchedEffect(Unit) {
+        delay(650L)
+        showEntryReveal = false
+    }
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        val user = currentUser
+        if (user == null) {
+            val authVm: AuthViewModel = viewModel()
+            AuthScreen(
+                viewModel = authVm,
+                initialDeviceError = deviceGateError,
+                onClearDeviceError = { deviceGateError = null }
+            )
+        } else if (effectiveBlocked) {
+            SuspendedAccountScreen(
+                banReason = effectiveBanReason,
                 onSignOut = {
                     onStopAutomation(
-                        "User signed out",
-                        AutomationForegroundService.StopReason.USER_MANUAL_STOP
+                        "Account blocked by Admin",
+                        AutomationForegroundService.StopReason.ACCOUNT_BANNED_OR_SESSION_REPLACED_VERIFIED
                     )
                     uiScope.launch { authRepo.clearSessionAndSignOut(user.uid) }
                 }
             )
+        } else {
+            key(user.uid) {
+                MainAuthenticatedShell(
+                    uid = user.uid,
+                    email = user.email ?: "user@prsocial.app",
+                    displayName = user.displayName.orEmpty(),
+                    service = service,
+                    onStartAutomation = onStartAutomation,
+                    onStopAutomation = onStopAutomation,
+                    onMoveToBack = onMoveToBack,
+                    onSignOut = {
+                        onStopAutomation(
+                            "User signed out",
+                            AutomationForegroundService.StopReason.USER_MANUAL_STOP
+                        )
+                        uiScope.launch { authRepo.clearSessionAndSignOut(user.uid) }
+                    }
+                )
+            }
+        }
+
+        AnimatedVisibility(
+            visible = showEntryReveal,
+            enter = fadeIn(animationSpec = tween(120)),
+            exit = fadeOut(animationSpec = tween(260, easing = FastOutSlowInEasing)),
+            modifier = Modifier.fillMaxSize()
+        ) {
+            val logoScale = remember { Animatable(0.85f) }
+            val textAlpha = remember { Animatable(0f) }
+            val glowAlpha = remember { Animatable(0.22f) }
+            LaunchedEffect(Unit) {
+                launch {
+                    logoScale.animateTo(1f, animationSpec = spring(dampingRatio = 0.72f, stiffness = 360f))
+                }
+                launch {
+                    glowAlpha.animateTo(0.55f, animationSpec = tween(360, easing = FastOutSlowInEasing))
+                }
+                launch {
+                    delay(80L)
+                    textAlpha.animateTo(1f, animationSpec = tween(280, easing = FastOutSlowInEasing))
+                }
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color(0xFF060913)),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Box(
+                            modifier = Modifier
+                                .size(132.dp)
+                                .graphicsLayer {
+                                    alpha = glowAlpha.value
+                                    scaleX = logoScale.value * 1.15f
+                                    scaleY = logoScale.value * 1.15f
+                                }
+                                .clip(CircleShape)
+                                .background(
+                                    Brush.radialGradient(
+                                        colors = listOf(
+                                            ButtonBlueLight.copy(alpha = 0.55f),
+                                            ButtonBlueGlow.copy(alpha = 0.12f),
+                                            Color.Transparent
+                                        )
+                                    )
+                                )
+                        )
+                        PrBrandBadge(
+                            size = 64.dp,
+                            modifier = Modifier.graphicsLayer {
+                                scaleX = logoScale.value
+                                scaleY = logoScale.value
+                            }
+                        )
+                    }
+                    Spacer(Modifier.size(16.dp))
+                    Text(
+                        text = "PR Social Pro",
+                        style = MaterialTheme.typography.headlineSmall.copy(
+                            fontFamily = com.example.ui.theme.PlusJakartaFamily,
+                            color = TextPrimary,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 0.3.sp
+                        ),
+                        modifier = Modifier.graphicsLayer { alpha = textAlpha.value }
+                    )
+                    Spacer(Modifier.size(4.dp))
+                    Text(
+                        text = "Smart Automation Suite",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFamily = com.example.ui.theme.PlusJakartaFamily,
+                            color = ButtonBlueGlow,
+                            fontWeight = FontWeight.Medium,
+                            letterSpacing = 0.2.sp
+                        ),
+                        modifier = Modifier.graphicsLayer { alpha = textAlpha.value }
+                    )
+                }
+            }
         }
     }
 
@@ -1018,7 +1115,9 @@ private fun MainAuthenticatedShell(
             AnimatedContent(
                 targetState = selectedTab,
                 transitionSpec = {
-                    fadeIn(animationSpec = tween(180)) togetherWith fadeOut(animationSpec = tween(140))
+                    (fadeIn(animationSpec = tween(260, easing = FastOutSlowInEasing)) +
+                        slideInVertically(animationSpec = tween(260, easing = FastOutSlowInEasing)) { it / 28 }) togetherWith
+                        fadeOut(animationSpec = tween(180))
                 },
                 label = "main_tab_anim"
             ) { tab ->

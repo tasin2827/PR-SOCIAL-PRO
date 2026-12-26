@@ -4,18 +4,23 @@ import android.graphics.BitmapFactory
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -75,6 +80,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -82,6 +88,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -121,6 +128,7 @@ import com.example.ui.theme.DashboardCardColor
 import com.example.ui.theme.EmeraldActive
 import com.example.ui.theme.ObsidianBackground
 import com.example.ui.theme.ObsidianCardSolid
+import com.example.ui.theme.PlusJakartaFamily
 import com.example.ui.theme.SunsetBorderBrush
 import com.example.ui.theme.SunsetGold
 import com.example.ui.theme.TabularNumericStyle
@@ -341,7 +349,7 @@ fun AutomationScreen(
                 .padding(horizontal = 10.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            // Top Control Row: Split · N Profiles | + Clone | Start/Stop All | ⋮
+            // Top Control Row: Split · N | + Clone | Start/Stop All | ⋮
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -349,34 +357,35 @@ fun AutomationScreen(
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier.weight(1f)
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
                     Row(
                         modifier = Modifier
                             .testTag("automation_split_count_pill")
-                            .heightIn(min = 40.dp)
+                            .heightIn(min = 38.dp)
                             .clip(RoundedCornerShape(999.dp))
                             .background(DashboardCardColor)
                             .border(1.dp, ButtonBlueLight.copy(alpha = 0.7f), RoundedCornerShape(999.dp))
-                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                            .padding(horizontal = 8.dp, vertical = 5.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         Icon(
                             imageVector = Icons.Filled.GridView,
                             contentDescription = "Split Grid",
                             tint = ButtonBlueGlow,
-                            modifier = Modifier.size(16.dp)
+                            modifier = Modifier.size(15.dp)
                         )
                         Text(
-                            text = "Split · $totalProfiles ${if (totalProfiles == 1) "Profile" else "Profiles"}",
+                            text = "Split · $totalProfiles",
                             style = MaterialTheme.typography.labelMedium.copy(
+                                fontFamily = PlusJakartaFamily,
                                 color = TextPrimary,
-                                fontWeight = FontWeight.Bold
+                                fontWeight = FontWeight.SemiBold,
+                                letterSpacing = 0.1.sp
                             ),
                             maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            softWrap = false
                         )
                     }
 
@@ -384,7 +393,7 @@ fun AutomationScreen(
                         modifier = Modifier
                             .testTag("automation_add_clone_btn")
                             .minimumInteractiveComponentSize()
-                            .heightIn(min = 40.dp)
+                            .heightIn(min = 38.dp)
                             .clip(RoundedCornerShape(999.dp))
                             .background(DashboardCardColor)
                             .border(1.dp, ChipSlateBorder, RoundedCornerShape(999.dp))
@@ -401,30 +410,33 @@ fun AutomationScreen(
                                     resumeTick++
                                 }
                             }
-                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                            .padding(horizontal = 9.dp, vertical = 5.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                        horizontalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
                         Icon(
                             imageVector = Icons.Filled.Add,
                             contentDescription = "Add Clone",
                             tint = ButtonBlueGlow,
-                            modifier = Modifier.size(16.dp)
+                            modifier = Modifier.size(15.dp)
                         )
                         Text(
                             text = "Clone",
                             style = MaterialTheme.typography.labelSmall.copy(
+                                fontFamily = PlusJakartaFamily,
                                 color = ButtonBlueGlow,
-                                fontWeight = FontWeight.Bold
+                                fontWeight = FontWeight.SemiBold,
+                                letterSpacing = 0.1.sp
                             ),
-                            maxLines = 1
+                            maxLines = 1,
+                            softWrap = false
                         )
                     }
                 }
 
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
                     val startAllBg = if (anyProfileRunning) {
                         CrimsonError.copy(alpha = 0.16f)
@@ -435,7 +447,7 @@ fun AutomationScreen(
                         modifier = Modifier
                             .testTag("automation_start_stop_all_btn")
                             .minimumInteractiveComponentSize()
-                            .heightIn(min = 40.dp)
+                            .heightIn(min = 38.dp)
                             .clip(RoundedCornerShape(999.dp))
                             .then(
                                 if (anyProfileRunning) {
@@ -462,23 +474,26 @@ fun AutomationScreen(
                                 }
                                 resumeTick++
                             }
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        horizontalArrangement = Arrangement.spacedBy(3.dp)
                     ) {
                         Icon(
                             imageVector = if (anyProfileRunning) Icons.Filled.Stop else Icons.Filled.PlayArrow,
                             contentDescription = if (anyProfileRunning) "Stop All" else "Start All",
                             tint = if (anyProfileRunning) CrimsonError else Color.White,
-                            modifier = Modifier.size(16.dp)
+                            modifier = Modifier.size(15.dp)
                         )
                         Text(
                             text = if (anyProfileRunning) "Stop All" else "Start All",
                             style = MaterialTheme.typography.labelSmall.copy(
+                                fontFamily = PlusJakartaFamily,
                                 color = if (anyProfileRunning) CrimsonError else Color.White,
-                                fontWeight = FontWeight.Bold
+                                fontWeight = FontWeight.SemiBold,
+                                letterSpacing = 0.1.sp
                             ),
-                            maxLines = 1
+                            maxLines = 1,
+                            softWrap = false
                         )
                     }
 
@@ -553,103 +568,222 @@ fun AutomationScreen(
                 }
             }
 
-            // 2-Column Scrollable Split Grid: Main (#0) + All Clones (#1..#30)
-            LazyVerticalGrid(
-                columns = GridCells.Fixed(2),
+            // Dynamic Profile Grid Layout: 1 = Full, 2 = 50/50, 3 = 1+2, 4 = 2×2, 5+ = Scrollable 2-Col (250.dp)
+            val mainCardContent: @Composable (Modifier) -> Unit = { cardMod ->
+                val mainStateText = when (engineState.status) {
+                    EngineStatus.RUNNING -> "Running"
+                    EngineStatus.PAUSED_LOGIN, EngineStatus.PAUSED_CAPTCHA -> "Paused"
+                    EngineStatus.IDLE -> "Stopped"
+                }
+                val mainDot = when (engineState.status) {
+                    EngineStatus.RUNNING -> EmeraldActive
+                    EngineStatus.PAUSED_LOGIN, EngineStatus.PAUSED_CAPTCHA -> AmberWarning
+                    EngineStatus.IDLE -> ButtonBlueGlow
+                }
+                SplitProfileCard(
+                    serialBadge = "#0",
+                    profileTitle = "Main",
+                    statusLabel = mainStateText,
+                    dotColor = mainDot,
+                    isRunning = isMainRunning,
+                    followsDone = stats.todayIgTasks,
+                    secondaryText = stats.siteBalanceText,
+                    proxyActive = false,
+                    previewBitmap = mainPreview,
+                    fallbackStep = engineState.stepText,
+                    canDelete = false,
+                    canOpenSettings = false,
+                    onCardClick = { showSingleMainView = true },
+                    onToggleRun = {
+                        if (isMainRunning) onStopRequested()
+                        else onStartRequested(stats.selectedHours)
+                    },
+                    onOpenBig = { showSingleMainView = true },
+                    onOpenSettings = {},
+                    onDelete = {},
+                    testTag = "split_card_main_0",
+                    modifier = cardMod
+                )
+            }
+
+            val cloneCardContent: @Composable (CloneProfile, Modifier) -> Unit = { profile, cardMod ->
+                val status = statuses[profile.slotId] ?: CloneLiveStatus(slotId = profile.slotId)
+                val proxyCfg = proxies[profile.slotId] ?: CloneProxyConfig()
+                val proxyActive = proxyCfg.proxyEnabled && proxyCfg.isConfigured()
+                val proxyDown = proxyCfg.proxyEnabled && status.isProxyDown
+                val dotColor = when {
+                    proxyDown -> AmberWarning
+                    status.isRunning -> EmeraldActive
+                    else -> ButtonBlueGlow
+                }
+                val stateLabel = when {
+                    proxyDown -> "Proxy Down"
+                    status.isRunning -> "Running"
+                    status.stateLabel == "Proxy Required" -> "Stopped"
+                    else -> status.stateLabel
+                }
+                val secondaryText = if (proxyCfg.proxyEnabled && status.verifiedIp.isNotBlank()) {
+                    status.verifiedIp
+                } else {
+                    status.balanceText
+                }
+                SplitProfileCard(
+                    serialBadge = "#${profile.slotId}",
+                    profileTitle = profile.name,
+                    statusLabel = stateLabel,
+                    dotColor = dotColor,
+                    isRunning = status.isRunning,
+                    followsDone = status.followsDone,
+                    secondaryText = secondaryText,
+                    proxyActive = proxyActive,
+                    previewBitmap = clonePreviews[profile.slotId],
+                    fallbackStep = status.stepText,
+                    canDelete = true,
+                    canOpenSettings = true,
+                    onCardClick = { CloneSlotsRegistry.launchWorkspace(context, profile.slotId) },
+                    onToggleRun = {
+                        if (status.isRunning) {
+                            CloneSlotsRegistry.stopCloneService(context, profile.slotId, "Stopped from Split Grid")
+                        } else {
+                            CloneSlotsRegistry.startCloneService(context, profile.slotId, stats.selectedHours)
+                        }
+                        resumeTick++
+                    },
+                    onOpenBig = { CloneSlotsRegistry.launchWorkspace(context, profile.slotId) },
+                    onOpenSettings = { settingsSlotId = profile.slotId },
+                    onDelete = { deleteTarget = profile },
+                    testTag = "split_card_clone_${profile.slotId}",
+                    modifier = cardMod
+                )
+            }
+
+            BoxWithConstraints(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f),
-                contentPadding = PaddingValues(bottom = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    .weight(1f)
             ) {
-                // Card #0: Main Profile
-                item(key = "main_profile_0") {
-                    val mainStateText = when (engineState.status) {
-                        EngineStatus.RUNNING -> "Running"
-                        EngineStatus.PAUSED_LOGIN, EngineStatus.PAUSED_CAPTCHA -> "Paused"
-                        EngineStatus.IDLE -> "Stopped"
+                when (totalProfiles) {
+                    1 -> {
+                        mainCardContent(Modifier.fillMaxSize())
                     }
-                    val mainDot = when (engineState.status) {
-                        EngineStatus.RUNNING -> EmeraldActive
-                        EngineStatus.PAUSED_LOGIN, EngineStatus.PAUSED_CAPTCHA -> AmberWarning
-                        EngineStatus.IDLE -> ButtonBlueGlow
+                    2 -> {
+                        Column(
+                            modifier = Modifier.fillMaxSize(),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            mainCardContent(
+                                Modifier
+                                    .weight(1f)
+                                    .fillMaxWidth()
+                            )
+                            cloneCardContent(
+                                profiles[0],
+                                Modifier
+                                    .weight(1f)
+                                    .fillMaxWidth()
+                            )
+                        }
                     }
-                    SplitProfileCard(
-                        serialBadge = "#0",
-                        profileTitle = "Main",
-                        statusLabel = mainStateText,
-                        dotColor = mainDot,
-                        isRunning = isMainRunning,
-                        followsDone = stats.todayIgTasks,
-                        secondaryText = stats.siteBalanceText,
-                        proxyActive = false,
-                        previewBitmap = mainPreview,
-                        fallbackStep = engineState.stepText,
-                        canDelete = false,
-                        canOpenSettings = false,
-                        onCardClick = { showSingleMainView = true },
-                        onToggleRun = {
-                            if (isMainRunning) onStopRequested()
-                            else onStartRequested(stats.selectedHours)
-                        },
-                        onOpenBig = { showSingleMainView = true },
-                        onOpenSettings = {},
-                        onDelete = {},
-                        testTag = "split_card_main_0"
-                    )
-                }
-
-                // Cards #1..#30: Isolated Multi-Process Clones
-                items(profiles, key = { it.slotId }) { profile ->
-                    val status = statuses[profile.slotId] ?: CloneLiveStatus(slotId = profile.slotId)
-                    val proxyCfg = proxies[profile.slotId] ?: CloneProxyConfig()
-                    val proxyActive = proxyCfg.proxyEnabled && proxyCfg.isConfigured()
-                    val proxyDown = proxyCfg.proxyEnabled && status.isProxyDown
-                    val dotColor = when {
-                        proxyDown -> AmberWarning
-                        status.isRunning -> EmeraldActive
-                        else -> ButtonBlueGlow
-                    }
-                    val stateLabel = when {
-                        proxyDown -> "Proxy Down"
-                        status.isRunning -> "Running"
-                        status.stateLabel == "Proxy Required" -> "Stopped"
-                        else -> status.stateLabel
-                    }
-                    val secondaryText = if (proxyCfg.proxyEnabled && status.verifiedIp.isNotBlank()) {
-                        status.verifiedIp
-                    } else {
-                        status.balanceText
-                    }
-
-                    SplitProfileCard(
-                        serialBadge = "#${profile.slotId}",
-                        profileTitle = profile.name,
-                        statusLabel = stateLabel,
-                        dotColor = dotColor,
-                        isRunning = status.isRunning,
-                        followsDone = status.followsDone,
-                        secondaryText = secondaryText,
-                        proxyActive = proxyActive,
-                        previewBitmap = clonePreviews[profile.slotId],
-                        fallbackStep = status.stepText,
-                        canDelete = true,
-                        canOpenSettings = true,
-                        onCardClick = { CloneSlotsRegistry.launchWorkspace(context, profile.slotId) },
-                        onToggleRun = {
-                            if (status.isRunning) {
-                                CloneSlotsRegistry.stopCloneService(context, profile.slotId, "Stopped from Split Grid")
-                            } else {
-                                CloneSlotsRegistry.startCloneService(context, profile.slotId, stats.selectedHours)
+                    3 -> {
+                        Column(
+                            modifier = Modifier.fillMaxSize(),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            mainCardContent(
+                                Modifier
+                                    .weight(1f)
+                                    .fillMaxWidth()
+                            )
+                            Row(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                cloneCardContent(
+                                    profiles[0],
+                                    Modifier
+                                        .weight(1f)
+                                        .fillMaxHeight()
+                                )
+                                cloneCardContent(
+                                    profiles[1],
+                                    Modifier
+                                        .weight(1f)
+                                        .fillMaxHeight()
+                                )
                             }
-                            resumeTick++
-                        },
-                        onOpenBig = { CloneSlotsRegistry.launchWorkspace(context, profile.slotId) },
-                        onOpenSettings = { settingsSlotId = profile.slotId },
-                        onDelete = { deleteTarget = profile },
-                        testTag = "split_card_clone_${profile.slotId}"
-                    )
+                        }
+                    }
+                    4 -> {
+                        Column(
+                            modifier = Modifier.fillMaxSize(),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                mainCardContent(
+                                    Modifier
+                                        .weight(1f)
+                                        .fillMaxHeight()
+                                )
+                                cloneCardContent(
+                                    profiles[0],
+                                    Modifier
+                                        .weight(1f)
+                                        .fillMaxHeight()
+                                )
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                cloneCardContent(
+                                    profiles[1],
+                                    Modifier
+                                        .weight(1f)
+                                        .fillMaxHeight()
+                                )
+                                cloneCardContent(
+                                    profiles[2],
+                                    Modifier
+                                        .weight(1f)
+                                        .fillMaxHeight()
+                                )
+                            }
+                        }
+                    }
+                    else -> {
+                        LazyVerticalGrid(
+                            columns = GridCells.Fixed(2),
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(bottom = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            item(key = "main_profile_0") {
+                                mainCardContent(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .height(250.dp)
+                                )
+                            }
+                            items(profiles, key = { it.slotId }) { profile ->
+                                cloneCardContent(
+                                    profile,
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .height(250.dp)
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -694,16 +828,20 @@ fun AutomationScreen(
                         Text(
                             text = "Split Grid",
                             style = MaterialTheme.typography.labelMedium.copy(
+                                fontFamily = PlusJakartaFamily,
                                 color = ButtonBlueGlow,
-                                fontWeight = FontWeight.Bold
+                                fontWeight = FontWeight.SemiBold,
+                                letterSpacing = 0.1.sp
                             )
                         )
                     }
                     Text(
                         text = "#0 Main Live Web",
                         style = MaterialTheme.typography.labelLarge.copy(
+                            fontFamily = PlusJakartaFamily,
                             color = TextSecondary,
-                            fontWeight = FontWeight.SemiBold
+                            fontWeight = FontWeight.SemiBold,
+                            letterSpacing = 0.1.sp
                         )
                     )
                 }
@@ -1018,21 +1156,36 @@ private fun SplitProfileCard(
     onOpenBig: () -> Unit,
     onOpenSettings: () -> Unit,
     onDelete: () -> Unit,
-    testTag: String
+    testTag: String,
+    modifier: Modifier = Modifier
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
+    val cardInteraction = remember { MutableInteractionSource() }
+    val isPressed by cardInteraction.collectIsPressedAsState()
+    val cardScale by animateFloatAsState(
+        targetValue = if (isPressed) 0.96f else 1f,
+        animationSpec = spring(dampingRatio = 0.7f, stiffness = 500f),
+        label = "split_card_scale"
+    )
     val shape = RoundedCornerShape(16.dp)
     val cardBorderColor = if (isRunning) ButtonBlueLight else ChipSlateBorder
     val cardBorderWidth = if (isRunning) 1.5.dp else 1.dp
 
     Column(
-        modifier = Modifier
-            .fillMaxWidth()
+        modifier = modifier
             .testTag(testTag)
+            .graphicsLayer {
+                scaleX = cardScale
+                scaleY = cardScale
+            }
             .clip(shape)
             .background(DashboardCardColor)
             .border(cardBorderWidth, cardBorderColor, shape)
-            .clickable(onClick = onCardClick)
+            .clickable(
+                interactionSource = cardInteraction,
+                indication = null,
+                onClick = onCardClick
+            )
             .padding(8.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
@@ -1176,8 +1329,10 @@ private fun SplitProfileCard(
             Text(
                 text = statusLabel,
                 style = MaterialTheme.typography.labelSmall.copy(
+                    fontFamily = PlusJakartaFamily,
                     color = dotColor,
-                    fontWeight = FontWeight.SemiBold
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = 0.1.sp
                 ),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -1186,7 +1341,9 @@ private fun SplitProfileCard(
             Text(
                 text = secondaryText,
                 style = MaterialTheme.typography.labelSmall.copy(
+                    fontFamily = PlusJakartaFamily,
                     color = TextSecondary,
+                    fontWeight = FontWeight.Medium,
                     fontFeatureSettings = TabularNumericStyle.fontFeatureSettings
                 ),
                 maxLines = 1,
@@ -1194,11 +1351,11 @@ private fun SplitProfileCard(
             )
         }
 
-        // Live Preview Thumbnail Box
+        // Live Preview Thumbnail Box (fills available dynamic card height)
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .aspectRatio(0.76f)
+                .weight(1f)
                 .clip(RoundedCornerShape(10.dp))
                 .background(ObsidianBackground)
                 .border(1.dp, ChipSlateBorder.copy(alpha = 0.7f), RoundedCornerShape(10.dp)),
@@ -1221,8 +1378,10 @@ private fun SplitProfileCard(
                     Text(
                         text = profileTitle,
                         style = MaterialTheme.typography.labelSmall.copy(
+                            fontFamily = PlusJakartaFamily,
                             color = TextPrimary,
-                            fontWeight = FontWeight.SemiBold
+                            fontWeight = FontWeight.SemiBold,
+                            letterSpacing = 0.1.sp
                         ),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
@@ -1246,19 +1405,30 @@ private fun SplitProfileCard(
                     Text(
                         text = serialBadge,
                         style = MaterialTheme.typography.titleMedium.copy(
+                            fontFamily = PlusJakartaFamily,
                             color = ButtonBlueGlow,
-                            fontWeight = FontWeight.Bold
+                            fontWeight = FontWeight.Bold,
+                            fontFeatureSettings = TabularNumericStyle.fontFeatureSettings
                         )
                     )
                     Text(
                         text = "PR Social",
-                        style = MaterialTheme.typography.labelMedium.copy(color = TextPrimary),
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            fontFamily = PlusJakartaFamily,
+                            color = TextPrimary,
+                            fontWeight = FontWeight.SemiBold,
+                            letterSpacing = 0.1.sp
+                        ),
                         maxLines = 1
                     )
                     Spacer(Modifier.height(2.dp))
                     Text(
                         text = fallbackStep.ifBlank { statusLabel },
-                        style = MaterialTheme.typography.labelSmall.copy(color = TextMuted),
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFamily = PlusJakartaFamily,
+                            color = TextMuted,
+                            letterSpacing = 0.1.sp
+                        ),
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                         textAlign = TextAlign.Center
@@ -1267,8 +1437,10 @@ private fun SplitProfileCard(
                     Text(
                         text = "Tap to Open",
                         style = MaterialTheme.typography.labelSmall.copy(
+                            fontFamily = PlusJakartaFamily,
                             color = ButtonBlueGlow,
-                            fontWeight = FontWeight.SemiBold
+                            fontWeight = FontWeight.SemiBold,
+                            letterSpacing = 0.1.sp
                         )
                     )
                 }
@@ -1309,8 +1481,10 @@ private fun DynamicBrowserTabPill(
         Text(
             text = label,
             style = MaterialTheme.typography.labelLarge.copy(
+                fontFamily = PlusJakartaFamily,
                 color = if (selected) Color.White else TextSecondary,
-                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                letterSpacing = 0.1.sp
             ),
             maxLines = 1
         )

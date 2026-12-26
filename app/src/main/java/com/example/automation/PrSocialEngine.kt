@@ -321,6 +321,9 @@ class PrSocialEngine(
                 if (mainInfo.balance.isNotBlank()) {
                     updateSiteBalanceValue(mainInfo.balance)
                 }
+                if (mainInfo.pendingBalance.isNotBlank() && cloneHooks == null) {
+                    statsRepo.updatePendingBalance(mainInfo.pendingBalance)
+                }
 
                 // Jump straight into modal if already open
                 when (mainInfo.modalState) {
@@ -1658,6 +1661,7 @@ class PrSocialEngine(
                 isFollowsChecking = j.optBoolean("isFollowsChecking", false),
                 hasTaskInProgressBanner = j.optBoolean("hasTaskInProgressBanner", false),
                 balance = j.optString("balance"),
+                pendingBalance = j.optString("pendingBalance"),
                 isOnTasks = j.optBoolean("isOnTasks"),
                 isInstagramSelected = j.optBoolean("isInstagramSelected"),
                 headerTaskCount = j.optInt("headerTaskCount", 0),
@@ -1796,6 +1800,7 @@ class PrSocialEngine(
         val isFollowsChecking: Boolean,
         val hasTaskInProgressBanner: Boolean,
         val balance: String,
+        val pendingBalance: String = "",
         val isOnTasks: Boolean,
         val isInstagramSelected: Boolean,
         val headerTaskCount: Int,

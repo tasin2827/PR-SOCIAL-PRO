@@ -15,20 +15,25 @@ val HindSiliguriFontFamily = FontFamily(
     Font(R.font.hind_siliguri, FontWeight.Bold)
 )
 
-val SpaceGroteskFamily = FontFamily.SansSerif
+val PlusJakartaFamily = FontFamily(
+    Font(R.font.plus_jakarta_sans, FontWeight.Normal),
+    Font(R.font.plus_jakarta_sans, FontWeight.Medium),
+    Font(R.font.plus_jakarta_sans, FontWeight.SemiBold),
+    Font(R.font.plus_jakarta_sans, FontWeight.Bold)
+)
 
-val PlusJakartaFamily = FontFamily.SansSerif
+val SpaceGroteskFamily = PlusJakartaFamily
 
-val JetBrainsMonoFamily = FontFamily.SansSerif
+val JetBrainsMonoFamily = PlusJakartaFamily
 
 val TabularNumericStyle = TextStyle(
-    fontFamily = FontFamily.SansSerif,
+    fontFamily = PlusJakartaFamily,
     fontFeatureSettings = "tnum"
 )
 
 val PRSocialTypography = Typography(
     headlineLarge = TextStyle(
-        fontFamily = FontFamily.SansSerif,
+        fontFamily = PlusJakartaFamily,
         fontWeight = FontWeight.Bold,
         fontSize = 26.sp,
         lineHeight = 32.sp,
@@ -36,7 +41,7 @@ val PRSocialTypography = Typography(
         color = TextPrimary
     ),
     headlineSmall = TextStyle(
-        fontFamily = FontFamily.SansSerif,
+        fontFamily = PlusJakartaFamily,
         fontWeight = FontWeight.Bold,
         fontSize = 20.sp,
         lineHeight = 26.sp,
@@ -44,43 +49,43 @@ val PRSocialTypography = Typography(
         color = TextPrimary
     ),
     titleMedium = TextStyle(
-        fontFamily = FontFamily.SansSerif,
+        fontFamily = PlusJakartaFamily,
         fontWeight = FontWeight.SemiBold,
         fontSize = 16.sp,
         lineHeight = 22.sp,
-        letterSpacing = 0.2.sp,
+        letterSpacing = 0.1.sp,
         color = TextPrimary
     ),
     bodyLarge = TextStyle(
-        fontFamily = FontFamily.SansSerif,
+        fontFamily = PlusJakartaFamily,
         fontWeight = FontWeight.Normal,
         fontSize = 15.sp,
         lineHeight = 22.sp,
-        letterSpacing = 0.15.sp,
+        letterSpacing = 0.1.sp,
         color = TextPrimary
     ),
     bodyMedium = TextStyle(
-        fontFamily = FontFamily.SansSerif,
+        fontFamily = PlusJakartaFamily,
         fontWeight = FontWeight.Normal,
         fontSize = 13.sp,
         lineHeight = 19.sp,
-        letterSpacing = 0.15.sp,
+        letterSpacing = 0.1.sp,
         color = TextMuted
     ),
     labelLarge = TextStyle(
-        fontFamily = FontFamily.SansSerif,
+        fontFamily = PlusJakartaFamily,
         fontWeight = FontWeight.SemiBold,
         fontSize = 14.sp,
         lineHeight = 18.sp,
-        letterSpacing = 0.2.sp,
+        letterSpacing = 0.1.sp,
         color = TextPrimary
     ),
     labelSmall = TextStyle(
-        fontFamily = FontFamily.SansSerif,
+        fontFamily = PlusJakartaFamily,
         fontWeight = FontWeight.Medium,
         fontSize = 12.sp,
         lineHeight = 16.sp,
-        letterSpacing = 0.2.sp,
+        letterSpacing = 0.1.sp,
         color = TextSecondary
     )
 )

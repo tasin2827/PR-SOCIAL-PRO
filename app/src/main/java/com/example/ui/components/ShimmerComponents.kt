@@ -347,8 +347,13 @@ fun AnimatedStatCounter(
     AnimatedContent(
         targetState = text,
         transitionSpec = {
-            (slideInVertically(tween(220)) { -it / 3 } + fadeIn(tween(220))) togetherWith
-                (slideOutVertically(tween(170)) { it / 3 } + fadeOut(tween(160))) using
+            val prev = initialState.replace("$", "").replace("+", "").replace(",", "").trim().toDoubleOrNull()
+            val next = targetState.replace("$", "").replace("+", "").replace(",", "").trim().toDoubleOrNull()
+            val isDecrease = prev != null && next != null && next < prev
+            val enterOffset: (Int) -> Int = { if (isDecrease) -it / 2 else it / 2 }
+            val exitOffset: (Int) -> Int = { if (isDecrease) it / 2 else -it / 2 }
+            (slideInVertically(tween(240, easing = FastOutSlowInEasing), enterOffset) + fadeIn(tween(220))) togetherWith
+                (slideOutVertically(tween(180, easing = FastOutSlowInEasing), exitOffset) + fadeOut(tween(160))) using
                 SizeTransform(clip = false)
         },
         label = "stat_counter",

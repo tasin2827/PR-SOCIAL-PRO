@@ -487,21 +487,68 @@ fun DashboardScreen(
 
                             Spacer(Modifier.height(14.dp))
 
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                PrBrandBadge(size = 20.dp)
-                                Spacer(Modifier.width(8.dp))
-                                Text(
-                                    text = "SITE BALANCE",
-                                    style = MaterialTheme.typography.labelSmall.copy(color = TextMuted)
-                                )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        PrBrandBadge(size = 20.dp)
+                                        Spacer(Modifier.width(8.dp))
+                                        Text(
+                                            text = "Balance",
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                color = TextMuted,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                        )
+                                    }
+                                    Spacer(Modifier.height(2.dp))
+                                    AnimatedStatCounter(
+                                        text = stats.siteBalanceText,
+                                        style = MaterialTheme.typography.headlineLarge.copy(
+                                            color = SunsetGold,
+                                            fontFeatureSettings = TabularNumericStyle.fontFeatureSettings
+                                        )
+                                    )
+                                }
+
+                                Spacer(Modifier.width(10.dp))
+
+                                Column(
+                                    horizontalAlignment = Alignment.End,
+                                    modifier = Modifier
+                                        .testTag("dashboard_pending_balance_card")
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(DashboardCardColor.copy(alpha = 0.85f))
+                                        .border(1.dp, AmberWarning.copy(alpha = 0.4f), RoundedCornerShape(14.dp))
+                                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                                ) {
+                                    Text(
+                                        text = "Pending Balance",
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            color = AmberWarning,
+                                            fontWeight = FontWeight.SemiBold
+                                        ),
+                                        maxLines = 1
+                                    )
+                                    Spacer(Modifier.height(2.dp))
+                                    AnimatedStatCounter(
+                                        text = stats.pendingBalanceText,
+                                        style = MaterialTheme.typography.titleMedium.copy(
+                                            color = TextPrimary,
+                                            fontWeight = FontWeight.Bold,
+                                            fontFeatureSettings = TabularNumericStyle.fontFeatureSettings
+                                        )
+                                    )
+                                    Text(
+                                        text = "On review",
+                                        style = MaterialTheme.typography.labelSmall.copy(color = TextMuted),
+                                        maxLines = 1
+                                    )
+                                }
                             }
-                            AnimatedStatCounter(
-                                text = stats.siteBalanceText,
-                                style = MaterialTheme.typography.headlineLarge.copy(
-                                    color = SunsetGold,
-                                    fontFeatureSettings = TabularNumericStyle.fontFeatureSettings
-                                )
-                            )
 
                             Spacer(Modifier.height(14.dp))
 

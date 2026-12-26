@@ -271,8 +271,91 @@ object PrSocialJsScripts {
                 (lower.indexOf('sign in') !== -1 && lower.indexOf('$') === -1)
             );
 
-            var balanceMatch = bodyText.match(/\$\s*[0-9]+(?:\.[0-9]+)?/);
-            var balance = balanceMatch ? balanceMatch[0].replace(/\s+/g, '') : '';
+            var MONEY_EXACT_RE = /^\$\s*[0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]+)?$|^\$\s*[0-9]+(?:\.[0-9]+)?$/;
+            var MONEY_FIND_RE = /\$\s*[0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]+)?|\$\s*[0-9]+(?:\.[0-9]+)?/;
+            function isInsideModalDialog(el) {
+                var cur = el;
+                while (cur && cur !== document.body) {
+                    if (cur.getAttribute && (cur.getAttribute('role') === 'dialog' || cur.getAttribute('aria-modal') === 'true')) {
+                        return true;
+                    }
+                    cur = cur.parentElement;
+                }
+                return false;
+            }
+            function cleanMoney(str) {
+                return (str || '').replace(/\s+/g, '').replace(/,/g, '');
+            }
+
+            var balance = '';
+            var pendingBalance = '';
+
+            // 1. Check for dedicated "Balance" card (e.g. /dashboard hero card)
+            var labelNodes = document.querySelectorAll('div, span, p, h1, h2, h3, h4, label, small, strong');
+            for (var bi = 0; bi < labelNodes.length; bi++) {
+                var lblEl = labelNodes[bi];
+                if (!isElVisible(lblEl) || isInsideModalDialog(lblEl)) continue;
+                var lt = (lblEl.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                if (!lt || lt.length > 26) continue;
+                if (lt === 'balance' || lt === 'available balance' || lt === 'my balance' || lt === 'main balance') {
+                    var box = lblEl.parentElement;
+                    for (var up = 0; up < 3 && box && box !== document.body; up++) {
+                        var boxText = (box.innerText || '').replace(/\s+/g, ' ').trim();
+                        if (boxText.length <= 220) {
+                            // Trim anything starting at "on review" / "pending" so we never capture pending money
+                            var cutIdx = boxText.toLowerCase().search(/\bon review\b|\bpending\b|\bin review\b/);
+                            var headSlice = cutIdx > 0 ? boxText.substring(0, cutIdx) : boxText;
+                            var bm = headSlice.match(MONEY_FIND_RE);
+                            if (bm) {
+                                balance = cleanMoney(bm[0]);
+                                break;
+                            }
+                        }
+                        box = box.parentElement;
+                    }
+                    if (balance) break;
+                }
+            }
+
+            // 2. Check for top header balance pill (e.g. "$0.18" pill on /tasks)
+            if (!balance) {
+                var headerEls = document.querySelectorAll('header a, header button, header span, header div, nav a, nav button, a, button, span, div');
+                for (var hi = 0; hi < headerEls.length; hi++) {
+                    var hEl = headerEls[hi];
+                    if (!isElVisible(hEl) || isInsideModalDialog(hEl)) continue;
+                    var hr = hEl.getBoundingClientRect();
+                    if (hr.top < -4 || hr.top > 130 || hr.height <= 0 || hr.height > 64) continue;
+                    if (hEl.children && hEl.children.length > 2) continue;
+                    var ht = (hEl.innerText || '').replace(/\s+/g, ' ').trim();
+                    if (ht && ht.length <= 18 && MONEY_EXACT_RE.test(ht)) {
+                        balance = cleanMoney(ht);
+                        break;
+                    }
+                }
+            }
+
+            // 3. Parse separate "On review" / "Pending" balance tile (never added to available balance)
+            for (var pi = 0; pi < labelNodes.length; pi++) {
+                var pLblEl = labelNodes[pi];
+                if (!isElVisible(pLblEl) || isInsideModalDialog(pLblEl)) continue;
+                var pt = (pLblEl.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                if (!pt || pt.length > 24) continue;
+                if (pt === 'on review' || pt === 'pending' || pt === 'pending balance' || pt === 'in review') {
+                    var pBox = pLblEl.parentElement;
+                    for (var pup = 0; pup < 3 && pBox && pBox !== document.body; pup++) {
+                        var pText = (pBox.innerText || '').replace(/\s+/g, ' ').trim();
+                        if (pText.length <= 120) {
+                            var pm = pText.match(MONEY_FIND_RE);
+                            if (pm) {
+                                pendingBalance = cleanMoney(pm[0]);
+                                break;
+                            }
+                        }
+                        pBox = pBox.parentElement;
+                    }
+                    if (pendingBalance) break;
+                }
+            }
 
             var isOnTasks = path.indexOf('/tasks') !== -1;
 
@@ -590,6 +673,7 @@ object PrSocialJsScripts {
                 isFollowsChecking: isFollowsChecking,
                 hasTaskInProgressBanner: hasTaskInProgressBanner,
                 balance: balance,
+                pendingBalance: pendingBalance,
                 isOnTasks: isOnTasks,
                 hasTasksNav: hasTasksNav,
                 isInstagramSelected: isInstagramSelected,

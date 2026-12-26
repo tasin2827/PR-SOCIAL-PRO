@@ -46,6 +46,9 @@ data class StatsSnapshot(
     val todayEarningsUsd: Double = 0.0,
     val totalTasks: Int = 0,
     val siteBalanceText: String = "$0.0000",
+    val availableBalanceUsd: Double = 0.0,
+    val pendingBalanceText: String = "$0.0000",
+    val pendingBalanceUsd: Double = 0.0,
     val history: List<DailyStatPoint> = emptyList(),
     val antiBanDelaySec: Int = AppConfig.DEFAULT_ANTIBAN_DELAY_SEC,
     val alarmVolume: Float = 0.85f,
@@ -71,6 +74,9 @@ class StatsRepository private constructor(private val context: Context) {
         val TODAY_EARNINGS = stringPreferencesKey("today_earnings")
         val TOTAL_TASKS = intPreferencesKey("total_tasks")
         val SITE_BALANCE = stringPreferencesKey("site_balance")
+        val AVAILABLE_BALANCE_USD = stringPreferencesKey("available_balance_usd")
+        val PENDING_BALANCE = stringPreferencesKey("pending_balance")
+        val PENDING_BALANCE_USD = stringPreferencesKey("pending_balance_usd")
         val HISTORY_JSON = stringPreferencesKey("history_json")
         val ANTIBAN_DELAY = intPreferencesKey("antiban_delay_sec")
         val ALARM_VOLUME = floatPreferencesKey("alarm_volume")
@@ -124,6 +130,11 @@ class StatsRepository private constructor(private val context: Context) {
             todayEarningsUsd = todayEarnings,
             totalTasks = prefs[Keys.TOTAL_TASKS] ?: 0,
             siteBalanceText = prefs[Keys.SITE_BALANCE] ?: "$0.0000",
+            availableBalanceUsd = prefs[Keys.AVAILABLE_BALANCE_USD]?.toDoubleOrNull()
+                ?: parseUsdAmount(prefs[Keys.SITE_BALANCE].orEmpty()) ?: 0.0,
+            pendingBalanceText = prefs[Keys.PENDING_BALANCE] ?: "$0.0000",
+            pendingBalanceUsd = prefs[Keys.PENDING_BALANCE_USD]?.toDoubleOrNull()
+                ?: parseUsdAmount(prefs[Keys.PENDING_BALANCE].orEmpty()) ?: 0.0,
             history = history.takeLast(7),
             antiBanDelaySec = (prefs[Keys.ANTIBAN_DELAY] ?: AppConfig.DEFAULT_ANTIBAN_DELAY_SEC).coerceIn(3, 6),
             alarmVolume = (prefs[Keys.ALARM_VOLUME] ?: 0.85f).coerceIn(0f, 1f),
@@ -146,7 +157,13 @@ class StatsRepository private constructor(private val context: Context) {
         val newSurfTasks = if (isSurf) current.todaySurfTasks + 1 else current.todaySurfTasks
         val newTodayEarnings = current.todayEarningsUsd + rewardUsd.coerceAtLeast(0.0)
         val newTotal = current.totalTasks + 1
-        val bal = updatedSiteBalance?.takeIf { it.isNotBlank() } ?: current.siteBalanceText
+        val parsedBal = updatedSiteBalance?.let { parseUsdAmount(it) }
+        val balText = if (parsedBal != null && updatedSiteBalance != null) {
+            normalizeBalanceText(updatedSiteBalance, parsedBal)
+        } else {
+            current.siteBalanceText
+        }
+        val balUsd = parsedBal ?: current.availableBalanceUsd
         val today = todayKey()
         val updatedHistory = current.history.toMutableList().apply {
             removeAll { it.date == today }
@@ -160,7 +177,8 @@ class StatsRepository private constructor(private val context: Context) {
             todaySurfTasks = newSurfTasks,
             todayEarningsUsd = newTodayEarnings,
             totalTasks = newTotal,
-            siteBalanceText = bal,
+            siteBalanceText = balText,
+            availableBalanceUsd = balUsd,
             history = updatedHistory
         )
 
@@ -173,17 +191,61 @@ class StatsRepository private constructor(private val context: Context) {
                 it[Keys.TODAY_SURF_TASKS] = newSurfTasks
                 it[Keys.TODAY_EARNINGS] = newTodayEarnings.toString()
                 it[Keys.TOTAL_TASKS] = newTotal
-                it[Keys.SITE_BALANCE] = bal
+                it[Keys.SITE_BALANCE] = balText
+                it[Keys.AVAILABLE_BALANCE_USD] = balUsd.toString()
                 it[Keys.HISTORY_JSON] = encodeHistory(updatedHistory)
             }
         }
     }
 
+    /** Strictly overwrites available balance from live site scrape (supports decreases/withdrawals). */
     fun updateSiteBalance(balanceText: String) {
-        if (balanceText.isBlank()) return
-        _stats.value = _stats.value.copy(siteBalanceText = balanceText)
+        val parsed = parseUsdAmount(balanceText) ?: return
+        val normalized = normalizeBalanceText(balanceText, parsed)
+        val current = _stats.value
+        if (current.siteBalanceText == normalized && current.availableBalanceUsd == parsed) return
+        _stats.value = current.copy(
+            siteBalanceText = normalized,
+            availableBalanceUsd = parsed
+        )
         scope.launch {
-            context.prSocialDataStore.edit { it[Keys.SITE_BALANCE] = balanceText }
+            context.prSocialDataStore.edit {
+                it[Keys.SITE_BALANCE] = normalized
+                it[Keys.AVAILABLE_BALANCE_USD] = parsed.toString()
+            }
+        }
+    }
+
+    /** Strictly overwrites pending (On review) balance independently from available balance. */
+    fun updatePendingBalance(pendingText: String) {
+        val parsed = parseUsdAmount(pendingText) ?: return
+        val normalized = normalizeBalanceText(pendingText, parsed)
+        val current = _stats.value
+        if (current.pendingBalanceText == normalized && current.pendingBalanceUsd == parsed) return
+        _stats.value = current.copy(
+            pendingBalanceText = normalized,
+            pendingBalanceUsd = parsed
+        )
+        scope.launch {
+            context.prSocialDataStore.edit {
+                it[Keys.PENDING_BALANCE] = normalized
+                it[Keys.PENDING_BALANCE_USD] = parsed.toString()
+            }
+        }
+    }
+
+    private fun parseUsdAmount(raw: String): Double? {
+        val cleaned = raw.replace("$", "").replace(",", "").replace(" ", "").trim()
+        val value = cleaned.toDoubleOrNull() ?: return null
+        return if (value.isFinite() && value >= 0.0) value else null
+    }
+
+    private fun normalizeBalanceText(raw: String, parsed: Double): String {
+        val cleaned = raw.replace(",", "").replace("\\s+".toRegex(), "").trim()
+        return if (cleaned.startsWith("$") && cleaned.matches(Regex("^\\$\\d+(?:\\.\\d+)?$"))) {
+            cleaned
+        } else {
+            String.format(Locale.US, "$%.4f", parsed)
         }
     }
 
