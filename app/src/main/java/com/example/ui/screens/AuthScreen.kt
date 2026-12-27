@@ -1,5 +1,10 @@
 package com.example.ui.screens
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -17,6 +22,7 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -41,17 +47,22 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CardGiftcard
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Email
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -66,9 +77,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -77,11 +92,14 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.auth.AuthRepository
 import com.example.auth.AuthViewModel
+import com.example.config.AuthMode
 import com.example.ui.components.InstagramLogoBadge
 import com.example.ui.components.ObsidianCard
 import com.example.ui.components.PrBrandBadge
@@ -94,6 +112,11 @@ import com.example.ui.theme.SunsetOrange
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
+import com.google.android.gms.auth.api.signin.GoogleSignIn
+import com.google.android.gms.auth.api.signin.GoogleSignInOptions
+import com.google.android.gms.auth.api.signin.GoogleSignInStatusCodes
+import com.google.android.gms.common.api.ApiException
+import com.google.android.gms.common.api.CommonStatusCodes
 import kotlinx.coroutines.delay
 import kotlin.math.PI
 import kotlin.math.roundToInt
@@ -126,16 +149,95 @@ fun AuthScreen(
     onClearDeviceError: () -> Unit = {}
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    val authMode = uiState.authMode
+    val showGoogleAuth = authMode == AuthMode.GOOGLE_ONLY || authMode == AuthMode.BOTH
+    val showEmailAuth = authMode == AuthMode.EMAIL_ONLY || authMode == AuthMode.BOTH
+
     var isSignUpMode by rememberSaveable { mutableStateOf(true) }
     var name by remember { mutableStateOf("") }
     var email by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var confirmPassword by remember { mutableStateOf("") }
     var referralCode by remember { mutableStateOf("") }
+    var showGoogleReferralField by rememberSaveable { mutableStateOf(false) }
     var showPassword by remember { mutableStateOf(false) }
     var showConfirmPassword by remember { mutableStateOf(false) }
     var showForgotDialog by remember { mutableStateOf(false) }
     var resetEmail by remember { mutableStateOf("") }
+
+    val webClientId = remember(context) { AuthRepository.resolveDefaultWebClientId(context) }
+
+    val googleSignInLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { activityResult ->
+        val data = activityResult.data
+        if (data == null && activityResult.resultCode != Activity.RESULT_OK) {
+            viewModel.setAuthLoading(false)
+            return@rememberLauncherForActivityResult
+        }
+        try {
+            val task = GoogleSignIn.getSignedInAccountFromIntent(data)
+            val account = task.getResult(ApiException::class.java)
+            val idToken = account?.idToken.orEmpty().trim()
+            if (idToken.isNotBlank()) {
+                viewModel.signInWithGoogleIdToken(idToken, referralCode)
+            } else {
+                viewModel.setAuthError(
+                    "Google Sign-In did not return an ID token. Verify your SHA-1 & Web Client ID in Firebase Console."
+                )
+            }
+        } catch (e: ApiException) {
+            when (e.statusCode) {
+                GoogleSignInStatusCodes.SIGN_IN_CANCELLED,
+                CommonStatusCodes.CANCELED -> {
+                    viewModel.setAuthLoading(false)
+                }
+                CommonStatusCodes.DEVELOPER_ERROR -> {
+                    viewModel.setAuthError(
+                        "Google Sign-In setup incomplete (code 10). Add your SHA-1 fingerprint & Web Client ID in Firebase Console and update google-services.json."
+                    )
+                }
+                else -> {
+                    viewModel.setAuthError(
+                        "Google Sign-In failed (code ${e.statusCode}). Please try again."
+                    )
+                }
+            }
+        } catch (e: Exception) {
+            viewModel.setAuthError(e.localizedMessage ?: "Google Sign-In failed. Please try again.")
+        }
+    }
+
+    fun launchGoogleSignIn() {
+        onClearDeviceError()
+        viewModel.clearMessages()
+        if (webClientId.isBlank()) {
+            viewModel.setAuthError(
+                "Google Sign-In is not configured yet in google-services.json (missing Web OAuth client ID). Enable Google Sign-In in Firebase Console, add your SHA-1 fingerprint, and replace app/google-services.json."
+            )
+            return
+        }
+        val activity = context.findActivity()
+        if (activity == null) {
+            viewModel.setAuthError("Unable to open Google Sign-In right now.")
+            return
+        }
+        try {
+            viewModel.setAuthLoading(true)
+            val gso = GoogleSignInOptions.Builder(GoogleSignInOptions.DEFAULT_SIGN_IN)
+                .requestIdToken(webClientId)
+                .requestEmail()
+                .build()
+            val client = GoogleSignIn.getClient(activity, gso)
+            // Clear cached selection so users can pick any Google account reliably
+            client.signOut().addOnCompleteListener {
+                googleSignInLauncher.launch(client.signInIntent)
+            }
+        } catch (e: Exception) {
+            viewModel.setAuthError(e.localizedMessage ?: "Could not launch Google Sign-In.")
+        }
+    }
 
     val fieldColors = OutlinedTextFieldDefaults.colors(
         focusedBorderColor = SunsetOrange,
@@ -293,17 +395,27 @@ fun AuthScreen(
 
             ObsidianCard {
                 Text(
-                    text = if (isSignUpMode) "Create Account" else "Login",
+                    text = when {
+                        authMode == AuthMode.GOOGLE_ONLY -> "Welcome"
+                        isSignUpMode -> "Create Account"
+                        else -> "Login"
+                    },
                     style = MaterialTheme.typography.headlineSmall
                 )
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    text = if (isSignUpMode) "Bind this account securely to your device" else "Sign in to your bound device",
+                    text = when {
+                        authMode == AuthMode.GOOGLE_ONLY -> "Continue with Google to access your bound device"
+                        isSignUpMode -> "Bind this account securely to your device"
+                        else -> "Sign in to your bound device"
+                    },
                     style = MaterialTheme.typography.bodyMedium.copy(color = TextSecondary)
                 )
                 Spacer(Modifier.height(14.dp))
 
-                val safeInitialError = if (isSignUpMode && initialDeviceError == com.example.auth.AuthRepository.SESSION_CONFLICT_MESSAGE) {
+                val safeInitialError = if (
+                    showEmailAuth && isSignUpMode && initialDeviceError == AuthRepository.SESSION_CONFLICT_MESSAGE
+                ) {
                     null
                 } else {
                     initialDeviceError
@@ -346,6 +458,114 @@ fun AuthScreen(
                     }
                 }
 
+                if (showGoogleAuth) {
+                    GoogleContinueButton(
+                        isLoading = uiState.isLoading,
+                        onClick = { launchGoogleSignIn() },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    if (authMode == AuthMode.GOOGLE_ONLY) {
+                        Spacer(Modifier.height(10.dp))
+                        Text(
+                            text = "Instant sign-up & login • No password needed",
+                            style = MaterialTheme.typography.bodySmall.copy(color = TextMuted),
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable { showGoogleReferralField = !showGoogleReferralField }
+                                .padding(vertical = 12.dp, horizontal = 4.dp),
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.CardGiftcard,
+                                contentDescription = null,
+                                tint = SunsetOrange,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = "Have a referral code? (Optional)",
+                                style = MaterialTheme.typography.labelLarge.copy(color = ButtonBlueGlow)
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Icon(
+                                imageVector = if (showGoogleReferralField) {
+                                    Icons.Filled.ExpandLess
+                                } else {
+                                    Icons.Filled.ExpandMore
+                                },
+                                contentDescription = if (showGoogleReferralField) {
+                                    "Hide referral code field"
+                                } else {
+                                    "Show referral code field"
+                                },
+                                tint = ButtonBlueGlow,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                        AnimatedVisibility(visible = showGoogleReferralField) {
+                            Column {
+                                OutlinedTextField(
+                                    value = referralCode,
+                                    onValueChange = {
+                                        referralCode = it.uppercase().take(20)
+                                        viewModel.clearMessages()
+                                    },
+                                    label = { Text("Referral Code (Optional)") },
+                                    leadingIcon = {
+                                        Icon(
+                                            Icons.Filled.CardGiftcard,
+                                            contentDescription = null,
+                                            tint = SunsetOrange
+                                        )
+                                    },
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii),
+                                    singleLine = true,
+                                    colors = fieldColors,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("auth_google_referral_input")
+                                )
+                                Spacer(Modifier.height(6.dp))
+                            }
+                        }
+                    }
+                }
+
+                if (authMode == AuthMode.BOTH) {
+                    Spacer(Modifier.height(14.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        HorizontalDivider(
+                            modifier = Modifier.weight(1f),
+                            color = TextMuted.copy(alpha = 0.25f)
+                        )
+                        Text(
+                            text = "OR",
+                            style = MaterialTheme.typography.labelMedium.copy(
+                                color = TextMuted,
+                                fontWeight = FontWeight.SemiBold
+                            ),
+                            modifier = Modifier.padding(horizontal = 12.dp)
+                        )
+                        HorizontalDivider(
+                            modifier = Modifier.weight(1f),
+                            color = TextMuted.copy(alpha = 0.25f)
+                        )
+                    }
+                    Spacer(Modifier.height(14.dp))
+                }
+
+                if (showEmailAuth) {
                 AnimatedVisibility(visible = isSignUpMode) {
                     Column {
                         OutlinedTextField(
@@ -513,6 +733,7 @@ fun AuthScreen(
                         )
                     }
                 }
+                }
             }
 
             Spacer(Modifier.height(14.dp))
@@ -535,7 +756,7 @@ fun AuthScreen(
         }
     }
 
-    if (showForgotDialog) {
+    if (showForgotDialog && showEmailAuth) {
         AlertDialog(
             onDismissRequest = { showForgotDialog = false },
             containerColor = ObsidianCardSolid,
@@ -572,6 +793,130 @@ fun AuthScreen(
                     onClick = { showForgotDialog = false }
                 )
             }
+        )
+    }
+}
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
+}
+
+@Composable
+private fun GoogleContinueButton(
+    isLoading: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val shape = RoundedCornerShape(14.dp)
+    Surface(
+        onClick = { if (!isLoading) onClick() },
+        enabled = !isLoading,
+        shape = shape,
+        color = Color(0xFFFFFFFF),
+        contentColor = Color(0xFF111827),
+        shadowElevation = 4.dp,
+        modifier = modifier
+            .height(54.dp)
+            .border(1.dp, Color(0xFFCBD5E1).copy(alpha = 0.7f), shape)
+            .testTag("auth_google_sign_in_button")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center
+        ) {
+            if (isLoading) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(22.dp),
+                    strokeWidth = 2.5.dp,
+                    color = Color(0xFF2563EB)
+                )
+                Spacer(Modifier.width(12.dp))
+                Text(
+                    text = "Connecting to Google...",
+                    style = MaterialTheme.typography.titleSmall.copy(
+                        fontFamily = FontFamily.SansSerif,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color(0xFF111827),
+                        fontSize = 15.sp
+                    )
+                )
+            } else {
+                GoogleGMark(size = 22.dp)
+                Spacer(Modifier.width(12.dp))
+                Text(
+                    text = "Continue with Google",
+                    style = MaterialTheme.typography.titleSmall.copy(
+                        fontFamily = FontFamily.SansSerif,
+                        fontWeight = FontWeight.Bold,
+                        color = Color(0xFF111827),
+                        fontSize = 15.5.sp
+                    ),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun GoogleGMark(size: Dp) {
+    Canvas(modifier = Modifier.size(size)) {
+        val strokeWidth = this.size.minDimension * 0.21f
+        val inset = strokeWidth / 2f
+        val arcSize = Size(this.size.width - strokeWidth, this.size.height - strokeWidth)
+        val topLeft = Offset(inset, inset)
+
+        // Red (top)
+        drawArc(
+            color = Color(0xFFEA4335),
+            startAngle = -140f,
+            sweepAngle = 100f,
+            useCenter = false,
+            topLeft = topLeft,
+            size = arcSize,
+            style = Stroke(width = strokeWidth, cap = StrokeCap.Butt)
+        )
+        // Yellow (left)
+        drawArc(
+            color = Color(0xFFFBBC05),
+            startAngle = 138f,
+            sweepAngle = 82f,
+            useCenter = false,
+            topLeft = topLeft,
+            size = arcSize,
+            style = Stroke(width = strokeWidth, cap = StrokeCap.Butt)
+        )
+        // Green (bottom)
+        drawArc(
+            color = Color(0xFF34A853),
+            startAngle = 42f,
+            sweepAngle = 98f,
+            useCenter = false,
+            topLeft = topLeft,
+            size = arcSize,
+            style = Stroke(width = strokeWidth, cap = StrokeCap.Butt)
+        )
+        // Blue (right arc)
+        drawArc(
+            color = Color(0xFF4285F4),
+            startAngle = -12f,
+            sweepAngle = 56f,
+            useCenter = false,
+            topLeft = topLeft,
+            size = arcSize,
+            style = Stroke(width = strokeWidth, cap = StrokeCap.Butt)
+        )
+        // Blue horizontal crossbar
+        drawRect(
+            color = Color(0xFF4285F4),
+            topLeft = Offset(this.size.width * 0.50f, this.size.height * 0.50f - strokeWidth * 0.48f),
+            size = Size(this.size.width * 0.49f, strokeWidth * 0.96f)
         )
     }
 }

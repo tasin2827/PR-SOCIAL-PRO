@@ -1,6 +1,13 @@
 package com.example.config
 
+enum class AuthMode {
+    GOOGLE_ONLY,
+    EMAIL_ONLY,
+    BOTH
+}
+
 object AppConfig {
+    val DEFAULT_AUTH_MODE: AuthMode = AuthMode.GOOGLE_ONLY
     const val APP_NAME = "PR Social Pro"
     const val TARGET_URL = "https://pr.social/?ref=c5c6d50d"
     const val TASKS_URL = "https://pr.social/tasks"
