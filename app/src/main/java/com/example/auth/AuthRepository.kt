@@ -390,11 +390,18 @@ class AuthRepository(
             throw DeviceMismatchException(SESSION_CONFLICT_MESSAGE)
         }
 
-        val newToken = if (!isFreshLogin && localToken.isNotBlank() && remoteToken == localToken) {
-            localToken
-        } else {
-            UUID.randomUUID().toString()
+        if (!isFreshLogin && localToken.isNotBlank() && remoteToken == localToken) {
+            try {
+                docRef.update("lastSessionHeartbeat", FieldValue.serverTimestamp()).await()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                handleFirestoreError(e, OperationType.UPDATE, docRef.path)
+            }
+            return
         }
+
+        val newToken = UUID.randomUUID().toString()
         val previousLocalToken = localToken
         // Persist local token BEFORE Firestore update so snapshot listeners never see a false conflict
         saveLocalSessionToken(user.uid, newToken)

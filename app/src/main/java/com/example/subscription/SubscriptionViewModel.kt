@@ -129,41 +129,99 @@ class SubscriptionViewModel @JvmOverloads constructor(
         val uid = currentUid ?: return
         viewModelScope.launch {
             _isBusy.value = true
-            val offset = repository.measureServerTimeOffsetMs(uid)
-            val serverUserSnap = repository.fetchUserDocumentFromServer(uid)
-            if (serverUserSnap != null) {
-                lastPlanSnap = SubscriptionRepository.parseAuthoritativePlan(uid, serverUserSnap)
+            try {
+                // 1. Read authoritative users/{uid} from SERVER first so Approve/Extend/Revoke applies immediately
+                val serverUserSnap = try {
+                    repository.fetchUserDocumentFromServer(uid)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    null
+                }
+                if (serverUserSnap != null) {
+                    lastPlanSnap = SubscriptionRepository.parseAuthoritativePlan(uid, serverUserSnap)
+                    recomputePlanState()
+                }
+
+                // 2. Isolate serverPing so PERMISSION_DENIED never blocks unlocking
+                val offset = try {
+                    repository.measureServerTimeOffsetMs(uid)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    _state.value.serverTimeOffsetMs
+                }
+
+                // 3. Isolate secondary reads so failures never abort users/{uid} sync
+                val pkgs = try {
+                    repository.fetchPackagesFromServerWithFallbacks().first
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    _state.value.packages
+                }
+                val paymentCfg = try {
+                    repository.fetchPaymentSettingsFromServer()
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    _state.value.paymentSettings
+                }
+                val payments = try {
+                    repository.fetchFallbackPaymentRequests(uid, safeCurrentUserEmail())
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    lastPayments
+                }
+                lastPayments = payments
+                _state.value = _state.value.copy(
+                    serverTimeOffsetMs = offset,
+                    packages = pkgs.ifEmpty { SubscriptionPackage.FALLBACK_PACKAGES },
+                    paymentSettings = paymentCfg
+                )
+                recomputePlanState()
+            } finally {
+                _isBusy.value = false
             }
-            val (pkgs, _) = repository.fetchPackagesFromServerWithFallbacks()
-            val paymentCfg = repository.fetchPaymentSettingsFromServer()
-            val payments = repository.fetchFallbackPaymentRequests(
-                uid,
-                safeCurrentUserEmail()
-            )
-            lastPayments = payments
-            _state.value = _state.value.copy(
-                serverTimeOffsetMs = offset,
-                packages = pkgs.ifEmpty { SubscriptionPackage.FALLBACK_PACKAGES },
-                paymentSettings = paymentCfg
-            )
-            recomputePlanState()
-            _isBusy.value = false
         }
     }
 
     fun refreshPackagesOnResume() {
         val uid = currentUid ?: return
         viewModelScope.launch {
-            val serverUserSnap = repository.fetchUserDocumentFromServer(uid)
+            val serverUserSnap = try {
+                repository.fetchUserDocumentFromServer(uid)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
             if (serverUserSnap != null) {
                 lastPlanSnap = SubscriptionRepository.parseAuthoritativePlan(uid, serverUserSnap)
+                recomputePlanState()
             }
-            val (pkgs, _) = repository.fetchPackagesFromServerWithFallbacks()
-            val paymentCfg = repository.fetchPaymentSettingsFromServer()
-            val payments = repository.fetchFallbackPaymentRequests(
-                uid,
-                safeCurrentUserEmail()
-            )
+            val pkgs = try {
+                repository.fetchPackagesFromServerWithFallbacks().first
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                _state.value.packages
+            }
+            val paymentCfg = try {
+                repository.fetchPaymentSettingsFromServer()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                _state.value.paymentSettings
+            }
+            val payments = try {
+                repository.fetchFallbackPaymentRequests(uid, safeCurrentUserEmail())
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                emptyList()
+            }
             if (payments.isNotEmpty()) {
                 lastPayments = payments
             }
@@ -293,21 +351,20 @@ class SubscriptionViewModel @JvmOverloads constructor(
             System.currentTimeMillis()
         }
         val errStr = SubscriptionRepository.sharedLastSyncError.value ?: "OK"
-        val nowStr = SubscriptionRepository.formatDiagTime(trueServerNowMs)
 
         if (snap == null) {
             _state.value = _state.value.copy(
                 paymentRequests = lastPayments,
-                syncDiagnostic = "plan=none | exp=none | now=$nowStr | err=$errStr"
+                syncDiagnostic = "plan=none | exp=0 | now=$trueServerNowMs | err=$errStr"
             )
             return
         }
-        val expDateStr = if (snap.expiresAtMs > 0L) SubscriptionRepository.formatDiagTime(snap.expiresAtMs) else "none"
         val planTypeStr = snap.planType.ifBlank { "none" }
-        val diagLine = "plan=$planTypeStr | exp=$expDateStr | now=$nowStr | err=$errStr"
+        val effectiveExpiryMs = if (snap.isBlocked || snap.isRevoked || snap.planType == "none") 0L else snap.expiresAtMs
+        val diagLine = "plan=$planTypeStr | exp=$effectiveExpiryMs | now=$trueServerNowMs | err=$errStr"
         val hasUsedTrial = snap.hasUsedTrial || _state.value.deviceTrialClaimed
 
-        if (snap.isBlocked || snap.isRevoked || snap.planType == "none" || snap.expiresAtMs <= 0L) {
+        if (snap.isBlocked || snap.isRevoked || snap.planType == "none" || effectiveExpiryMs <= 0L) {
             _state.value = _state.value.copy(
                 isPlanActive = false,
                 planStatus = when {
@@ -325,9 +382,8 @@ class SubscriptionViewModel @JvmOverloads constructor(
             )
             return
         }
-        val effectiveExpiryMs = snap.expiresAtMs
         val remaining = (effectiveExpiryMs - trueServerNowMs).coerceAtLeast(0L)
-        val active = (snap.planStatus == "active" || snap.planStatus == "trial") &&
+        val active = !snap.isBlocked && !snap.isRevoked && snap.planType != "none" &&
             trueServerNowMs > 0L && effectiveExpiryMs > trueServerNowMs
 
         _state.value = _state.value.copy(

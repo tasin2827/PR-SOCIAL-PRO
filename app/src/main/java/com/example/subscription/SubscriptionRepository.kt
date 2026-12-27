@@ -219,20 +219,16 @@ class SubscriptionRepository(
                 rawPlanType == "revoked" ||
                 rawPlanStatus == "none" ||
                 rawPlanStatus == "revoked"
+            val inactivePlanLabels = setOf("none", "revoked", "free", "expired", "blocked", "banned", "")
             val explicitlyActive = !explicitlyNone && (
-                rawPlanType == "active" ||
-                    rawPlanType == "trial" ||
-                    rawPlanStatus == "active" ||
-                    rawPlanStatus == "trial"
+                rawPlanType !in inactivePlanLabels ||
+                    rawPlanStatus !in inactivePlanLabels
                 )
-            val rawExpMs = when {
-                expPrimary != null && expSecondary != null -> maxOf(expPrimary, expSecondary)
-                else -> expPrimary ?: expSecondary ?: 0L
-            }
+            val rawExpMs = maxOf(expPrimary ?: 0L, expSecondary ?: 0L)
             val reapprovedAfterRevoke = revokedAtMs > 0L &&
-                updatedAtMs > revokedAtMs &&
                 explicitlyActive &&
-                rawExpMs > 0L
+                rawExpMs > 0L &&
+                (updatedAtMs == 0L || updatedAtMs >= revokedAtMs)
             val isRevoked = explicitlyNone || (revokedAtMs > 0L && !reapprovedAfterRevoke)
 
             if (isBlocked) {
@@ -289,9 +285,10 @@ class SubscriptionRepository(
                 )
             }
 
-            val resolvedStatus = rawPlanStatus.takeIf { it == "active" || it == "trial" }
-                ?: rawPlanType.takeIf { it == "active" || it == "trial" }
+            val resolvedStatus = rawPlanStatus.takeIf { it !in inactivePlanLabels }
+                ?: rawPlanType.takeIf { it !in inactivePlanLabels }
                 ?: "active"
+            val resolvedPlanType = rawPlanType.takeIf { it !in inactivePlanLabels } ?: resolvedStatus
             val pkgName = doc.getString("activePackageName")
                 ?.trim()
                 ?.takeIf { it.isNotEmpty() }
@@ -303,8 +300,8 @@ class SubscriptionRepository(
                 exists = true,
                 isBlocked = false,
                 isRevoked = false,
-                planType = resolvedStatus,
-                planStatus = resolvedStatus,
+                planType = resolvedPlanType,
+                planStatus = if (resolvedStatus == "trial") "trial" else "active",
                 activePackageName = pkgName,
                 expiresAtMs = rawExpMs,
                 revokedAtMs = revokedAtMs,
@@ -404,7 +401,8 @@ class SubscriptionRepository(
             ).await()
             val snap = pingRef.get(Source.SERVER).await()
             val after = System.currentTimeMillis()
-            val serverMs = snap.getTimestamp("serverPing")?.toDate()?.time ?: return 0L
+            val serverMs = snap.getTimestamp("serverPing")?.toDate()?.time
+                ?: return _sharedServerTimeOffsetMs.value
             val localMid = (before + after) / 2L
             val offset = serverMs - localMid
             updateSharedServerTimeOffset(offset)
@@ -412,6 +410,8 @@ class SubscriptionRepository(
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
+            // Strict rules may deny client writes to meta/time; fall back cleanly to local/last known clock
+            // so serverPing errors NEVER block plan unlock.
             _sharedServerTimeOffsetMs.value
         }
     }
@@ -642,28 +642,30 @@ class SubscriptionRepository(
             awaitClose { }
             return@callbackFlow
         }
-        val reg = firestore.collection("payment_requests")
-            .whereEqualTo("uid", uid)
-            .addSnapshotListener(MetadataChanges.INCLUDE) { snap, err ->
-                if (err != null) {
-                    handleFirestoreError(err, OperationType.LIST, "payment_requests")
-                    return@addSnapshotListener
+        val reg = try {
+            firestore.collection("payment_requests")
+                .whereEqualTo("uid", uid)
+                .addSnapshotListener(MetadataChanges.INCLUDE) { snap, err ->
+                    if (err != null) {
+                        handleFirestoreError(err, OperationType.LIST, "payment_requests")
+                        return@addSnapshotListener
+                    }
+                    val docs = snap?.documents.orEmpty()
+                    val list = docs.mapNotNull { parsePaymentRequest(it) }
+                        .sortedByDescending { it.createdAtMs }
+                    trySend(list)
                 }
-                val docs = snap?.documents.orEmpty()
-                val list = docs.mapNotNull { parsePaymentRequest(it) }
-                    .sortedByDescending { it.createdAtMs }
-                trySend(list)
-                if (docs.isNotEmpty()) {
-                    launch { processPendingReferralCommissions(uid, docs) }
-                }
-            }
-        awaitClose { reg.remove() }
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.LIST, "payment_requests")
+            trySend(emptyList())
+            null
+        }
+        awaitClose { reg?.remove() }
     }
 
     suspend fun fetchFallbackPaymentRequests(uid: String, email: String?): List<PaymentRequestRecord> {
         val firestore = db ?: return emptyList()
         val combined = linkedMapOf<String, PaymentRequestRecord>()
-        val rawDocs = linkedMapOf<String, DocumentSnapshot>()
         val queries = buildList {
             add(firestore.collection("payment_requests").whereEqualTo("uid", uid))
             add(firestore.collection("payment_requests").whereEqualTo("userId", uid))
@@ -675,143 +677,25 @@ class SubscriptionRepository(
             try {
                 val snap = q.get(Source.SERVER).await()
                 for (doc in snap.documents) {
-                    rawDocs[doc.id] = doc
                     parsePaymentRequest(doc)?.let { combined[it.id] = it }
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
+                // Isolated: PERMISSION_DENIED on secondary queries must never block users/{uid} sync
             }
-        }
-        if (rawDocs.isNotEmpty()) {
-            processPendingReferralCommissions(uid, rawDocs.values.toList())
         }
         return combined.values.sortedByDescending { it.createdAtMs }
     }
 
-    private suspend fun processPendingReferralCommissions(
-        currentUid: String,
-        docs: List<DocumentSnapshot>
-    ) {
-        val signedInUid = auth?.currentUser?.uid ?: return
-        if (signedInUid != currentUid) return
-        for (doc in docs) {
-            val category = doc.getString("requestCategory")?.trim().orEmpty()
-            if (category == "wallet_deposit") continue
-            val status = doc.getString("status")?.trim()?.lowercase().orEmpty()
-            if (status !in APPROVED_STATUSES) continue
-            if (doc.getBoolean("commissionCredited") == true) continue
-            val referrerUid = doc.getString("referredBy")?.trim().orEmpty()
-            if (referrerUid.isEmpty() || referrerUid == signedInUid) continue
-            val reqUid = doc.getString("uid")?.trim().orEmpty()
-            if (reqUid != signedInUid) continue
-            creditReferralCommissionIfPending(doc.id, signedInUid)
-        }
-    }
-
-    suspend fun creditReferralCommissionIfPending(requestId: String, buyerUid: String): Result<Boolean> {
-        val firestore = db ?: return Result.failure(IllegalStateException("Firebase not initialized."))
-        if (requestId.isBlank() || buyerUid.isBlank()) return Result.success(false)
-        if (!inFlightCommissions.add(requestId)) return Result.success(false)
-
-        val reqRef = firestore.collection("payment_requests").document(requestId)
-        val commissionRef = firestore.collection("referral_commissions").document(requestId)
-        val referralRef = firestore.collection("referrals").document(buyerUid)
-
-        return try {
-            val credited = firestore.runTransaction { tx ->
-                // All reads MUST execute before any writes in a Firestore transaction
-                val reqSnap = tx.get(reqRef)
-                if (!reqSnap.exists()) return@runTransaction false
-                val commissionSnap = tx.get(commissionRef)
-                if (commissionSnap.exists()) return@runTransaction false
-                val referralSnap = tx.get(referralRef)
-
-                val status = reqSnap.getString("status")?.trim()?.lowercase().orEmpty()
-                val category = reqSnap.getString("requestCategory")?.trim().orEmpty()
-                val alreadyCredited = reqSnap.getBoolean("commissionCredited") == true
-                val reqUid = reqSnap.getString("uid")?.trim().orEmpty()
-                val referrerUid = reqSnap.getString("referredBy")?.trim().orEmpty()
-
-                if (category == "wallet_deposit" ||
-                    status !in APPROVED_STATUSES ||
-                    alreadyCredited ||
-                    reqUid != buyerUid ||
-                    referrerUid.isEmpty() ||
-                    referrerUid == buyerUid
-                ) {
-                    return@runTransaction false
-                }
-
-                val pkgPriceBdt = readDocDouble(reqSnap, "amountBdt", readDocDouble(reqSnap, "amount", 0.0))
-                val percent = readDocDouble(reqSnap, "commissionPercent", DEFAULT_REFERRAL_COMMISSION_PERCENT)
-                    .coerceIn(0.0, 50.0)
-                val storedCommission = readDocDouble(reqSnap, "commissionAmountBdt", 0.0)
-                val commissionBdt = roundTwoDecimals(
-                    if (storedCommission > 0.0) storedCommission else pkgPriceBdt * (percent / 100.0)
-                )
-                if (commissionBdt <= 0.0) return@runTransaction false
-
-                val buyerEmail = reqSnap.getString("userEmail")?.trim().orEmpty()
-                val packageName = reqSnap.getString("packageName")?.trim().orEmpty().ifBlank { "Package" }
-                val referrerRef = firestore.collection("users").document(referrerUid)
-
-                tx.set(
-                    commissionRef,
-                    mapOf(
-                        "type" to "referral_bonus",
-                        "requestId" to requestId,
-                        "referrerUid" to referrerUid,
-                        "referredUid" to buyerUid,
-                        "fromUserEmail" to buyerEmail,
-                        "packageName" to packageName,
-                        "packagePriceBdt" to pkgPriceBdt,
-                        "percent" to percent,
-                        "amountBdt" to commissionBdt,
-                        "timestamp" to FieldValue.serverTimestamp()
-                    )
-                )
-                tx.update(
-                    reqRef,
-                    mapOf(
-                        "commissionCredited" to true,
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                )
-                tx.update(
-                    referrerRef,
-                    mapOf(
-                        "walletBalanceBdt" to FieldValue.increment(commissionBdt),
-                        "totalReferralEarningsBdt" to FieldValue.increment(commissionBdt),
-                        "referralEarningsBdt" to FieldValue.increment(commissionBdt),
-                        "lastCommissionReqId" to requestId,
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                )
-                if (referralSnap.exists()) {
-                    tx.update(
-                        referralRef,
-                        mapOf(
-                            "totalCommissionsBdt" to FieldValue.increment(commissionBdt),
-                            "rewardAmountBdt" to FieldValue.increment(commissionBdt),
-                            "rewardCredited" to true,
-                            "lastCommissionReqId" to requestId,
-                            "updatedAt" to FieldValue.serverTimestamp()
-                        )
-                    )
-                }
-                true
-            }.await()
-            Result.success(credited)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.WRITE, commissionRef.path)
-            Result.failure(e)
-        } finally {
-            inFlightCommissions.remove(requestId)
-        }
-    }
+    /**
+     * Disabled under strict Firestore rules: Admin App credits referral commissions and writes
+     * commissionCredited/walletBalanceBdt directly. Client must NEVER write protected fields on
+     * payment_requests, users/{referrerUid}, or referral_commissions during sync.
+     */
+    @Suppress("UNUSED_PARAMETER")
+    suspend fun creditReferralCommissionIfPending(requestId: String, buyerUid: String): Result<Boolean> =
+        Result.success(false)
 
     /**
      * Disabled as a plan-unlock override: users/{uid} is the single authoritative source of truth.
