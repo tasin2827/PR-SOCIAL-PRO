@@ -1,0 +1,47 @@
+{
+  "project_info": {
+    "project_number": "985344281716",
+    "project_id": "pr-social-42e9e",
+    "storage_bucket": "pr-social-42e9e.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:985344281716:android:4b92879aa825715089d521",
+        "android_client_info": {
+          "package_name": "com.tasin.prsocialpro"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "985344281716-mnvqrbesmlj81qor7uvq2hgpkma024ii.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.tasin.prsocialpro",
+            "certificate_hash": "229b9d22660ff6f60ac99783b8bdec2e9a614c4f"
+          }
+        },
+        {
+          "client_id": "985344281716-lq658ocfai3l5d94j6od1npe711fcqal.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyB-64-ePm4PFFcC6LmQ1gf8jRzM9zWELjc"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "985344281716-lq658ocfai3l5d94j6od1npe711fcqal.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
