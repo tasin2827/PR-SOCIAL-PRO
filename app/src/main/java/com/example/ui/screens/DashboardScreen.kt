@@ -89,9 +89,11 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -327,7 +329,12 @@ fun DashboardScreen(
                             Column(modifier = Modifier.fillMaxWidth()) {
                                 Text(
                                     text = "Enable Overlay & Unrestricted Battery for Screen-Off Mode",
-                                    style = MaterialTheme.typography.titleMedium.copy(color = AmberWarning)
+                                    style = MaterialTheme.typography.titleMedium.copy(
+                                        color = AmberWarning,
+                                        fontFamily = FontFamily.SansSerif,
+                                        fontWeight = FontWeight.Bold,
+                                        letterSpacing = 0.sp
+                                    )
                                 )
                                 Spacer(Modifier.height(2.dp))
                                 Text(
@@ -440,6 +447,9 @@ fun DashboardScreen(
                                             },
                                             style = MaterialTheme.typography.labelSmall.copy(
                                                 color = if (state.isPlanActive) EmeraldActive else AmberWarning,
+                                                fontFamily = FontFamily.SansSerif,
+                                                fontWeight = FontWeight.Medium,
+                                                letterSpacing = 0.sp,
                                                 fontFeatureSettings = TabularNumericStyle.fontFeatureSettings
                                             ),
                                             maxLines = 1,
@@ -509,6 +519,9 @@ fun DashboardScreen(
                                         text = stats.siteBalanceText,
                                         style = MaterialTheme.typography.headlineLarge.copy(
                                             color = SunsetGold,
+                                            fontFamily = FontFamily.SansSerif,
+                                            fontWeight = FontWeight.ExtraBold,
+                                            letterSpacing = (-0.4).sp,
                                             fontFeatureSettings = TabularNumericStyle.fontFeatureSettings
                                         )
                                     )
@@ -529,7 +542,9 @@ fun DashboardScreen(
                                         text = "Pending Balance",
                                         style = MaterialTheme.typography.labelSmall.copy(
                                             color = AmberWarning,
-                                            fontWeight = FontWeight.SemiBold
+                                            fontFamily = FontFamily.SansSerif,
+                                            fontWeight = FontWeight.Bold,
+                                            letterSpacing = 0.1.sp
                                         ),
                                         maxLines = 1
                                     )
