@@ -48,17 +48,42 @@ jobs:
 
       - name: Prepare debug keystore & env
         env:
+          DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
           GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
           GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
         shell: bash
         run: |
-          if [ ! -f debug.keystore ]; then
-            if [ -f debug.keystore.base64 ]; then
-              base64 -d debug.keystore.base64 > debug.keystore
-            else
-              keytool -genkey -v -keystore debug.keystore -storepass android \
-                -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 \
-                -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+          KEYSTORE_SOURCE=""
+          KEYSTORE_CREATED=false
+          if [ -n "$DEBUG_KEYSTORE_BASE64" ]; then
+            printf '%s' "$DEBUG_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > debug.keystore
+            KEYSTORE_SOURCE="secret:DEBUG_KEYSTORE_BASE64"
+          elif [ -f debug.keystore ]; then
+            KEYSTORE_SOURCE="repo:debug.keystore"
+          elif [ -f app/debug.keystore ]; then
+            cp app/debug.keystore debug.keystore
+            KEYSTORE_SOURCE="repo:app/debug.keystore"
+          elif [ -f debug.keystore.base64 ]; then
+            base64 -d debug.keystore.base64 > debug.keystore
+            KEYSTORE_SOURCE="repo:debug.keystore.base64"
+          else
+            keytool -genkey -v -keystore debug.keystore -storepass android \
+              -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 \
+              -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+            base64 -w 0 debug.keystore > debug.keystore.base64
+            KEYSTORE_SOURCE="generated:new"
+            KEYSTORE_CREATED=true
+          fi
+          echo "Using permanent debug keystore from: $KEYSTORE_SOURCE"
+          echo "KEYSTORE_CREATED=$KEYSTORE_CREATED" >> "$GITHUB_ENV"
+          echo "KEYSTORE_SOURCE=$KEYSTORE_SOURCE" >> "$GITHUB_ENV"
+          if [ "$KEYSTORE_CREATED" = "true" ] && [ "${{ github.event_name }}" != "pull_request" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add debug.keystore.base64
+            if ! git diff --cached --quiet; then
+              git commit -m "chore: persist permanent debug.keystore.base64 [skip ci]"
+              git push || echo "::warning::Could not push debug.keystore.base64 automatically; please save debug.keystore.base64 or set DEBUG_KEYSTORE_BASE64 secret."
             fi
           fi
           if [ ! -f .env ] && [ -f .env.example ]; then
@@ -110,6 +135,36 @@ jobs:
       - name: Fallback Build Debug APK when Release Secrets Missing
         if: ${{ github.event.inputs.build_type == 'release' && steps.release_signing.outputs.configured != 'true' }}
         run: ./gradlew assembleDebug --no-daemon
+
+      - name: Print Debug Keystore SHA-1 & Summary
+        if: always()
+        shell: bash
+        run: |
+          KEYSTORE_PATH="debug.keystore"
+          if [ ! -f "$KEYSTORE_PATH" ] && [ -f app/debug.keystore ]; then
+            KEYSTORE_PATH="app/debug.keystore"
+          fi
+          if [ -f "$KEYSTORE_PATH" ]; then
+            SHA1_LINE="$(keytool -list -v -keystore "$KEYSTORE_PATH" -alias androiddebugkey -storepass android | grep "SHA1:")"
+            SHA256_LINE="$(keytool -list -v -keystore "$KEYSTORE_PATH" -alias androiddebugkey -storepass android | grep "SHA256:")"
+            echo "=================== YOUR APP SHA-1 ==================="
+            echo "$SHA1_LINE"
+            echo "$SHA256_LINE"
+            echo "Source: ${KEYSTORE_SOURCE:-unknown}"
+            echo "======================================================"
+            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+              {
+                echo "### App Signing Fingerprints (\`$KEYSTORE_PATH\`)"
+                echo "- Source: \`${KEYSTORE_SOURCE:-unknown}\`"
+                echo '```text'
+                echo "$SHA1_LINE"
+                echo "$SHA256_LINE"
+                echo '```'
+              } >> "$GITHUB_STEP_SUMMARY"
+            fi
+          else
+            echo "::warning::No debug keystore found at debug.keystore or app/debug.keystore"
+          fi
 
       - name: Package APK Artifacts
         shell: bash
