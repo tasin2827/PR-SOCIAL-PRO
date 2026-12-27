@@ -6,4 +6,5 @@
     <string name="firebase_storage_bucket" translatable="false">pr-social-42e9e.firebasestorage.app</string>
     <string name="firebase_sender_id" translatable="false">985344281716</string>
     <string name="firebase_app_id" translatable="false">1:985344281716:android:4b92879aa825715089d521</string>
+    <string name="firebase_web_client_id" translatable="false">985344281716-lq658ocfai3l5d94j6od1npe711fcqal.apps.googleusercontent.com</string>
 </resources>

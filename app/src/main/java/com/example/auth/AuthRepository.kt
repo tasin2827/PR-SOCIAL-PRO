@@ -63,15 +63,20 @@ class AuthRepository(
 
         fun resolveDefaultWebClientId(context: Context): String {
             return try {
-                context.getString(com.example.R.string.default_web_client_id).trim()
+                val resId = context.resources.getIdentifier(
+                    "default_web_client_id",
+                    "string",
+                    context.packageName
+                )
+                val fromGoogleServices = if (resId != 0) context.getString(resId).trim() else ""
+                if (fromGoogleServices.isNotBlank()) {
+                    fromGoogleServices
+                } else {
+                    context.getString(com.example.R.string.firebase_web_client_id).trim()
+                }
             } catch (_: Exception) {
                 try {
-                    val resId = context.resources.getIdentifier(
-                        "default_web_client_id",
-                        "string",
-                        context.packageName
-                    )
-                    if (resId != 0) context.getString(resId).trim() else ""
+                    context.getString(com.example.R.string.firebase_web_client_id).trim()
                 } catch (_: Exception) {
                     ""
                 }
