@@ -63,14 +63,18 @@ class AuthRepository(
 
         fun resolveDefaultWebClientId(context: Context): String {
             return try {
-                val resId = context.resources.getIdentifier(
-                    "default_web_client_id",
-                    "string",
-                    context.packageName
-                )
-                if (resId != 0) context.getString(resId).trim() else ""
+                context.getString(com.example.R.string.default_web_client_id).trim()
             } catch (_: Exception) {
-                ""
+                try {
+                    val resId = context.resources.getIdentifier(
+                        "default_web_client_id",
+                        "string",
+                        context.packageName
+                    )
+                    if (resId != 0) context.getString(resId).trim() else ""
+                } catch (_: Exception) {
+                    ""
+                }
             }
         }
     }
