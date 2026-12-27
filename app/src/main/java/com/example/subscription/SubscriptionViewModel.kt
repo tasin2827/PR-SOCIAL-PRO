@@ -80,19 +80,23 @@ class SubscriptionViewModel @JvmOverloads constructor(
         }
 
         viewModelScope.launch {
-            repository.observePackages().collectLatest { (pkgs, diag) ->
+            SubscriptionRepository.sharedLastSyncError.collectLatest {
+                recomputePlanState()
+            }
+        }
+
+        viewModelScope.launch {
+            repository.observePackages().collectLatest { (pkgs, _) ->
                 if (pkgs.isNotEmpty() && pkgs !== SubscriptionPackage.FALLBACK_PACKAGES) {
                     _state.value = _state.value.copy(
                         packages = pkgs,
-                        syncDiagnostic = diag,
                         isLoadingPackages = false
                     )
                 } else {
-                    val (fallbackPkgs, fallbackDiag) = repository.fetchPackagesFromServerWithFallbacks()
+                    val (fallbackPkgs, _) = repository.fetchPackagesFromServerWithFallbacks()
                     val resolved = fallbackPkgs.ifEmpty { SubscriptionPackage.FALLBACK_PACKAGES }
                     _state.value = _state.value.copy(
                         packages = resolved,
-                        syncDiagnostic = if (fallbackPkgs.isNotEmpty()) fallbackDiag else diag,
                         isLoadingPackages = false
                     )
                 }
@@ -130,7 +134,7 @@ class SubscriptionViewModel @JvmOverloads constructor(
             if (serverUserSnap != null) {
                 lastPlanSnap = SubscriptionRepository.parseAuthoritativePlan(uid, serverUserSnap)
             }
-            val (pkgs, diag) = repository.fetchPackagesFromServerWithFallbacks()
+            val (pkgs, _) = repository.fetchPackagesFromServerWithFallbacks()
             val paymentCfg = repository.fetchPaymentSettingsFromServer()
             val payments = repository.fetchFallbackPaymentRequests(
                 uid,
@@ -140,8 +144,7 @@ class SubscriptionViewModel @JvmOverloads constructor(
             _state.value = _state.value.copy(
                 serverTimeOffsetMs = offset,
                 packages = pkgs.ifEmpty { SubscriptionPackage.FALLBACK_PACKAGES },
-                paymentSettings = paymentCfg,
-                syncDiagnostic = diag
+                paymentSettings = paymentCfg
             )
             recomputePlanState()
             _isBusy.value = false
@@ -155,7 +158,7 @@ class SubscriptionViewModel @JvmOverloads constructor(
             if (serverUserSnap != null) {
                 lastPlanSnap = SubscriptionRepository.parseAuthoritativePlan(uid, serverUserSnap)
             }
-            val (pkgs, diag) = repository.fetchPackagesFromServerWithFallbacks()
+            val (pkgs, _) = repository.fetchPackagesFromServerWithFallbacks()
             val paymentCfg = repository.fetchPaymentSettingsFromServer()
             val payments = repository.fetchFallbackPaymentRequests(
                 uid,
@@ -167,7 +170,6 @@ class SubscriptionViewModel @JvmOverloads constructor(
             _state.value = _state.value.copy(
                 packages = pkgs.ifEmpty { SubscriptionPackage.FALLBACK_PACKAGES },
                 paymentSettings = paymentCfg,
-                syncDiagnostic = diag,
                 isLoadingPackages = false
             )
             recomputePlanState()
@@ -284,13 +286,28 @@ class SubscriptionViewModel @JvmOverloads constructor(
 
     private fun recomputePlanState() {
         val snap = lastPlanSnap ?: SubscriptionRepository.sharedPlanState.value
-        val nowMs = System.currentTimeMillis() + _state.value.serverTimeOffsetMs
+        val hasServerTime = SubscriptionRepository.sharedHasVerifiedServerTime.value
+        val trueServerNowMs = if (hasServerTime) {
+            System.currentTimeMillis() + _state.value.serverTimeOffsetMs
+        } else {
+            System.currentTimeMillis()
+        }
+        val errStr = SubscriptionRepository.sharedLastSyncError.value ?: "OK"
+        val nowStr = SubscriptionRepository.formatDiagTime(trueServerNowMs)
+
         if (snap == null) {
-            _state.value = _state.value.copy(paymentRequests = lastPayments)
+            _state.value = _state.value.copy(
+                paymentRequests = lastPayments,
+                syncDiagnostic = "plan=none | exp=none | now=$nowStr | err=$errStr"
+            )
             return
         }
+        val expDateStr = if (snap.expiresAtMs > 0L) SubscriptionRepository.formatDiagTime(snap.expiresAtMs) else "none"
+        val planTypeStr = snap.planType.ifBlank { "none" }
+        val diagLine = "plan=$planTypeStr | exp=$expDateStr | now=$nowStr | err=$errStr"
         val hasUsedTrial = snap.hasUsedTrial || _state.value.deviceTrialClaimed
-        if (snap.isBlocked || snap.isRevoked || snap.planType == "none") {
+
+        if (snap.isBlocked || snap.isRevoked || snap.planType == "none" || snap.expiresAtMs <= 0L) {
             _state.value = _state.value.copy(
                 isPlanActive = false,
                 planStatus = when {
@@ -303,22 +320,25 @@ class SubscriptionViewModel @JvmOverloads constructor(
                 expiresAtMs = 0L,
                 remainingTimeMs = 0L,
                 hasUsedTrial = hasUsedTrial,
-                paymentRequests = lastPayments
+                paymentRequests = lastPayments,
+                syncDiagnostic = diagLine
             )
             return
         }
-        val expiresAtMs = snap.expiresAtMs
-        val remaining = (expiresAtMs - nowMs).coerceAtLeast(0L)
-        val active = (snap.planStatus == "active" || snap.planStatus == "trial") && remaining > 0L
+        val effectiveExpiryMs = snap.expiresAtMs
+        val remaining = (effectiveExpiryMs - trueServerNowMs).coerceAtLeast(0L)
+        val active = (snap.planStatus == "active" || snap.planStatus == "trial") &&
+            trueServerNowMs > 0L && effectiveExpiryMs > trueServerNowMs
 
         _state.value = _state.value.copy(
             isPlanActive = active,
-            planStatus = if (active) snap.planStatus else if (expiresAtMs > 0L) "expired" else "free",
+            planStatus = if (active) snap.planStatus else if (effectiveExpiryMs > 0L) "expired" else "free",
             activePackageName = if (active) snap.activePackageName else "Free Tier",
-            expiresAtMs = expiresAtMs,
+            expiresAtMs = effectiveExpiryMs,
             remainingTimeMs = remaining,
             hasUsedTrial = hasUsedTrial,
-            paymentRequests = lastPayments
+            paymentRequests = lastPayments,
+            syncDiagnostic = diagLine
         )
     }
 }

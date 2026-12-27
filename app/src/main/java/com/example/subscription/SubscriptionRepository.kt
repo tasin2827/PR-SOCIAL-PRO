@@ -89,12 +89,30 @@ class SubscriptionRepository(
         private val _sharedServerTimeOffsetMs = MutableStateFlow(0L)
         val sharedServerTimeOffsetMs: StateFlow<Long> = _sharedServerTimeOffsetMs.asStateFlow()
 
+        private val _sharedHasVerifiedServerTime = MutableStateFlow(false)
+        val sharedHasVerifiedServerTime: StateFlow<Boolean> = _sharedHasVerifiedServerTime.asStateFlow()
+
+        private val _sharedLastSyncError = MutableStateFlow<String?>(null)
+        val sharedLastSyncError: StateFlow<String?> = _sharedLastSyncError.asStateFlow()
+
         private var sharedUserListener: ListenerRegistration? = null
         private var sharedListenedUid: String? = null
         private val sharedScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
         fun updateSharedServerTimeOffset(offsetMs: Long) {
             _sharedServerTimeOffsetMs.value = offsetMs
+            _sharedHasVerifiedServerTime.value = true
+        }
+
+        fun formatDiagTime(ms: Long): String {
+            if (ms <= 0L) return "none"
+            return try {
+                SimpleDateFormat("MMM d HH:mm", Locale.US).apply {
+                    timeZone = TimeZone.getTimeZone("UTC")
+                }.format(Date(ms)) + "Z"
+            } catch (_: Exception) {
+                ms.toString()
+            }
         }
 
         fun startSharedUserListener(context: Context, uid: String?) {
@@ -116,6 +134,7 @@ class SubscriptionRepository(
                 sharedUserListener = ref.addSnapshotListener(MetadataChanges.INCLUDE) { snap, err ->
                     // NEVER revoke/clear on transient offline, UNAVAILABLE, or timeout errors
                     if (err != null) {
+                        _sharedLastSyncError.value = err.code.name
                         handleFirestoreError(err, OperationType.GET, ref.path)
                         return@addSnapshotListener
                     }
@@ -131,6 +150,7 @@ class SubscriptionRepository(
                 sharedUserListener = null
                 sharedListenedUid = null
                 _sharedPlanState.value = null
+                _sharedLastSyncError.value = null
             }
         }
 
@@ -146,6 +166,9 @@ class SubscriptionRepository(
             if (parsed.isFromCache && !parsed.exists) {
                 return
             }
+            if (!parsed.isFromCache) {
+                _sharedLastSyncError.value = null
+            }
             _sharedPlanState.value = parsed
         }
 
@@ -155,11 +178,14 @@ class SubscriptionRepository(
             return try {
                 val snap = firestore.collection("users").document(uid).get(Source.SERVER).await()
                 val parsed = parseAuthoritativePlan(uid, snap)
+                _sharedLastSyncError.value = null
                 _sharedPlanState.value = parsed
                 parsed
             } catch (e: CancellationException) {
                 throw e
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                _sharedLastSyncError.value = (e as? com.google.firebase.firestore.FirebaseFirestoreException)?.code?.name
+                    ?: e.javaClass.simpleName
                 null
             }
         }
@@ -295,31 +321,31 @@ class SubscriptionRepository(
                     if (!raw.isFinite() || raw <= 0.0) null
                     else {
                         val v = raw.toLong()
-                        if (v in 1L..9_999_999_999L) v * 1000L else v
+                        if (v in 1L until 1_000_000_000_000L) v * 1000L else v
                     }
                 }
                 is Float -> {
                     if (!raw.isFinite() || raw <= 0f) null
                     else {
                         val v = raw.toLong()
-                        if (v in 1L..9_999_999_999L) v * 1000L else v
+                        if (v in 1L until 1_000_000_000_000L) v * 1000L else v
                     }
                 }
                 is Number -> {
                     val v = raw.toLong()
                     if (v <= 0L) null
-                    else if (v in 1L..9_999_999_999L) v * 1000L else v
+                    else if (v in 1L until 1_000_000_000_000L) v * 1000L else v
                 }
                 is String -> {
                     val trimmed = raw.trim()
                     if (trimmed.isEmpty()) return null
                     trimmed.toLongOrNull()?.let { v ->
                         return if (v <= 0L) null
-                        else if (v in 1L..9_999_999_999L) v * 1000L else v
+                        else if (v in 1L until 1_000_000_000_000L) v * 1000L else v
                     }
                     trimmed.toDoubleOrNull()?.takeIf { it.isFinite() && it > 0.0 }?.let { d ->
                         val v = d.toLong()
-                        return if (v in 1L..9_999_999_999L) v * 1000L else v
+                        return if (v in 1L until 1_000_000_000_000L) v * 1000L else v
                     }
                     val patterns = listOf(
                         "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",
@@ -415,11 +441,14 @@ class SubscriptionRepository(
         val firestore = db ?: return null
         return try {
             val snap = firestore.collection("users").document(uid).get(Source.SERVER).await()
+            _sharedLastSyncError.value = null
             publishUserSnapshot(uid, snap)
             snap
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            _sharedLastSyncError.value = (e as? com.google.firebase.firestore.FirebaseFirestoreException)?.code?.name
+                ?: e.javaClass.simpleName
             null
         }
     }

@@ -643,12 +643,12 @@ fun DashboardScreen(
 
                             Spacer(Modifier.height(10.dp))
                             Text(
-                                text = "Sync: ${state.syncDiagnostic} • Offset ${state.serverTimeOffsetMs}ms",
-                                style = MaterialTheme.typography.bodyMedium.copy(
+                                text = "Sync: ${state.syncDiagnostic}",
+                                style = MaterialTheme.typography.labelSmall.copy(
                                     color = TextMuted,
                                     fontFeatureSettings = TabularNumericStyle.fontFeatureSettings
                                 ),
-                                maxLines = 1,
+                                maxLines = 2,
                                 overflow = TextOverflow.Ellipsis
                             )
 
