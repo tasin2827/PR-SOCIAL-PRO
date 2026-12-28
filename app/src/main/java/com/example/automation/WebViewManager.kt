@@ -343,7 +343,11 @@ class WebViewManager(
             }
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+                if (isMainTab) {
+                    setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+                } else {
+                    setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, true)
+                }
             }
 
             val wv = this
@@ -468,43 +472,25 @@ class WebViewManager(
                         popupWebView.destroy()
                         return false
                     }
-                    val freshViewer = createConfiguredWebView(isMainTab = false).apply {
-                        setBackgroundColor(Color.WHITE)
+                    // Reuse existing viewerWebView instead of creating/destroying a new Chromium WebView per task
+                    val reusableViewer = viewerWebView
+                    runCatching {
+                        reusableViewer.stopLoading()
+                        reusableViewer.setBackgroundColor(Color.WHITE)
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            reusableViewer.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+                        }
+                        reusableViewer.onResume()
+                        reusableViewer.resumeTimers()
                     }
-                    val oldViewer = viewerWebView
-                    val parentContainer = oldViewer.parent as? ViewGroup
-                    val preservedLp = oldViewer.layoutParams ?: FrameLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT
-                    )
-
-                    viewerWebView = freshViewer
                     _isIgViewerOpen.value = true
                     if (activeLiveWebTab.value == 0) activeLiveWebTab.value = 1
-
-                    if (parentContainer != null) {
-                        try {
-                            parentContainer.removeView(oldViewer)
-                            parentContainer.addView(freshViewer, preservedLp)
-                            syncActiveTabPresentation(parentContainer)
-                        } catch (_: Exception) {
-                        }
-                    }
-                    _viewerVersion.value += 1
+                    syncActiveTabPresentation(reusableViewer.parent as? ViewGroup)
 
                     val transport = resultMsg.obj as? WebView.WebViewTransport
                     if (transport != null) {
-                        transport.webView = freshViewer
+                        transport.webView = reusableViewer
                         resultMsg.sendToTarget()
-                    }
-                    if (oldViewer !== freshViewer) {
-                        mainHandler.post {
-                            try {
-                                (oldViewer.parent as? ViewGroup)?.removeView(oldViewer)
-                                oldViewer.destroy()
-                            } catch (_: Exception) {
-                            }
-                        }
                     }
                     return true
                 }
@@ -616,29 +602,55 @@ class WebViewManager(
     }
 
     @Volatile
-    private var isRecoveringFromRendererCrash: Boolean = false
+    private var isRecoveringMainRenderer: Boolean = false
+    @Volatile
+    private var isRecoveringViewerRenderer: Boolean = false
+    @Volatile
+    private var clearViewerCount: Int = 0
 
     private fun recreateAndRecoverWebViews(
         crashedIsMain: Boolean,
         fallbackParent: ViewGroup? = null,
         fallbackLp: ViewGroup.LayoutParams? = null
     ) {
-        runOnMain {
-            if (isRecoveringFromRendererCrash) return@runOnMain
-            isRecoveringFromRendererCrash = true
-            try {
-                if (crashedIsMain) {
+        if (crashedIsMain) {
+            if (isRecoveringMainRenderer) return
+            isRecoveringMainRenderer = true
+            mainHandler.postDelayed({
+                try {
                     recreateMainWebViewAfterCrash(fallbackParent, fallbackLp)
-                } else {
-                    recreateViewerWebView(switchToMainTab = true, fallbackParent = fallbackParent, fallbackLp = fallbackLp)
+                    runCatching { mainWebView.clearCache(false) }
+                    ensureSizedIfDetached()
+                    keepWebViewsAwake()
+                } catch (t: Throwable) {
+                    Log.w("WebViewManager", "Main renderer recovery caught error: ${t.message}")
+                } finally {
+                    isRecoveringMainRenderer = false
                 }
-                ensureSizedIfDetached()
-                keepWebViewsAwake()
-            } catch (t: Throwable) {
-                Log.w("WebViewManager", "Renderer recovery caught error: ${t.message}")
-            } finally {
-                isRecoveringFromRendererCrash = false
-            }
+            }, 500L)
+        } else {
+            if (isRecoveringViewerRenderer) return
+            isRecoveringViewerRenderer = true
+            // Stagger viewer recreation so simultaneous PR Social + Instagram LMK kills don't double-spike RAM
+            val delayMs = if (isRecoveringMainRenderer || activeLiveWebTab.value == 0) 1_500L else 400L
+            mainHandler.postDelayed({
+                try {
+                    val switchToMain = activeLiveWebTab.value != 1
+                    recreateViewerWebView(
+                        switchToMainTab = switchToMain,
+                        fallbackParent = fallbackParent,
+                        fallbackLp = fallbackLp
+                    )
+                    runCatching { viewerWebView.clearCache(false) }
+                    if (switchToMain && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        runCatching { viewerWebView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, true) }
+                    }
+                } catch (t: Throwable) {
+                    Log.w("WebViewManager", "Viewer renderer recovery caught error: ${t.message}")
+                } finally {
+                    isRecoveringViewerRenderer = false
+                }
+            }, delayMs)
         }
     }
 
@@ -742,6 +754,9 @@ class WebViewManager(
     fun loadInViewerTab(url: String) {
         mainHandler.post {
             viewerWebView.setBackgroundColor(Color.WHITE)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                runCatching { viewerWebView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false) }
+            }
             viewerWebView.onResume()
             viewerWebView.resumeTimers()
             viewerWebView.loadUrl(url)
@@ -760,10 +775,41 @@ class WebViewManager(
             viewerWebView.setBackgroundColor(Color.WHITE)
             runCatching { viewerWebView.loadUrl("about:blank") }
             runCatching { viewerWebView.clearHistory() }
+            runCatching { viewerWebView.clearFormData() }
+            clearViewerCount++
+            if (clearViewerCount % 5 == 0) {
+                // Free decoded Instagram images/JS cache without touching cookies or login sessions
+                runCatching { viewerWebView.clearCache(false) }
+                runCatching { System.gc() }
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                runCatching { viewerWebView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, true) }
+            }
             _viewerPageUrl.value = "about:blank"
             _isIgViewerOpen.value = false
             if (activeLiveWebTab.value == 1) {
                 activeLiveWebTab.value = 0
+            }
+        }
+    }
+
+    fun trimMemory(aggressive: Boolean = false) {
+        runOnMain {
+            val viewerIdle = activeLiveWebTab.value == 0 &&
+                (_viewerPageUrl.value.isBlank() || _viewerPageUrl.value == "about:blank")
+            if (viewerIdle || aggressive) {
+                runCatching { viewerWebView.clearCache(false) }
+                if (viewerIdle) {
+                    runCatching { viewerWebView.clearHistory() }
+                    runCatching { viewerWebView.clearFormData() }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        runCatching { viewerWebView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, true) }
+                    }
+                }
+            }
+            if (aggressive) {
+                runCatching { mainWebView.clearCache(false) }
+                runCatching { System.gc() }
             }
         }
     }
@@ -1269,7 +1315,12 @@ class WebViewManager(
     fun keepWebViewsAwake() {
         runOnMain {
             ensureSizedIfDetached()
+            val viewerActive = activeLiveWebTab.value == 1 ||
+                _isIgViewerOpen.value ||
+                (_viewerPageUrl.value.isNotBlank() && _viewerPageUrl.value != "about:blank")
             allWebViews().forEach { wv ->
+                // Do not wake an idle about:blank Instagram viewer so it doesn't pin extra RAM
+                if (wv === viewerWebView && !viewerActive) return@forEach
                 runCatching { wv.visibility = View.VISIBLE }
                 runCatching {
                     if (wv.windowVisibility != View.VISIBLE) {

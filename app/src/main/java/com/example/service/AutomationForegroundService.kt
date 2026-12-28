@@ -8,6 +8,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.BroadcastReceiver
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -132,6 +133,10 @@ class AutomationForegroundService : Service() {
     private var lastNotificationUpdateMs: Long = 0L
     @Volatile
     private var lastNotificationText: String = ""
+    @Volatile
+    private var lastWatchdogAlarmRefreshMs: Long = 0L
+    @Volatile
+    private var lastTrimLogMs: Long = 0L
     private val authStateListener = FirebaseAuth.AuthStateListener { firebaseAuth ->
         val uid = firebaseAuth.currentUser?.uid
         if (uid != monitoredUid) {
@@ -286,6 +291,7 @@ class AutomationForegroundService : Service() {
         startForegroundNotification("Starting PR Social Pro...")
         acquireWakeLocks()
         startSilentMediaKeepAlive()
+        scheduleResurrectionAlarm(delayMs = 90_000L, logEvent = false)
         val activeUid = safeFirebaseAuth()?.currentUser?.uid
         if (activeUid != monitoredUid || subscriptionMonitorJob == null) {
             startSubscriptionMonitor(activeUid)
@@ -360,6 +366,7 @@ class AutomationForegroundService : Service() {
             isExpected = isExpectedStop
         )
         clearActiveRunState()
+        cancelResurrectionAlarm()
         countdownJob?.cancel()
         stopSilentMediaKeepAlive()
         engine.stopEngine(cleanReason)
@@ -747,6 +754,11 @@ class AutomationForegroundService : Service() {
                             }
                         }
                         webViewManager.keepWebViewsAwake()
+                        val nowElapsed = SystemClock.elapsedRealtime()
+                        if (nowElapsed - lastWatchdogAlarmRefreshMs >= 45_000L) {
+                            lastWatchdogAlarmRefreshMs = nowElapsed
+                            scheduleResurrectionAlarm(delayMs = 90_000L, logEvent = false)
+                        }
                     }
                 } catch (e: CancellationException) {
                     throw e
@@ -1212,7 +1224,7 @@ class AutomationForegroundService : Service() {
         return String.format(Locale.US, "%02d:%02d:%02d", h, m, s)
     }
 
-    private fun scheduleResurrectionAlarm() {
+    private fun scheduleResurrectionAlarm(delayMs: Long = 2_500L, logEvent: Boolean = true) {
         try {
             val shouldBeRunning = runPrefs.getBoolean(
                 KEY_SHOULD_BE_RUNNING,
@@ -1237,12 +1249,64 @@ class AutomationForegroundService : Service() {
             )
             am.setAndAllowWhileIdle(
                 AlarmManager.ELAPSED_REALTIME_WAKEUP,
-                SystemClock.elapsedRealtime() + 2_500L,
+                SystemClock.elapsedRealtime() + delayMs,
                 pi
             )
-            StopDiagnostics.recordEvent(this, "RESTART_SCHEDULED", "2.5s AlarmManager wake")
+            lastWatchdogAlarmRefreshMs = SystemClock.elapsedRealtime()
+            if (logEvent) {
+                StopDiagnostics.recordEvent(this, "RESTART_SCHEDULED", "${delayMs / 1000L}s AlarmManager wake")
+            }
         } catch (e: Exception) {
             StopDiagnostics.recordEvent(this, "RESTART_ALARM_ERR", "${e::class.java.simpleName}: ${e.message.orEmpty().take(100)}")
+        }
+    }
+
+    private fun cancelResurrectionAlarm() {
+        try {
+            val am = getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+            val restartIntent = Intent(this, ServiceRestartReceiver::class.java)
+            val pi = PendingIntent.getBroadcast(
+                this,
+                7029,
+                restartIntent,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_NO_CREATE
+            )
+            if (pi != null) {
+                am.cancel(pi)
+                pi.cancel()
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (!::webViewManager.isInitialized) return
+        val aggressive = level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
+            level >= ComponentCallbacks2.TRIM_MEMORY_COMPLETE
+        val shouldTrim = aggressive ||
+            level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
+            level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND
+        if (shouldTrim) {
+            webViewManager.trimMemory(aggressive = aggressive)
+            val now = SystemClock.elapsedRealtime()
+            if (aggressive && now - lastTrimLogMs >= 30_000L) {
+                lastTrimLogMs = now
+                StopDiagnostics.recordEvent(this, "TRIM_MEMORY", "level=$level aggressive=$aggressive")
+            }
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onLowMemory() {
+        super.onLowMemory()
+        if (::webViewManager.isInitialized) {
+            webViewManager.trimMemory(aggressive = true)
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastTrimLogMs >= 30_000L) {
+                lastTrimLogMs = now
+                StopDiagnostics.recordEvent(this, "LOW_MEMORY", "trimmed caches")
+            }
         }
     }
 
