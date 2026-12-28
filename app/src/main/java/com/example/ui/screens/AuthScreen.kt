@@ -1,10 +1,5 @@
 package com.example.ui.screens
 
-import android.app.Activity
-import android.content.Context
-import android.content.ContextWrapper
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -22,7 +17,6 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -44,25 +38,21 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AlternateEmail
 import androidx.compose.material.icons.filled.CardGiftcard
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Email
-import androidx.compose.material.icons.filled.ExpandLess
-import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -77,13 +67,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -92,14 +78,12 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.auth.AuthRepository
 import com.example.auth.AuthViewModel
-import com.example.config.AuthMode
 import com.example.ui.components.InstagramLogoBadge
 import com.example.ui.components.ObsidianCard
 import com.example.ui.components.PrBrandBadge
@@ -112,11 +96,6 @@ import com.example.ui.theme.SunsetOrange
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
-import com.google.android.gms.auth.api.signin.GoogleSignIn
-import com.google.android.gms.auth.api.signin.GoogleSignInOptions
-import com.google.android.gms.auth.api.signin.GoogleSignInStatusCodes
-import com.google.android.gms.common.api.ApiException
-import com.google.android.gms.common.api.CommonStatusCodes
 import kotlinx.coroutines.delay
 import kotlin.math.PI
 import kotlin.math.roundToInt
@@ -149,95 +128,15 @@ fun AuthScreen(
     onClearDeviceError: () -> Unit = {}
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
-    val context = LocalContext.current
-    val authMode = uiState.authMode
-    val showGoogleAuth = authMode == AuthMode.GOOGLE_ONLY || authMode == AuthMode.BOTH
-    val showEmailAuth = authMode == AuthMode.EMAIL_ONLY || authMode == AuthMode.BOTH
-
     var isSignUpMode by rememberSaveable { mutableStateOf(true) }
     var name by remember { mutableStateOf("") }
     var email by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
-    var confirmPassword by remember { mutableStateOf("") }
+    var telegramUsername by remember { mutableStateOf("") }
     var referralCode by remember { mutableStateOf("") }
-    var showGoogleReferralField by rememberSaveable { mutableStateOf(false) }
     var showPassword by remember { mutableStateOf(false) }
-    var showConfirmPassword by remember { mutableStateOf(false) }
     var showForgotDialog by remember { mutableStateOf(false) }
     var resetEmail by remember { mutableStateOf("") }
-
-    val webClientId = remember(context) { AuthRepository.resolveDefaultWebClientId(context) }
-
-    val googleSignInLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.StartActivityForResult()
-    ) { activityResult ->
-        val data = activityResult.data
-        if (data == null && activityResult.resultCode != Activity.RESULT_OK) {
-            viewModel.setAuthLoading(false)
-            return@rememberLauncherForActivityResult
-        }
-        try {
-            val task = GoogleSignIn.getSignedInAccountFromIntent(data)
-            val account = task.getResult(ApiException::class.java)
-            val idToken = account?.idToken.orEmpty().trim()
-            if (idToken.isNotBlank()) {
-                viewModel.signInWithGoogleIdToken(idToken, referralCode)
-            } else {
-                viewModel.setAuthError(
-                    "Google Sign-In did not return an ID token. Verify your SHA-1 & Web Client ID in Firebase Console."
-                )
-            }
-        } catch (e: ApiException) {
-            when (e.statusCode) {
-                GoogleSignInStatusCodes.SIGN_IN_CANCELLED,
-                CommonStatusCodes.CANCELED -> {
-                    viewModel.setAuthLoading(false)
-                }
-                CommonStatusCodes.DEVELOPER_ERROR -> {
-                    viewModel.setAuthError(
-                        "Google Sign-In setup incomplete (code 10). Add your SHA-1 fingerprint & Web Client ID in Firebase Console and update google-services.json."
-                    )
-                }
-                else -> {
-                    viewModel.setAuthError(
-                        "Google Sign-In failed (code ${e.statusCode}). Please try again."
-                    )
-                }
-            }
-        } catch (e: Exception) {
-            viewModel.setAuthError(e.localizedMessage ?: "Google Sign-In failed. Please try again.")
-        }
-    }
-
-    fun launchGoogleSignIn() {
-        onClearDeviceError()
-        viewModel.clearMessages()
-        if (webClientId.isBlank()) {
-            viewModel.setAuthError(
-                "Google Sign-In is not configured yet in google-services.json (missing Web OAuth client ID). Enable Google Sign-In in Firebase Console, add your SHA-1 fingerprint, and replace app/google-services.json."
-            )
-            return
-        }
-        val activity = context.findActivity()
-        if (activity == null) {
-            viewModel.setAuthError("Unable to open Google Sign-In right now.")
-            return
-        }
-        try {
-            viewModel.setAuthLoading(true)
-            val gso = GoogleSignInOptions.Builder(GoogleSignInOptions.DEFAULT_SIGN_IN)
-                .requestIdToken(webClientId)
-                .requestEmail()
-                .build()
-            val client = GoogleSignIn.getClient(activity, gso)
-            // Clear cached selection so users can pick any Google account reliably
-            client.signOut().addOnCompleteListener {
-                googleSignInLauncher.launch(client.signInIntent)
-            }
-        } catch (e: Exception) {
-            viewModel.setAuthError(e.localizedMessage ?: "Could not launch Google Sign-In.")
-        }
-    }
 
     val fieldColors = OutlinedTextFieldDefaults.colors(
         focusedBorderColor = SunsetOrange,
@@ -395,49 +294,70 @@ fun AuthScreen(
 
             ObsidianCard {
                 Text(
-                    text = when {
-                        authMode == AuthMode.GOOGLE_ONLY -> "Welcome"
-                        isSignUpMode -> "Create Account"
-                        else -> "Login"
-                    },
+                    text = if (isSignUpMode) "Create Account" else "Login",
                     style = MaterialTheme.typography.headlineSmall
                 )
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    text = when {
-                        authMode == AuthMode.GOOGLE_ONLY -> "Continue with Google to access your bound device"
-                        isSignUpMode -> "Bind this account securely to your device"
-                        else -> "Sign in to your bound device"
+                    text = if (isSignUpMode) {
+                        "Bind this account securely to your device"
+                    } else {
+                        "Sign in to your bound device"
                     },
                     style = MaterialTheme.typography.bodyMedium.copy(color = TextSecondary)
                 )
                 Spacer(Modifier.height(14.dp))
 
                 val safeInitialError = if (
-                    showEmailAuth && isSignUpMode && initialDeviceError == AuthRepository.SESSION_CONFLICT_MESSAGE
+                    isSignUpMode && initialDeviceError == AuthRepository.SESSION_CONFLICT_MESSAGE
                 ) {
                     null
                 } else {
                     initialDeviceError
                 }
                 val combinedError = uiState.errorMessage ?: safeInitialError
+                val showForceLogin = !isSignUpMode && (
+                    uiState.showForceLoginOption ||
+                        combinedError == AuthRepository.SESSION_CONFLICT_MESSAGE
+                    )
+
                 AnimatedVisibility(visible = !combinedError.isNullOrBlank()) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(bottom = 12.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(CrimsonError.copy(alpha = 0.16f))
-                            .border(1.dp, CrimsonError.copy(alpha = 0.6f), RoundedCornerShape(12.dp))
-                            .padding(12.dp)
-                    ) {
-                        Text(
-                            text = combinedError.orEmpty(),
-                            style = MaterialTheme.typography.bodyMedium.copy(
-                                color = CrimsonError,
-                                fontWeight = FontWeight.SemiBold
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = if (showForceLogin) 10.dp else 12.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(CrimsonError.copy(alpha = 0.16f))
+                                .border(1.dp, CrimsonError.copy(alpha = 0.6f), RoundedCornerShape(12.dp))
+                                .padding(12.dp)
+                        ) {
+                            Text(
+                                text = combinedError.orEmpty(),
+                                style = MaterialTheme.typography.bodyMedium.copy(
+                                    color = CrimsonError,
+                                    fontWeight = FontWeight.SemiBold
+                                )
                             )
-                        )
+                        }
+                        if (showForceLogin) {
+                            ShimmerGradientButton(
+                                text = "Force Login & End Other Session",
+                                onClick = {
+                                    onClearDeviceError()
+                                    viewModel.loginWithEmail(
+                                        email = email,
+                                        password = password,
+                                        forceLogin = true
+                                    )
+                                },
+                                isLoading = uiState.isLoading,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(bottom = 12.dp),
+                                testTag = "auth_force_login_button"
+                            )
+                        }
                     }
                 }
 
@@ -458,121 +378,16 @@ fun AuthScreen(
                     }
                 }
 
-                if (showGoogleAuth) {
-                    GoogleContinueButton(
-                        isLoading = uiState.isLoading,
-                        onClick = { launchGoogleSignIn() },
-                        modifier = Modifier.fillMaxWidth()
-                    )
-
-                    if (authMode == AuthMode.GOOGLE_ONLY) {
-                        Spacer(Modifier.height(10.dp))
-                        Text(
-                            text = "Instant sign-up & login • No password needed",
-                            style = MaterialTheme.typography.bodySmall.copy(color = TextMuted),
-                            textAlign = TextAlign.Center,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        Spacer(Modifier.height(4.dp))
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .clickable { showGoogleReferralField = !showGoogleReferralField }
-                                .padding(vertical = 12.dp, horizontal = 4.dp),
-                            horizontalArrangement = Arrangement.Center,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.CardGiftcard,
-                                contentDescription = null,
-                                tint = SunsetOrange,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                text = "Have a referral code? (Optional)",
-                                style = MaterialTheme.typography.labelLarge.copy(color = ButtonBlueGlow)
-                            )
-                            Spacer(Modifier.width(4.dp))
-                            Icon(
-                                imageVector = if (showGoogleReferralField) {
-                                    Icons.Filled.ExpandLess
-                                } else {
-                                    Icons.Filled.ExpandMore
-                                },
-                                contentDescription = if (showGoogleReferralField) {
-                                    "Hide referral code field"
-                                } else {
-                                    "Show referral code field"
-                                },
-                                tint = ButtonBlueGlow,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-                        AnimatedVisibility(visible = showGoogleReferralField) {
-                            Column {
-                                OutlinedTextField(
-                                    value = referralCode,
-                                    onValueChange = {
-                                        referralCode = it.uppercase().take(20)
-                                        viewModel.clearMessages()
-                                    },
-                                    label = { Text("Referral Code (Optional)") },
-                                    leadingIcon = {
-                                        Icon(
-                                            Icons.Filled.CardGiftcard,
-                                            contentDescription = null,
-                                            tint = SunsetOrange
-                                        )
-                                    },
-                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii),
-                                    singleLine = true,
-                                    colors = fieldColors,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .testTag("auth_google_referral_input")
-                                )
-                                Spacer(Modifier.height(6.dp))
-                            }
-                        }
-                    }
-                }
-
-                if (authMode == AuthMode.BOTH) {
-                    Spacer(Modifier.height(14.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        HorizontalDivider(
-                            modifier = Modifier.weight(1f),
-                            color = TextMuted.copy(alpha = 0.25f)
-                        )
-                        Text(
-                            text = "OR",
-                            style = MaterialTheme.typography.labelMedium.copy(
-                                color = TextMuted,
-                                fontWeight = FontWeight.SemiBold
-                            ),
-                            modifier = Modifier.padding(horizontal = 12.dp)
-                        )
-                        HorizontalDivider(
-                            modifier = Modifier.weight(1f),
-                            color = TextMuted.copy(alpha = 0.25f)
-                        )
-                    }
-                    Spacer(Modifier.height(14.dp))
-                }
-
-                if (showEmailAuth) {
                 AnimatedVisibility(visible = isSignUpMode) {
                     Column {
                         OutlinedTextField(
                             value = name,
                             onValueChange = { name = it; viewModel.clearMessages() },
-                            label = { Text("Full Name") },
-                            leadingIcon = { Icon(Icons.Filled.Person, contentDescription = null, tint = SunsetOrange) },
+                            label = { Text("Your Name") },
+                            placeholder = { Text("Your Name") },
+                            leadingIcon = {
+                                Icon(Icons.Filled.Person, contentDescription = null, tint = SunsetOrange)
+                            },
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text),
                             singleLine = true,
                             colors = fieldColors,
@@ -588,7 +403,10 @@ fun AuthScreen(
                     value = email,
                     onValueChange = { email = it; viewModel.clearMessages() },
                     label = { Text("Email Address") },
-                    leadingIcon = { Icon(Icons.Filled.Email, contentDescription = null, tint = SunsetOrange) },
+                    placeholder = { Text("Email Address") },
+                    leadingIcon = {
+                        Icon(Icons.Filled.Email, contentDescription = null, tint = SunsetOrange)
+                    },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
                     singleLine = true,
                     colors = fieldColors,
@@ -602,8 +420,11 @@ fun AuthScreen(
                 OutlinedTextField(
                     value = password,
                     onValueChange = { password = it; viewModel.clearMessages() },
-                    label = { Text("Password (min 6 chars)") },
-                    leadingIcon = { Icon(Icons.Filled.Lock, contentDescription = null, tint = SunsetOrange) },
+                    label = { Text("Password (min 6 characters)") },
+                    placeholder = { Text("Password (min 6 characters)") },
+                    leadingIcon = {
+                        Icon(Icons.Filled.Lock, contentDescription = null, tint = SunsetOrange)
+                    },
                     trailingIcon = {
                         IconButton(onClick = { showPassword = !showPassword }) {
                             Icon(
@@ -613,7 +434,11 @@ fun AuthScreen(
                             )
                         }
                     },
-                    visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                    visualTransformation = if (showPassword) {
+                        VisualTransformation.None
+                    } else {
+                        PasswordVisualTransformation()
+                    },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                     singleLine = true,
                     colors = fieldColors,
@@ -623,41 +448,35 @@ fun AuthScreen(
                 )
 
                 AnimatedVisibility(visible = isSignUpMode) {
-                    val mismatch = confirmPassword.isNotEmpty() && confirmPassword != password
                     Column {
                         Spacer(Modifier.height(12.dp))
                         OutlinedTextField(
-                            value = confirmPassword,
-                            onValueChange = { confirmPassword = it; viewModel.clearMessages() },
-                            label = { Text("Confirm Password") },
-                            leadingIcon = { Icon(Icons.Filled.Lock, contentDescription = null, tint = SunsetOrange) },
-                            trailingIcon = {
-                                IconButton(onClick = { showConfirmPassword = !showConfirmPassword }) {
-                                    Icon(
-                                        imageVector = if (showConfirmPassword) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
-                                        contentDescription = "Toggle confirm password",
-                                        tint = TextSecondary
-                                    )
-                                }
+                            value = telegramUsername,
+                            onValueChange = { telegramUsername = it.take(40); viewModel.clearMessages() },
+                            label = { Text("Telegram Username (Optional)") },
+                            placeholder = { Text("@username") },
+                            leadingIcon = {
+                                Icon(Icons.Filled.AlternateEmail, contentDescription = null, tint = SunsetOrange)
                             },
-                            visualTransformation = if (showConfirmPassword) VisualTransformation.None else PasswordVisualTransformation(),
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                            isError = mismatch,
-                            supportingText = if (mismatch) {
-                                { Text("Passwords do not match", color = CrimsonError) }
-                            } else null,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii),
                             singleLine = true,
                             colors = fieldColors,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .testTag("auth_confirm_password_input")
+                                .testTag("auth_telegram_input")
                         )
                         Spacer(Modifier.height(12.dp))
                         OutlinedTextField(
                             value = referralCode,
-                            onValueChange = { referralCode = it.uppercase().take(20); viewModel.clearMessages() },
+                            onValueChange = {
+                                referralCode = it.uppercase().take(20)
+                                viewModel.clearMessages()
+                            },
                             label = { Text("Referral Code (Optional)") },
-                            leadingIcon = { Icon(Icons.Filled.CardGiftcard, contentDescription = null, tint = SunsetOrange) },
+                            placeholder = { Text("Referral Code (Optional)") },
+                            leadingIcon = {
+                                Icon(Icons.Filled.CardGiftcard, contentDescription = null, tint = SunsetOrange)
+                            },
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii),
                             singleLine = true,
                             colors = fieldColors,
@@ -695,9 +514,19 @@ fun AuthScreen(
                     onClick = {
                         onClearDeviceError()
                         if (isSignUpMode) {
-                            viewModel.signUp(name, email, password, confirmPassword, referralCode)
+                            viewModel.signUpWithEmail(
+                                name = name,
+                                email = email,
+                                password = password,
+                                telegramUsername = telegramUsername,
+                                referralCode = referralCode
+                            )
                         } else {
-                            viewModel.login(email, password)
+                            viewModel.loginWithEmail(
+                                email = email,
+                                password = password,
+                                forceLogin = false
+                            )
                         }
                     },
                     isLoading = uiState.isLoading,
@@ -716,7 +545,7 @@ fun AuthScreen(
                         onClick = {
                             isSignUpMode = !isSignUpMode
                             onClearDeviceError()
-                            viewModel.clearMessages()
+                            viewModel.setSignUpMode(isSignUpMode)
                         },
                         modifier = Modifier.testTag("auth_switch_mode_link")
                     ) {
@@ -732,7 +561,6 @@ fun AuthScreen(
                             )
                         )
                     }
-                }
                 }
             }
 
@@ -756,7 +584,7 @@ fun AuthScreen(
         }
     }
 
-    if (showForgotDialog && showEmailAuth) {
+    if (showForgotDialog) {
         AlertDialog(
             onDismissRequest = { showForgotDialog = false },
             containerColor = ObsidianCardSolid,
@@ -771,7 +599,7 @@ fun AuthScreen(
                     OutlinedTextField(
                         value = resetEmail,
                         onValueChange = { resetEmail = it },
-                        label = { Text("Email") },
+                        label = { Text("Email Address") },
                         singleLine = true,
                         colors = fieldColors,
                         modifier = Modifier.fillMaxWidth()
@@ -797,130 +625,6 @@ fun AuthScreen(
     }
 }
 
-private tailrec fun Context.findActivity(): Activity? = when (this) {
-    is Activity -> this
-    is ContextWrapper -> baseContext.findActivity()
-    else -> null
-}
-
-@Composable
-private fun GoogleContinueButton(
-    isLoading: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val shape = RoundedCornerShape(14.dp)
-    Surface(
-        onClick = { if (!isLoading) onClick() },
-        enabled = !isLoading,
-        shape = shape,
-        color = Color(0xFFFFFFFF),
-        contentColor = Color(0xFF111827),
-        shadowElevation = 4.dp,
-        modifier = modifier
-            .height(54.dp)
-            .border(1.dp, Color(0xFFCBD5E1).copy(alpha = 0.7f), shape)
-            .testTag("auth_google_sign_in_button")
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = 16.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.Center
-        ) {
-            if (isLoading) {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(22.dp),
-                    strokeWidth = 2.5.dp,
-                    color = Color(0xFF2563EB)
-                )
-                Spacer(Modifier.width(12.dp))
-                Text(
-                    text = "Connecting to Google...",
-                    style = MaterialTheme.typography.titleSmall.copy(
-                        fontFamily = FontFamily.SansSerif,
-                        fontWeight = FontWeight.SemiBold,
-                        color = Color(0xFF111827),
-                        fontSize = 15.sp
-                    )
-                )
-            } else {
-                GoogleGMark(size = 22.dp)
-                Spacer(Modifier.width(12.dp))
-                Text(
-                    text = "Continue with Google",
-                    style = MaterialTheme.typography.titleSmall.copy(
-                        fontFamily = FontFamily.SansSerif,
-                        fontWeight = FontWeight.Bold,
-                        color = Color(0xFF111827),
-                        fontSize = 15.5.sp
-                    ),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun GoogleGMark(size: Dp) {
-    Canvas(modifier = Modifier.size(size)) {
-        val strokeWidth = this.size.minDimension * 0.21f
-        val inset = strokeWidth / 2f
-        val arcSize = Size(this.size.width - strokeWidth, this.size.height - strokeWidth)
-        val topLeft = Offset(inset, inset)
-
-        // Red (top)
-        drawArc(
-            color = Color(0xFFEA4335),
-            startAngle = -140f,
-            sweepAngle = 100f,
-            useCenter = false,
-            topLeft = topLeft,
-            size = arcSize,
-            style = Stroke(width = strokeWidth, cap = StrokeCap.Butt)
-        )
-        // Yellow (left)
-        drawArc(
-            color = Color(0xFFFBBC05),
-            startAngle = 138f,
-            sweepAngle = 82f,
-            useCenter = false,
-            topLeft = topLeft,
-            size = arcSize,
-            style = Stroke(width = strokeWidth, cap = StrokeCap.Butt)
-        )
-        // Green (bottom)
-        drawArc(
-            color = Color(0xFF34A853),
-            startAngle = 42f,
-            sweepAngle = 98f,
-            useCenter = false,
-            topLeft = topLeft,
-            size = arcSize,
-            style = Stroke(width = strokeWidth, cap = StrokeCap.Butt)
-        )
-        // Blue (right arc)
-        drawArc(
-            color = Color(0xFF4285F4),
-            startAngle = -12f,
-            sweepAngle = 56f,
-            useCenter = false,
-            topLeft = topLeft,
-            size = arcSize,
-            style = Stroke(width = strokeWidth, cap = StrokeCap.Butt)
-        )
-        // Blue horizontal crossbar
-        drawRect(
-            color = Color(0xFF4285F4),
-            topLeft = Offset(this.size.width * 0.50f, this.size.height * 0.50f - strokeWidth * 0.48f),
-            size = Size(this.size.width * 0.49f, strokeWidth * 0.96f)
-        )
-    }
-}
-
 @Composable
 private fun AutoFollowShowcaseWidget(modifier: Modifier = Modifier) {
     val transition = rememberInfiniteTransition(label = "auto_follow_demo_loop")
@@ -934,11 +638,6 @@ private fun AutoFollowShowcaseWidget(modifier: Modifier = Modifier) {
         label = "demo_progress"
     )
 
-    // Phase timings:
-    // 0.00..0.35: pointer glides onto Follow button
-    // 0.35..0.50: ripple expands (scale 0.4 -> 1.5, fading out) + button tap bounce (0.92 -> 1.0)
-    // 0.50..0.85: button flips to "Following ✓" (#10B981) + glowing "+$0.0024" badge floats upward & fades
-    // 0.85..1.00: smooth reset fade back to initial state
     val isFollowing = progress in 0.50f..0.90f
     val cardAlpha = when {
         progress < 0.08f -> (progress / 0.08f).coerceIn(0.65f, 1f)
@@ -1051,12 +750,10 @@ private fun AutoFollowShowcaseWidget(modifier: Modifier = Modifier) {
 
             Spacer(Modifier.width(8.dp))
 
-            // Right Interactive Button + Touch Ripple + Pointer Dot + Floating Reward
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier.padding(end = 2.dp)
             ) {
-                // Expanding touch ripple
                 if (rippleAlpha > 0.01f) {
                     Box(
                         modifier = Modifier
@@ -1071,7 +768,6 @@ private fun AutoFollowShowcaseWidget(modifier: Modifier = Modifier) {
                     )
                 }
 
-                // Follow / Following button pill
                 val btnShape = RoundedCornerShape(999.dp)
                 Box(
                     modifier = Modifier
@@ -1119,7 +815,6 @@ private fun AutoFollowShowcaseWidget(modifier: Modifier = Modifier) {
                     }
                 }
 
-                // Floating +$0.0024 reward badge
                 if (rewardAlpha > 0.01f) {
                     Box(
                         modifier = Modifier
@@ -1148,7 +843,6 @@ private fun AutoFollowShowcaseWidget(modifier: Modifier = Modifier) {
                     }
                 }
 
-                // Glowing pointer / touch dot gliding onto the Follow button
                 if (pointerAlpha > 0.01f) {
                     val startOffsetX = -46f
                     val startOffsetY = 20f
@@ -1173,4 +867,3 @@ private fun AutoFollowShowcaseWidget(modifier: Modifier = Modifier) {
         }
     }
 }
-

@@ -27,6 +27,7 @@ import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings
+import android.util.Log
 import android.view.Gravity
 import android.view.WindowManager
 import android.widget.FrameLayout
@@ -51,6 +52,7 @@ import com.google.firebase.firestore.MetadataChanges
 import com.google.firebase.firestore.SetOptions
 import com.google.firebase.firestore.Source
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -75,7 +77,13 @@ class AutomationForegroundService : Service() {
     }
 
     private val binder = LocalBinder()
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val serviceJob = SupervisorJob()
+    private val serviceScope = CoroutineScope(
+        serviceJob + Dispatchers.Default + CoroutineExceptionHandler { _, throwable ->
+            Log.e("PRSocialService", "Caught unhandled coroutine exception: ${throwable.message}", throwable)
+            // NEVER stop the engine here!
+        }
+    )
 
     lateinit var webViewManager: WebViewManager
         private set
@@ -119,6 +127,10 @@ class AutomationForegroundService : Service() {
     private var verifiedExpiresAtMs: Long = 0L
     @Volatile
     private var verifiedStatus: String? = null
+    @Volatile
+    private var lastNotificationUpdateMs: Long = 0L
+    @Volatile
+    private var lastNotificationText: String = ""
     private val authStateListener = FirebaseAuth.AuthStateListener { firebaseAuth ->
         val uid = firebaseAuth.currentUser?.uid
         if (uid != monitoredUid) {
@@ -149,6 +161,7 @@ class AutomationForegroundService : Service() {
         const val KEY_SHOULD_BE_RUNNING = "should_be_running"
         const val KEY_IS_NON_STOP = "is_non_stop"
         const val KEY_HOUR_END_TIME_MS = "hour_end_time_ms"
+        private const val NOTIFICATION_UPDATE_INTERVAL_MS = 3_000L
 
         @Volatile
         var isServiceRunning: Boolean = false
@@ -166,6 +179,7 @@ class AutomationForegroundService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        acquireWakeLocks()
         createNotificationChannel()
         promoteToForeground("PR Social Pro 24/7 Host Ready")
         ensureFirebaseInitialized()
@@ -704,7 +718,7 @@ class AutomationForegroundService : Service() {
     private fun startWebViewTimerKeepAlive() {
         timerKeepAliveJob?.cancel()
         timerKeepAliveJob = serviceScope.launch(Dispatchers.Main) {
-            while (true) {
+            while (isActive) {
                 try {
                     if (isAnyEngineRunning() || isServiceRunning || isPersistedRunning(this@AutomationForegroundService)) {
                         acquireWakeLocks()
@@ -719,9 +733,12 @@ class AutomationForegroundService : Service() {
                         }
                         webViewManager.keepWebViewsAwake()
                     }
-                } catch (_: Exception) {
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    Log.w("PRSocialService", "Keep-alive tick recovered: ${t.message}")
                 }
-                delay(1_500L)
+                delay(2_000L)
             }
         }
     }
@@ -1075,6 +1092,8 @@ class AutomationForegroundService : Service() {
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
+            lastNotificationUpdateMs = SystemClock.elapsedRealtime()
+            lastNotificationText = content
         } catch (_: Exception) {
         }
     }
@@ -1090,10 +1109,17 @@ class AutomationForegroundService : Service() {
         }
     }
 
-    private fun updateNotification(content: String) {
+    private fun updateNotification(content: String, force: Boolean = false) {
         try {
+            val now = SystemClock.elapsedRealtime()
+            if (!force) {
+                if (content == lastNotificationText) return
+                if (now - lastNotificationUpdateMs < NOTIFICATION_UPDATE_INTERVAL_MS) return
+            }
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             nm.notify(NOTIFICATION_ID, buildNotification(content))
+            lastNotificationUpdateMs = now
+            lastNotificationText = content
         } catch (_: Exception) {
         }
     }
@@ -1210,7 +1236,7 @@ class AutomationForegroundService : Service() {
         releaseWakeLocks()
         proxyManager.shutdown()
         webViewManager.destroy()
-        serviceScope.cancel()
+        serviceJob.cancel()
         isServiceRunning = false
     }
 }

@@ -8,6 +8,7 @@ import com.example.config.AppConfig
 import com.example.stats.StatsRepository
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -15,6 +16,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.text.SimpleDateFormat
@@ -175,24 +177,55 @@ class PrSocialEngine(
         )
         logMsg("Automation started -> ${AppConfig.TARGET_URL}")
 
-        loopJob = scope.launch {
-            while (isActive && shouldKeepRunning()) {
+        launchLoopJob()
+    }
+
+    private fun launchLoopJob() {
+        val job = scope.launch {
+            while (shouldKeepRunning()) {
                 try {
                     runAutomationLoop()
                 } catch (e: CancellationException) {
-                    if (!shouldKeepRunning()) throw e
+                    if (!shouldKeepRunning()) break
+                    Log.w("PrSocialEngine", "Transient cancellation ignored while automation should stay active")
                     logMsg("Transient cancellation ignored while automation should stay active")
+                    if (!isActive) break
                     delay(1000L)
                 } catch (t: Throwable) {
+                    Log.e("PrSocialEngine", "Transient error caught in background loop: ${t.message}", t)
                     logMsg(
                         "Engine recovered from error: ${t.localizedMessage ?: t::class.java.simpleName}",
                         isError = true
                     )
-                    lastActivityMs = System.currentTimeMillis()
-                    delay(1500L)
+                    recoverToTasksPage()
+                    delay(5000L)
                 }
             }
         }
+        loopJob = job
+        job.invokeOnCompletion { cause ->
+            if (cause is CancellationException && shouldKeepRunning() && scope.isActive) {
+                Log.w("PrSocialEngine", "Loop job cancelled while running — recreating self-healing loop")
+                scope.launch {
+                    delay(1000L)
+                    if (shouldKeepRunning() && loopJob?.isActive != true) {
+                        launchLoopJob()
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun recoverToTasksPage() {
+        try {
+            withContext(Dispatchers.Main) {
+                webViewManager.activeLiveWebTab.value = 0
+                webViewManager.clearViewerTab()
+                webViewManager.mainWebView.loadUrl(AppConfig.TASKS_URL)
+            }
+        } catch (_: Throwable) {
+        }
+        lastActivityMs = System.currentTimeMillis()
     }
 
     fun stopEngine(reason: String) {
@@ -573,13 +606,16 @@ class PrSocialEngine(
                 }
             } catch (e: CancellationException) {
                 if (!shouldKeepRunning()) throw e
+                if (!scope.isActive) break
                 delay(1000L)
             } catch (t: Throwable) {
+                Log.e("PrSocialEngine", "Transient error caught in background loop: ${t.message}", t)
                 logMsg(
                     "Loop iteration recovered: ${t.localizedMessage ?: t::class.java.simpleName}",
                     isError = true
                 )
-                delay(1500L)
+                recoverToTasksPage()
+                delay(5000L)
             }
         }
     }

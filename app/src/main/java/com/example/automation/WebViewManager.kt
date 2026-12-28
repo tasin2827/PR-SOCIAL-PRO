@@ -334,7 +334,12 @@ class WebViewManager(
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
                     if (isMainTab) _mainPageUrl.value = url.orEmpty()
-                    else _viewerPageUrl.value = url.orEmpty()
+                    else {
+                        _viewerPageUrl.value = url.orEmpty()
+                        if (url == "about:blank") {
+                            runCatching { view?.clearHistory() }
+                        }
+                    }
                     if (isMainTab && !url.isNullOrBlank() && url != "about:blank" && !isMetaOrInstagramUrl(url)) {
                         view?.evaluateJavascript(VISIBILITY_KEEP_ALIVE_JS, null)
                     }
@@ -655,8 +660,10 @@ class WebViewManager(
 
     fun clearViewerTab() {
         mainHandler.post {
+            runCatching { viewerWebView.stopLoading() }
             viewerWebView.setBackgroundColor(Color.WHITE)
-            viewerWebView.loadUrl("about:blank")
+            runCatching { viewerWebView.loadUrl("about:blank") }
+            runCatching { viewerWebView.clearHistory() }
             _viewerPageUrl.value = "about:blank"
             _isIgViewerOpen.value = false
             if (activeLiveWebTab.value == 1) {
@@ -1115,19 +1122,20 @@ class WebViewManager(
         runOnMain {
             ensureSizedIfDetached()
             allWebViews().forEach { wv ->
-                try {
-                    wv.visibility = View.VISIBLE
+                runCatching { wv.visibility = View.VISIBLE }
+                runCatching {
                     if (wv.windowVisibility != View.VISIBLE) {
                         wv.dispatchWindowVisibilityChanged(View.VISIBLE)
                     }
-                    wv.onResume()
-                    wv.resumeTimers()
+                }
+                runCatching { wv.resumeTimers() }
+                runCatching { wv.onResume() }
+                runCatching {
                     val url = wv.url
                     // Do NOT inject VISIBILITY_KEEP_ALIVE_JS onto IG/Meta login pages
                     if (wv === mainWebView && !url.isNullOrBlank() && url != "about:blank" && !isMetaOrInstagramUrl(url)) {
                         wv.evaluateJavascript(VISIBILITY_KEEP_ALIVE_JS, null)
                     }
-                } catch (_: Exception) {
                 }
             }
         }

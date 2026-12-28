@@ -2,18 +2,13 @@ package com.example.auth
 
 import android.content.Context
 import android.util.Log
-import com.example.config.AppConfig
-import com.example.config.AuthMode
 import com.example.config.FirebaseBootstrap
 import com.example.data.OperationType
 import com.example.data.handleFirestoreError
 import com.example.security.DeviceSecurityHelper
-import com.google.android.gms.auth.api.signin.GoogleSignIn
-import com.google.android.gms.auth.api.signin.GoogleSignInOptions
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.FirebaseAuthUserCollisionException
 import com.google.firebase.auth.FirebaseUser
-import com.google.firebase.auth.GoogleAuthProvider
 import com.google.firebase.auth.UserProfileChangeRequest
 import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FieldValue
@@ -56,32 +51,10 @@ class AuthRepository(
             "Email already registered. Please Login."
         private const val PREFS_SESSION = "pr_social_active_session"
         private const val KEY_PREFIX_TOKEN = "session_token_"
-        private const val ACTIVE_SESSION_TIMEOUT_MS = 24L * 60L * 60L * 1000L
+        private const val ACTIVE_SESSION_TIMEOUT_MS = 3L * 60L * 1000L
         private val authFlowActive = AtomicBoolean(false)
 
         fun isAuthFlowInProgress(): Boolean = authFlowActive.get()
-
-        fun resolveDefaultWebClientId(context: Context): String {
-            return try {
-                val resId = context.resources.getIdentifier(
-                    "default_web_client_id",
-                    "string",
-                    context.packageName
-                )
-                val fromGoogleServices = if (resId != 0) context.getString(resId).trim() else ""
-                if (fromGoogleServices.isNotBlank()) {
-                    fromGoogleServices
-                } else {
-                    context.getString(com.example.R.string.firebase_web_client_id).trim()
-                }
-            } catch (_: Exception) {
-                try {
-                    context.getString(com.example.R.string.firebase_web_client_id).trim()
-                } catch (_: Exception) {
-                    ""
-                }
-            }
-        }
     }
 
     private val sessionPrefs = context.applicationContext
@@ -169,7 +142,11 @@ class AuthRepository(
         )
     }
 
-    suspend fun login(email: String, password: String): Result<FirebaseUser> {
+    suspend fun loginWithEmail(
+        email: String,
+        password: String,
+        forceLogin: Boolean = false
+    ): Result<FirebaseUser> {
         val firebaseAuth = auth ?: return Result.failure(IllegalStateException(missingFirebaseMessage))
         val integrity = DeviceSecurityHelper.verifyAppIntegrity(context)
         if (!integrity.isSafe) {
@@ -177,8 +154,8 @@ class AuthRepository(
         }
 
         val cleanEmail = email.trim()
-        if (cleanEmail.isBlank() || password.length < 6) {
-            return Result.failure(IllegalArgumentException("Enter a valid email and password (min 6 chars)."))
+        if (cleanEmail.isBlank() || !cleanEmail.contains("@") || password.length < 6) {
+            return Result.failure(IllegalArgumentException("Enter a valid email and password (min 6 characters)."))
         }
 
         authFlowActive.set(true)
@@ -186,7 +163,12 @@ class AuthRepository(
             val result = firebaseAuth.signInWithEmailAndPassword(cleanEmail, password).await()
             val user = result.user ?: error("Authentication failed: user missing.")
             val hardwareId = DeviceSecurityHelper.getHardwareDeviceId(context)
-            verifyAndBindDevice(user, hardwareId, isFreshLogin = true)
+            verifyAndBindDevice(
+                user = user,
+                hardwareId = hardwareId,
+                isFreshLogin = true,
+                forceLogin = forceLogin
+            )
             Result.success(user)
         } catch (e: CancellationException) {
             throw e
@@ -197,11 +179,11 @@ class AuthRepository(
         }
     }
 
-    suspend fun signUp(
+    suspend fun signUpWithEmail(
         name: String,
         email: String,
         password: String,
-        confirmPassword: String,
+        telegramUsername: String = "",
         referralCodeInput: String = ""
     ): Result<FirebaseUser> {
         val firebaseAuth = auth ?: return Result.failure(IllegalStateException(missingFirebaseMessage))
@@ -211,19 +193,20 @@ class AuthRepository(
         }
 
         val cleanName = name.trim()
-        if (cleanName.length < 2) {
-            return Result.failure(IllegalArgumentException("Enter your full name (min 2 chars)."))
+        if (cleanName.isBlank()) {
+            return Result.failure(IllegalArgumentException("Enter your name."))
         }
 
         val cleanEmail = email.trim()
-        if (cleanEmail.isBlank() || password.length < 6) {
-            return Result.failure(IllegalArgumentException("Enter a valid email and password (min 6 chars)."))
+        if (cleanEmail.isBlank() || !cleanEmail.contains("@") || !cleanEmail.contains(".")) {
+            return Result.failure(IllegalArgumentException("Enter a valid email address."))
         }
 
-        if (password != confirmPassword) {
-            return Result.failure(IllegalArgumentException("Password and Confirm Password do not match."))
+        if (password.length < 6) {
+            return Result.failure(IllegalArgumentException("Password must be at least 6 characters."))
         }
 
+        val cleanTelegram = telegramUsername.trim()
         val normalizedReferral = referralCodeInput.trim().uppercase()
             .replace(Regex("[^A-Z0-9_-]"), "")
 
@@ -240,12 +223,20 @@ class AuthRepository(
                     .build()
                 user.updateProfile(profileUpdates).await()
             } catch (_: Exception) {
-                // Non-fatal if profile update fails; Firestore still stores displayName
+                // Non-fatal if Auth profile update fails; Firestore still stores displayName
             }
             val referrerUid = resolveReferrerUid(normalizedReferral, user.uid)
             val linkedCode = if (referrerUid != null) normalizedReferral else null
             val hardwareId = DeviceSecurityHelper.getHardwareDeviceId(context)
-            createUserDocument(user, hardwareId, cleanName, referrerUid, linkedCode, freshSessionToken)
+            createUserDocument(
+                user = user,
+                hardwareId = hardwareId,
+                displayName = cleanName,
+                telegramUsername = cleanTelegram,
+                referredBy = referrerUid,
+                referredByCode = linkedCode,
+                sessionTokenOverride = freshSessionToken
+            )
             if (referrerUid != null) {
                 recordReferralSignup(referrerUid, user.uid, cleanEmail, normalizedReferral)
             }
@@ -254,98 +245,6 @@ class AuthRepository(
             throw e
         } catch (_: FirebaseAuthUserCollisionException) {
             Result.failure(IllegalStateException(EMAIL_ALREADY_REGISTERED_MESSAGE))
-        } catch (e: Exception) {
-            Result.failure(e)
-        } finally {
-            authFlowActive.set(false)
-        }
-    }
-
-    suspend fun fetchRemoteAuthMode(): AuthMode {
-        val firestore = db ?: return AppConfig.DEFAULT_AUTH_MODE
-        return try {
-            val snap = firestore.collection("app_config").document("auth_settings").get().await()
-            val raw = snap.getString("authMode")?.trim()?.uppercase().orEmpty()
-            when (raw) {
-                "GOOGLE_ONLY" -> AuthMode.GOOGLE_ONLY
-                "EMAIL_ONLY" -> AuthMode.EMAIL_ONLY
-                "BOTH" -> AuthMode.BOTH
-                else -> AppConfig.DEFAULT_AUTH_MODE
-            }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            AppConfig.DEFAULT_AUTH_MODE
-        }
-    }
-
-    suspend fun signInWithGoogleIdToken(
-        idToken: String,
-        referralCodeInput: String = ""
-    ): Result<FirebaseUser> {
-        val firebaseAuth = auth ?: return Result.failure(IllegalStateException(missingFirebaseMessage))
-        val integrity = DeviceSecurityHelper.verifyAppIntegrity(context)
-        if (!integrity.isSafe) {
-            signOutGoogleClient()
-            return Result.failure(IllegalStateException(integrity.reason ?: "Unsupported cloned environment."))
-        }
-
-        val cleanToken = idToken.trim()
-        if (cleanToken.isBlank()) {
-            return Result.failure(IllegalArgumentException("Missing Google ID token. Please try again."))
-        }
-
-        val normalizedReferral = referralCodeInput.trim().uppercase()
-            .replace(Regex("[^A-Z0-9_-]"), "")
-
-        authFlowActive.set(true)
-        return try {
-            val credential = GoogleAuthProvider.getCredential(cleanToken, null)
-            val result = firebaseAuth.signInWithCredential(credential).await()
-            val user = result.user ?: error("Google authentication failed: user missing.")
-            val hardwareId = DeviceSecurityHelper.getHardwareDeviceId(context)
-
-            val firestore = db ?: throw IllegalStateException(missingFirebaseMessage)
-            val docRef = firestore.collection("users").document(user.uid)
-            val snap = try {
-                docRef.get(Source.SERVER).await()
-            } catch (_: Exception) {
-                docRef.get().await()
-            }
-
-            if (!snap.exists()) {
-                val freshSessionToken = UUID.randomUUID().toString()
-                saveLocalSessionToken(user.uid, freshSessionToken)
-                val referrerUid = resolveReferrerUid(normalizedReferral, user.uid)
-                val linkedCode = if (referrerUid != null) normalizedReferral else null
-                createUserDocument(
-                    user = user,
-                    hardwareId = hardwareId,
-                    displayName = user.displayName,
-                    referredBy = referrerUid,
-                    referredByCode = linkedCode,
-                    sessionTokenOverride = freshSessionToken
-                )
-                if (referrerUid != null) {
-                    recordReferralSignup(
-                        referrerUid = referrerUid,
-                        newUid = user.uid,
-                        newEmail = user.email.orEmpty(),
-                        referredByCode = normalizedReferral
-                    )
-                }
-            } else {
-                verifyAndBindDevice(user, hardwareId, isFreshLogin = true)
-            }
-            Result.success(user)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: AccountBlockedException) {
-            signOutGoogleClient()
-            Result.failure(e)
-        } catch (e: DeviceMismatchException) {
-            signOutGoogleClient()
-            Result.failure(e)
         } catch (e: Exception) {
             Result.failure(e)
         } finally {
@@ -442,7 +341,7 @@ class AuthRepository(
         val user = firebaseAuth.currentUser ?: return Result.failure(IllegalStateException("Not signed in."))
         return try {
             val hardwareId = DeviceSecurityHelper.getHardwareDeviceId(context)
-            verifyAndBindDevice(user, hardwareId, isFreshLogin = false)
+            verifyAndBindDevice(user, hardwareId, isFreshLogin = false, forceLogin = false)
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -459,7 +358,8 @@ class AuthRepository(
     private suspend fun verifyAndBindDevice(
         user: FirebaseUser,
         hardwareId: String,
-        isFreshLogin: Boolean = true
+        isFreshLogin: Boolean = true,
+        forceLogin: Boolean = false
     ) {
         val firestore = db ?: throw IllegalStateException(missingFirebaseMessage)
         val docRef = firestore.collection("users").document(user.uid)
@@ -493,23 +393,18 @@ class AuthRepository(
 
         val remoteToken = snap.getString("activeSessionToken").orEmpty().trim()
         val localToken = getLocalSessionToken(user.uid).trim()
-        val hasHeartbeatField = snap.contains("lastSessionHeartbeat")
         val heartbeatTs = snap.getTimestamp("lastSessionHeartbeat")
-        val isWithinActiveWindow = if (hasHeartbeatField) {
-            val heartbeatMs = heartbeatTs?.toDate()?.time ?: 0L
+        val heartbeatMs = heartbeatTs?.toDate()?.time ?: 0L
+        val isWithinActiveWindow =
             heartbeatMs > 0L && (System.currentTimeMillis() - heartbeatMs) <= ACTIVE_SESSION_TIMEOUT_MS
-        } else {
-            val updatedAtMs = snap.getTimestamp("updatedAt")?.toDate()?.time ?: 0L
-            updatedAtMs > 0L && (System.currentTimeMillis() - updatedAtMs) <= ACTIVE_SESSION_TIMEOUT_MS
-        }
 
-        if (isFromServer && remoteToken.isNotBlank() && remoteToken != localToken && isWithinActiveWindow) {
+        if (!forceLogin && isFromServer && remoteToken.isNotBlank() && remoteToken != localToken && isWithinActiveWindow) {
             clearLocalSessionToken(user.uid)
             auth?.signOut()
             throw DeviceMismatchException(SESSION_CONFLICT_MESSAGE)
         }
 
-        if (!isFreshLogin && localToken.isNotBlank() && remoteToken == localToken) {
+        if (!isFreshLogin && !forceLogin && localToken.isNotBlank() && remoteToken == localToken) {
             try {
                 docRef.update("lastSessionHeartbeat", FieldValue.serverTimestamp()).await()
             } catch (e: CancellationException) {
@@ -546,6 +441,7 @@ class AuthRepository(
         user: FirebaseUser,
         hardwareId: String,
         displayName: String? = null,
+        telegramUsername: String = "",
         referredBy: String? = null,
         referredByCode: String? = null,
         sessionTokenOverride: String? = null
@@ -554,31 +450,30 @@ class AuthRepository(
         val docRef = firestore.collection("users").document(user.uid)
         val token = sessionTokenOverride?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString()
         saveLocalSessionToken(user.uid, token)
-        val resolvedName = (displayName ?: user.displayName)?.trim()?.takeIf { it.isNotEmpty() }
-        val generatedCode = com.example.wallet.WalletRepository.generateReferralCode(user.uid)
-        val payload = buildMap<String, Any> {
-            put("uid", user.uid)
-            if (resolvedName != null) {
-                put("displayName", resolvedName)
-            }
-            put("email", user.email ?: "")
-            put("boundDeviceId", hardwareId)
-            put("activeSessionToken", token)
-            put("hasUsedTrial", false)
-            put("planStatus", "free")
-            put("referralCode", generatedCode)
-            if (!referredBy.isNullOrBlank()) {
-                put("referredBy", referredBy)
-                if (!referredByCode.isNullOrBlank()) {
-                    put("referredByCode", referredByCode.trim().uppercase())
-                }
-            }
-            put("walletBalanceBdt", 0.0)
-            put("totalReferralEarningsBdt", 0.0)
-            put("referralEarningsBdt", 0.0)
-            put("totalReferrals", 0)
-            put("createdAt", FieldValue.serverTimestamp())
-            put("updatedAt", FieldValue.serverTimestamp())
+        val resolvedName = (displayName ?: user.displayName)?.trim().orEmpty()
+        val generatedCode = "PRS" + user.uid.take(6).uppercase()
+        val payload = hashMapOf<String, Any?>(
+            "uid" to user.uid,
+            "email" to (user.email ?: "").trim(),
+            "displayName" to resolvedName,
+            "telegramUsername" to telegramUsername.trim(),
+            "referralCode" to generatedCode,
+            "referredBy" to (referredBy ?: ""),
+            "walletBalanceBdt" to 0,
+            "totalReferralEarningsBdt" to 0,
+            "planType" to "none",
+            "hasUsedTrial" to false,
+            "expiresAt" to null,
+            "planExpiresAt" to null,
+            "isBlocked" to false,
+            "boundDeviceId" to hardwareId,
+            "activeSessionToken" to token,
+            "lastSessionHeartbeat" to FieldValue.serverTimestamp(),
+            "createdAt" to FieldValue.serverTimestamp(),
+            "updatedAt" to FieldValue.serverTimestamp()
+        )
+        if (!referredBy.isNullOrBlank() && !referredByCode.isNullOrBlank()) {
+            payload["referredByCode"] = referredByCode.trim().uppercase()
         }
         try {
             docRef.set(payload).await()
@@ -630,19 +525,6 @@ class AuthRepository(
     fun signOut() {
         try {
             auth?.signOut()
-        } catch (_: Exception) {}
-        signOutGoogleClient()
-    }
-
-    private fun signOutGoogleClient() {
-        try {
-            val webClientId = resolveDefaultWebClientId(context)
-            val gsoBuilder = GoogleSignInOptions.Builder(GoogleSignInOptions.DEFAULT_SIGN_IN)
-                .requestEmail()
-            if (webClientId.isNotBlank()) {
-                gsoBuilder.requestIdToken(webClientId)
-            }
-            GoogleSignIn.getClient(context, gsoBuilder.build()).signOut()
         } catch (_: Exception) {}
     }
 }
