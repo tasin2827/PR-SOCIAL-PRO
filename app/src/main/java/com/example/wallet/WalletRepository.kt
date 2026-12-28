@@ -24,6 +24,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
@@ -53,6 +56,9 @@ class WalletRepository(
 ) {
     private val missingFirebaseMessage =
         "Firebase is not initialized. Please check your connection and try again."
+
+    private val _liveReferralCount = MutableStateFlow(0)
+    val liveReferralCount: StateFlow<Int> = _liveReferralCount.asStateFlow()
 
     fun observeWalletProfile(uid: String): Flow<WalletUserProfile> = callbackFlow {
         val firestore = db
@@ -221,9 +227,267 @@ class WalletRepository(
         awaitClose { reg.remove() }
     }
 
+    fun observeLiveReferralCount(uid: String): Flow<Int> = callbackFlow {
+        val firestore = db
+        if (firestore == null || uid.isBlank()) {
+            _liveReferralCount.value = 0
+            trySend(0)
+            awaitClose { }
+            return@callbackFlow
+        }
+        var lastSyncedCount = -1
+        val query = firestore.collection("referrals")
+            .whereEqualTo("referrerUid", uid)
+        val reg = query.addSnapshotListener { snap, err ->
+            if (err != null || snap == null) return@addSnapshotListener
+            val realCount = snap.size()
+            _liveReferralCount.value = realCount
+            trySend(realCount)
+            if (lastSyncedCount != realCount) {
+                lastSyncedCount = realCount
+                val userRef = firestore.collection("users").document(uid)
+                userRef.get().addOnSuccessListener { userDoc ->
+                    val stored = userDoc.getLong("totalReferrals")?.toInt()
+                    if (userDoc.exists() && stored != realCount) {
+                        userRef.update(
+                            mapOf(
+                                "totalReferrals" to realCount,
+                                "updatedAt" to FieldValue.serverTimestamp()
+                            )
+                        )
+                    }
+                }
+            }
+        }
+        awaitClose { reg.remove() }
+    }
+
+    suspend fun linkPastReferrer(
+        currentUid: String,
+        currentEmail: String,
+        enteredCode: String
+    ): Result<String> {
+        val firestore = db ?: return Result.failure(IllegalStateException(missingFirebaseMessage))
+        if (currentUid.isBlank()) {
+            return Result.failure(IllegalStateException("Please sign in first."))
+        }
+        val cleanCode = enteredCode.trim().uppercase(Locale.US)
+            .replace(Regex("[^A-Z0-9_-]"), "")
+        if (cleanCode.length < 4) {
+            return Result.failure(IllegalArgumentException("Enter a valid referral code."))
+        }
+
+        return try {
+            val codeSnap = firestore.collection("referral_codes").document(cleanCode).get().await()
+            if (!codeSnap.exists()) {
+                return Result.failure(IllegalArgumentException("Referral code not found. Please check and try again."))
+            }
+            val referrerUid = codeSnap.getString("uid")?.trim().orEmpty()
+            if (referrerUid.isBlank()) {
+                return Result.failure(IllegalArgumentException("Invalid referral code."))
+            }
+            if (referrerUid == currentUid) {
+                return Result.failure(IllegalArgumentException("You cannot link your own referral code."))
+            }
+
+            val userRef = firestore.collection("users").document(currentUid)
+            val userSnap = userRef.get().await()
+            if (!userSnap.exists()) {
+                return Result.failure(IllegalStateException("User profile not found."))
+            }
+            val existingReferrer = userSnap.getString("referredBy")?.trim().orEmpty()
+            if (existingReferrer.isNotBlank()) {
+                return Result.failure(IllegalStateException("A referrer is already linked to your account."))
+            }
+
+            val resolvedEmail = currentEmail.trim()
+                .ifBlank { userSnap.getString("email")?.trim().orEmpty() }
+
+            // 1) Link user doc once
+            userRef.update(
+                mapOf(
+                    "referredBy" to referrerUid,
+                    "referredByCode" to cleanCode,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+
+            // 2) Create referrals/{currentUid} doc if missing
+            val referralDocRef = firestore.collection("referrals").document(currentUid)
+            val referralSnap = referralDocRef.get().await()
+            if (!referralSnap.exists()) {
+                referralDocRef.set(
+                    mapOf(
+                        "referrerUid" to referrerUid,
+                        "referredUid" to currentUid,
+                        "referredEmail" to resolvedEmail,
+                        "referredByCode" to cleanCode,
+                        "totalCommissionsBdt" to 0.0,
+                        "rewardCredited" to false,
+                        "rewardAmountBdt" to 0.0,
+                        "createdAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            }
+
+            // 3) Check past approved subscription payment_requests and credit referrer commission
+            var creditedCount = 0
+            var creditedTotalBdt = 0.0
+            try {
+                val commissionPercent = fetchCurrentCommissionPercent(firestore)
+                val approvedStatuses = setOf("approved", "accepted", "active", "verified", "completed", "success")
+                val reqSnap = firestore.collection("payment_requests")
+                    .whereEqualTo("uid", currentUid)
+                    .get()
+                    .await()
+
+                for (doc in reqSnap.documents) {
+                    val status = doc.getString("status")?.trim()?.lowercase(Locale.US).orEmpty()
+                    val category = doc.getString("requestCategory")?.trim()?.lowercase(Locale.US).orEmpty()
+                    val alreadyCredited = doc.getBoolean("commissionCredited") == true
+                    val amountBdt = readDouble(doc, "amountBdt", 0.0)
+                    if (status !in approvedStatuses || category == "wallet_deposit" || alreadyCredited || amountBdt <= 0.0) {
+                        continue
+                    }
+                    val existingCommAmount = readDouble(doc, "commissionAmountBdt", 0.0)
+                    val commissionAmount = if (existingCommAmount > 0.0) {
+                        existingCommAmount
+                    } else {
+                        ((amountBdt * commissionPercent) / 100.0).coerceAtMost(amountBdt * 0.5)
+                    }
+                    if (commissionAmount <= 0.0) continue
+
+                    val packageName = doc.getString("packageName")?.trim().orEmpty().ifBlank { "Package" }
+                    val reqId = doc.id
+                    val reqRef = firestore.collection("payment_requests").document(reqId)
+                    val commRef = firestore.collection("referral_commissions").document(reqId)
+                    val referrerRef = firestore.collection("users").document(referrerUid)
+
+                    val credited = try {
+                        firestore.runTransaction { tx ->
+                            val freshReq = tx.get(reqRef)
+                            val freshComm = tx.get(commRef)
+                            val freshReferrer = tx.get(referrerRef)
+                            val freshReferralDoc = tx.get(referralDocRef)
+                            if (freshComm.exists() || freshReq.getBoolean("commissionCredited") == true || !freshReferrer.exists()) {
+                                return@runTransaction false
+                            }
+                            val prevBal = readDouble(freshReferrer, "walletBalanceBdt", 0.0)
+                            val prevTotalEarn = readDouble(freshReferrer, "totalReferralEarningsBdt", 0.0)
+                            val prevEarn = readDouble(freshReferrer, "referralEarningsBdt", 0.0)
+                            val prevRefTotal = if (freshReferralDoc.exists()) {
+                                readDouble(freshReferralDoc, "totalCommissionsBdt", 0.0)
+                            } else 0.0
+
+                            tx.set(
+                                commRef,
+                                mapOf(
+                                    "type" to "referral_bonus",
+                                    "requestId" to reqId,
+                                    "referrerUid" to referrerUid,
+                                    "referredUid" to currentUid,
+                                    "fromUserEmail" to resolvedEmail,
+                                    "packageName" to packageName,
+                                    "packagePriceBdt" to amountBdt,
+                                    "percent" to commissionPercent,
+                                    "amountBdt" to commissionAmount,
+                                    "timestamp" to FieldValue.serverTimestamp()
+                                )
+                            )
+                            val reqExistingRef = freshReq.getString("referredBy")?.trim().orEmpty()
+                            val reqUpdates = if (reqExistingRef.isBlank()) {
+                                mapOf(
+                                    "referredBy" to referrerUid,
+                                    "commissionPercent" to commissionPercent,
+                                    "commissionAmountBdt" to commissionAmount,
+                                    "commissionCredited" to true,
+                                    "updatedAt" to FieldValue.serverTimestamp()
+                                )
+                            } else {
+                                mapOf(
+                                    "commissionCredited" to true,
+                                    "updatedAt" to FieldValue.serverTimestamp()
+                                )
+                            }
+                            tx.update(reqRef, reqUpdates)
+                            tx.update(
+                                referrerRef,
+                                mapOf(
+                                    "walletBalanceBdt" to (prevBal + commissionAmount),
+                                    "totalReferralEarningsBdt" to (prevTotalEarn + commissionAmount),
+                                    "referralEarningsBdt" to (prevEarn + commissionAmount),
+                                    "lastCommissionReqId" to reqId,
+                                    "updatedAt" to FieldValue.serverTimestamp()
+                                )
+                            )
+                            if (freshReferralDoc.exists()) {
+                                tx.update(
+                                    referralDocRef,
+                                    mapOf(
+                                        "totalCommissionsBdt" to (prevRefTotal + commissionAmount),
+                                        "rewardCredited" to true,
+                                        "rewardAmountBdt" to (prevRefTotal + commissionAmount),
+                                        "lastCommissionReqId" to reqId,
+                                        "updatedAt" to FieldValue.serverTimestamp()
+                                    )
+                                )
+                            }
+                            true
+                        }.await()
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        false
+                    }
+                    if (credited) {
+                        creditedCount++
+                        creditedTotalBdt += commissionAmount
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Non-fatal if retroactive commission check fails; referrer link itself succeeded
+            }
+
+            val message = if (creditedCount > 0) {
+                "Referrer linked! Credited ${formatBdtAmount(creditedTotalBdt)} commission from $creditedCount past purchase(s)."
+            } else {
+                "Referrer linked successfully!"
+            }
+            Result.success(message)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, "users/$currentUid")
+            Result.failure(e)
+        }
+    }
+
+    private suspend fun fetchCurrentCommissionPercent(firestore: FirebaseFirestore): Double {
+        return try {
+            val primary = firestore.collection("app_config").document("referral_settings").get().await()
+            if (primary.exists() && primary.get("commissionPercent") != null) {
+                return readDouble(primary, "commissionPercent", DEFAULT_REFERRAL_COMMISSION_PERCENT)
+                    .coerceIn(0.0, 50.0)
+            }
+            val fallback = firestore.collection("settings").document("referral").get().await()
+            if (fallback.exists() && fallback.get("commissionPercent") != null) {
+                return readDouble(fallback, "commissionPercent", DEFAULT_REFERRAL_COMMISSION_PERCENT)
+                    .coerceIn(0.0, 50.0)
+            }
+            DEFAULT_REFERRAL_COMMISSION_PERCENT
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            DEFAULT_REFERRAL_COMMISSION_PERCENT
+        }
+    }
+
     fun observeReferrals(uid: String): Flow<List<ReferralRecord>> = callbackFlow {
         val firestore = db
         if (firestore == null || uid.isBlank()) {
+            _liveReferralCount.value = 0
             trySend(emptyList())
             awaitClose { }
             return@callbackFlow
@@ -232,6 +496,7 @@ class WalletRepository(
             .whereEqualTo("referrerUid", uid)
         val reg = query.addSnapshotListener { snap, err ->
             if (err != null || snap == null) return@addSnapshotListener
+            _liveReferralCount.value = snap.size()
             val items = snap.documents.map { doc ->
                 val totalComm = maxOf(
                     readDouble(doc, "totalCommissionsBdt", 0.0),

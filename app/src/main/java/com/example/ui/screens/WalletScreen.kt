@@ -62,7 +62,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -121,15 +123,26 @@ fun WalletScreen(
     val uiState by walletViewModel.uiState.collectAsStateWithLifecycle()
     val profile = uiState.profile
     val refCfg = uiState.referralSettings
-    val currentUid = remember { FirebaseBootstrap.auth(context)?.currentUser?.uid.orEmpty() }
+    val currentUser = remember { FirebaseBootstrap.auth(context)?.currentUser }
+    val currentUid = remember(currentUser) { currentUser?.uid.orEmpty() }
+    val currentEmail = remember(currentUser) { currentUser?.email.orEmpty() }
     val walletRepo = remember(context) { WalletRepository(context.applicationContext) }
+    val coroutineScope = rememberCoroutineScope()
     val referralCommissions by remember(currentUid, walletRepo) {
         walletRepo.observeReferralCommissions(currentUid)
     }.collectAsStateWithLifecycle(initialValue = emptyList())
+    val liveReferralCount by remember(currentUid, walletRepo) {
+        walletRepo.observeLiveReferralCount(currentUid)
+    }.collectAsStateWithLifecycle(initialValue = 0)
 
     var showDepositSheet by remember { mutableStateOf(false) }
     var showWithdrawSheet by remember { mutableStateOf(false) }
     var categoryToConfirm by remember { mutableStateOf<IgShopCategory?>(null) }
+    var retroCodeInput by remember { mutableStateOf("") }
+    var isLinkingReferrer by remember { mutableStateOf(false) }
+    var retroLinkError by remember { mutableStateOf<String?>(null) }
+    var retroLinkSuccess by remember { mutableStateOf<String?>(null) }
+    var retroLinkedLocally by remember { mutableStateOf(false) }
 
     val fieldColors = OutlinedTextFieldDefaults.colors(
         focusedBorderColor = SunsetOrange,
@@ -344,10 +357,9 @@ fun WalletScreen(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            val totalRefs = maxOf(profile.totalReferrals, uiState.referrals.size)
                             BentoStatTile(
                                 label = "Total Referrals",
-                                value = "$totalRefs",
+                                value = "$liveReferralCount",
                                 valueColor = ButtonBlueGlow,
                                 subtitle = "${uiState.referrals.count { it.rewardCredited }} rewarded",
                                 tabularValue = true,
@@ -364,6 +376,96 @@ fun WalletScreen(
                                 modifier = Modifier.weight(1f)
                             )
                         }
+                    }
+                }
+            }
+
+            // Retroactive Referrer Claim Card (shown only if user has no referrer linked yet)
+            if (currentUid.isNotBlank() && profile.referredBy.isBlank() && !retroLinkedLocally) {
+                item {
+                    StaggeredCardReveal(index = 2) {
+                        ObsidianCard(
+                            borderColor = SunsetOrange.copy(alpha = 0.45f),
+                            contentPadding = PaddingValues(14.dp)
+                        ) {
+                            Text(
+                                text = "Did someone invite you? Link Referrer",
+                                style = MaterialTheme.typography.titleMedium
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = "Missed entering a referral code during sign-up? Enter it once below to credit your inviter.",
+                                style = MaterialTheme.typography.bodySmall.copy(color = TextSecondary)
+                            )
+                            Spacer(Modifier.height(10.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                OutlinedTextField(
+                                    value = retroCodeInput,
+                                    onValueChange = {
+                                        retroCodeInput = it.uppercase(Locale.US)
+                                        retroLinkError = null
+                                    },
+                                    label = { Text("Enter their Referral Code") },
+                                    singleLine = true,
+                                    colors = fieldColors,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("retro_referrer_code_input")
+                                )
+                                ShimmerGradientButton(
+                                    text = "Link Referrer",
+                                    isLoading = isLinkingReferrer,
+                                    enabled = !isLinkingReferrer && retroCodeInput.isNotBlank(),
+                                    onClick = {
+                                        retroLinkError = null
+                                        retroLinkSuccess = null
+                                        isLinkingReferrer = true
+                                        coroutineScope.launch {
+                                            val res = walletRepo.linkPastReferrer(
+                                                currentUid = currentUid,
+                                                currentEmail = currentEmail,
+                                                enteredCode = retroCodeInput
+                                            )
+                                            isLinkingReferrer = false
+                                            if (res.isSuccess) {
+                                                val msg = res.getOrNull() ?: "Referrer linked successfully!"
+                                                retroLinkSuccess = msg
+                                                retroLinkedLocally = true
+                                                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                                            } else {
+                                                retroLinkError = res.exceptionOrNull()?.localizedMessage
+                                                    ?: "Could not link referral code."
+                                            }
+                                        }
+                                    },
+                                    minHeight = 48.dp,
+                                    testTag = "retro_link_referrer_button"
+                                )
+                            }
+                            if (!retroLinkError.isNullOrBlank()) {
+                                Spacer(Modifier.height(6.dp))
+                                Text(
+                                    text = retroLinkError.orEmpty(),
+                                    style = MaterialTheme.typography.bodySmall.copy(color = CrimsonError)
+                                )
+                            }
+                        }
+                    }
+                }
+            } else if (!retroLinkSuccess.isNullOrBlank()) {
+                item {
+                    ObsidianCard(
+                        borderColor = EmeraldActive.copy(alpha = 0.6f),
+                        contentPadding = PaddingValues(12.dp)
+                    ) {
+                        Text(
+                            text = retroLinkSuccess.orEmpty(),
+                            style = MaterialTheme.typography.bodySmall.copy(color = EmeraldActive)
+                        )
                     }
                 }
             }

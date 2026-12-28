@@ -256,30 +256,46 @@ class AuthRepository(
         val cleanCode = code.trim().uppercase()
         if (cleanCode.length < 4) return null
         val firestore = db ?: return null
-        // 1) Fast, privacy-preserving lookup via dedicated referral_codes/{code} index
-        try {
+        return try {
             val snap = firestore.collection("referral_codes").document(cleanCode).get().await()
             val ownerUid = snap.getString("uid")?.trim().orEmpty()
-            if (snap.exists() && ownerUid.isNotEmpty() && ownerUid != selfUid) return ownerUid
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            // Fall through to users query fallback
-        }
-        // 2) Fallback query on users collection where referralCode matches
-        return try {
-            val querySnap = firestore.collection("users")
-                .whereEqualTo("referralCode", cleanCode)
-                .limit(1)
-                .get()
-                .await()
-            val doc = querySnap.documents.firstOrNull()
-            val ownerUid = doc?.getString("uid")?.trim().orEmpty().ifBlank { doc?.id.orEmpty() }
-            if (ownerUid.isNotEmpty() && ownerUid != selfUid) ownerUid else null
+            if (snap.exists() && ownerUid.isNotEmpty() && ownerUid != selfUid) ownerUid else null
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
             null
+        }
+    }
+
+    private suspend fun ensureReferralCodeIndex(uid: String, snap: DocumentSnapshot) {
+        val firestore = db ?: return
+        if (uid.isBlank()) return
+        try {
+            val existingCode = snap.getString("referralCode")?.trim().orEmpty().uppercase()
+            val code = existingCode.ifBlank { "PRS" + uid.take(6).uppercase() }
+            if (existingCode.isBlank()) {
+                firestore.collection("users").document(uid).update(
+                    mapOf(
+                        "referralCode" to code,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            }
+            val codeRef = firestore.collection("referral_codes").document(code)
+            val codeSnap = codeRef.get().await()
+            if (!codeSnap.exists()) {
+                codeRef.set(
+                    mapOf(
+                        "uid" to uid,
+                        "code" to code,
+                        "createdAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // Best-effort index backfill for legacy accounts
         }
     }
 
@@ -412,6 +428,7 @@ class AuthRepository(
             } catch (e: Exception) {
                 handleFirestoreError(e, OperationType.UPDATE, docRef.path)
             }
+            ensureReferralCodeIndex(user.uid, snap)
             return
         }
 
@@ -426,6 +443,7 @@ class AuthRepository(
         }
         try {
             docRef.update(updates).await()
+            ensureReferralCodeIndex(user.uid, snap)
         } catch (e: Exception) {
             if (previousLocalToken.isBlank()) {
                 clearLocalSessionToken(user.uid)
