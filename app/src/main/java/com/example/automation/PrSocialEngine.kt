@@ -737,8 +737,8 @@ class PrSocialEngine(
             if (current.modalState == "start_ready") {
                 if (justCompletedTask) {
                     if (isFastMode()) {
-                        val preStartWaitMs = Random.nextLong(1850L, 2251L)
-                        updateStep("Fast Mode: Next Start in ~2s (${current.modalUsername})...")
+                        val preStartWaitMs = Random.nextLong(1100L, 1401L)
+                        updateStep("Fast Mode: Next Start in ~1.2s (${current.modalUsername})...")
                         lastActivityMs = System.currentTimeMillis()
                         delay(preStartWaitMs)
                     } else {
@@ -947,7 +947,7 @@ class PrSocialEngine(
                 }
 
                 val postFollowWaitMs = if (isFastMode()) {
-                    Random.nextLong(3900L, 4301L)
+                    Random.nextLong(2800L, 3301L)
                 } else {
                     val baseFollowDwellMs = Random.nextLong(4800L, 6801L)
                     val speedFollowMs = prefsRepo.settings.value.speed.nextFollowDelayMs()
@@ -1035,7 +1035,7 @@ class PrSocialEngine(
         }
 
         // Pre-Check my follow transition pause after returning to Tab 1
-        delay(if (isFastMode()) Random.nextLong(850L, 1251L) else Random.nextLong(1500L, 2601L))
+        delay(if (isFastMode()) Random.nextLong(550L, 801L) else Random.nextLong(1500L, 2601L))
 
         // STATE 5: Tap Check my follow ONCE -> wait -> tap Next task
         updateStep("State 5: Tapping Check my follow...")
@@ -1535,7 +1535,7 @@ class PrSocialEngine(
 
     private suspend fun performHumanBurstRest() {
         completedBurstCount = 0
-        val restSec = Random.nextInt(13, 18) // 13s–17s varied human rest every 5 tasks
+        val restSec = if (isFastMode()) Random.nextInt(8, 11) else Random.nextInt(13, 18) // 8s–10s Fast, 13s–17s Normal/Safe
         logMsg("5 tasks completed -> taking ${restSec}s Human Rest")
         val swipeAtSec = Random.nextInt(4, (restSec - 2).coerceAtLeast(5))
         for (sec in restSec downTo 1) {
@@ -1839,10 +1839,10 @@ class PrSocialEngine(
 
     private fun postClickDelayMs(): Long {
         if (isFastMode()) {
-            return Random.nextLong(850L, 1251L)
+            return Random.nextLong(550L, 801L)
         }
         val base = when (currentSpeed()) {
-            AutomationSpeed.FAST -> Random.nextLong(850L, 1251L)
+            AutomationSpeed.FAST -> Random.nextLong(550L, 801L)
             AutomationSpeed.NORMAL -> Random.nextLong(1800L, 3201L)
             AutomationSpeed.SAFE -> Random.nextLong(2200L, 3801L)
         }
@@ -1852,7 +1852,7 @@ class PrSocialEngine(
 
     private fun allTakenRetryDelayMs(): Long {
         return if (isFastMode()) {
-            Random.nextLong(850L, 1251L)
+            Random.nextLong(550L, 801L)
         } else {
             Random.nextLong(2200L, 3401L)
         }

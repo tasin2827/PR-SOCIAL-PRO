@@ -653,6 +653,22 @@ class SubscriptionRepository(
                     val docs = snap?.documents.orEmpty()
                     val list = docs.mapNotNull { parsePaymentRequest(it) }
                         .sortedByDescending { it.createdAtMs }
+                    for (doc in docs) {
+                        val status = doc.getString("status")?.trim()?.lowercase(Locale.US).orEmpty()
+                        val category = doc.getString("requestCategory")?.trim()?.lowercase(Locale.US).orEmpty()
+                        val credited = doc.getBoolean("commissionCredited") == true
+                        val refUid = doc.getString("referredBy")?.trim().orEmpty()
+                        if (status in APPROVED_STATUSES &&
+                            category != "wallet_deposit" &&
+                            !credited &&
+                            refUid.isNotEmpty() &&
+                            refUid != uid
+                        ) {
+                            sharedScope.launch {
+                                creditReferralCommissionIfPending(doc.id, uid)
+                            }
+                        }
+                    }
                     trySend(list)
                 }
         } catch (e: Exception) {
@@ -689,13 +705,142 @@ class SubscriptionRepository(
     }
 
     /**
-     * Disabled under strict Firestore rules: Admin App credits referral commissions and writes
-     * commissionCredited/walletBalanceBdt directly. Client must NEVER write protected fields on
-     * payment_requests, users/{referrerUid}, or referral_commissions during sync.
+     * Atomically credits the referrer's walletBalanceBdt, totalReferralEarningsBdt, and
+     * referralEarningsBdt when a referred buyer's subscription payment request is approved.
+     * Guarded by both inFlightCommissions and referral_commissions/{requestId} existence
+     * so each approved purchase is credited strictly once.
      */
-    @Suppress("UNUSED_PARAMETER")
-    suspend fun creditReferralCommissionIfPending(requestId: String, buyerUid: String): Result<Boolean> =
-        Result.success(false)
+    suspend fun creditReferralCommissionIfPending(requestId: String, buyerUid: String): Result<Boolean> {
+        val firestore = db ?: return Result.success(false)
+        if (requestId.isBlank() || buyerUid.isBlank()) return Result.success(false)
+        if (!inFlightCommissions.add(requestId)) return Result.success(false)
+
+        return try {
+            val reqRef = firestore.collection("payment_requests").document(requestId)
+            val commRef = firestore.collection("referral_commissions").document(requestId)
+            val buyerRef = firestore.collection("users").document(buyerUid)
+            val referralDocRef = firestore.collection("referrals").document(buyerUid)
+
+            val preReq = reqRef.get().await()
+            if (!preReq.exists()) return Result.success(false)
+            val status = preReq.getString("status")?.trim()?.lowercase(Locale.US).orEmpty()
+            val category = preReq.getString("requestCategory")?.trim()?.lowercase(Locale.US).orEmpty()
+            val alreadyCredited = preReq.getBoolean("commissionCredited") == true
+            val amountBdt = readDocDouble(preReq, "amountBdt", 0.0)
+            if (status !in APPROVED_STATUSES || category == "wallet_deposit" || alreadyCredited || amountBdt <= 0.0) {
+                return Result.success(false)
+            }
+
+            var referrerUid = preReq.getString("referredBy")?.trim().orEmpty()
+            if (referrerUid.isBlank()) {
+                val buyerSnap = buyerRef.get().await()
+                referrerUid = buyerSnap.getString("referredBy")?.trim().orEmpty()
+            }
+            if (referrerUid.isBlank() || referrerUid == buyerUid) {
+                return Result.success(false)
+            }
+
+            val ratePercent = readOptionalDouble(preReq, "commissionPercent")
+                ?.takeIf { it in 0.0..50.0 }
+                ?: fetchReferralCommissionPercent()
+            val presetAmount = readOptionalDouble(preReq, "commissionAmountBdt")
+                ?.takeIf { it > 0.0 }
+            val commissionAmount = roundTwoDecimals(
+                (presetAmount ?: (amountBdt * (ratePercent / 100.0)))
+                    .coerceAtMost(amountBdt * 0.5)
+            )
+            if (commissionAmount <= 0.0) return Result.success(false)
+
+            val packageName = preReq.getString("packageName")?.trim().orEmpty().ifBlank { "Package" }
+            val buyerEmail = preReq.getString("userEmail")?.trim().orEmpty()
+                .ifBlank { auth?.currentUser?.email.orEmpty() }
+            val referrerRef = firestore.collection("users").document(referrerUid)
+
+            val credited = firestore.runTransaction { tx ->
+                val freshReq = tx.get(reqRef)
+                val freshComm = tx.get(commRef)
+                val freshReferrer = tx.get(referrerRef)
+                val freshReferralDoc = tx.get(referralDocRef)
+                if (!freshReq.exists() || freshComm.exists() || !freshReferrer.exists()) {
+                    return@runTransaction false
+                }
+                if (freshReq.getBoolean("commissionCredited") == true) {
+                    return@runTransaction false
+                }
+                val prevBal = readDocDouble(freshReferrer, "walletBalanceBdt", 0.0)
+                val prevTotalEarn = readDocDouble(freshReferrer, "totalReferralEarningsBdt", 0.0)
+                val prevEarn = readDocDouble(freshReferrer, "referralEarningsBdt", 0.0)
+                val prevRefTotal = if (freshReferralDoc.exists()) {
+                    readDocDouble(freshReferralDoc, "totalCommissionsBdt", 0.0)
+                } else 0.0
+
+                tx.set(
+                    commRef,
+                    mapOf(
+                        "type" to "referral_bonus",
+                        "requestId" to requestId,
+                        "referrerUid" to referrerUid,
+                        "referredUid" to buyerUid,
+                        "fromUserEmail" to buyerEmail,
+                        "packageName" to packageName,
+                        "packagePriceBdt" to amountBdt,
+                        "percent" to ratePercent,
+                        "amountBdt" to commissionAmount,
+                        "timestamp" to FieldValue.serverTimestamp()
+                    )
+                )
+
+                val existingReqReferrer = freshReq.getString("referredBy")?.trim().orEmpty()
+                val reqUpdates = if (existingReqReferrer.isBlank()) {
+                    mapOf(
+                        "referredBy" to referrerUid,
+                        "commissionPercent" to ratePercent,
+                        "commissionAmountBdt" to commissionAmount,
+                        "commissionCredited" to true,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                } else {
+                    mapOf(
+                        "commissionCredited" to true,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                }
+                tx.update(reqRef, reqUpdates)
+                tx.update(
+                    referrerRef,
+                    mapOf(
+                        "walletBalanceBdt" to roundTwoDecimals(prevBal + commissionAmount),
+                        "totalReferralEarningsBdt" to roundTwoDecimals(prevTotalEarn + commissionAmount),
+                        "referralEarningsBdt" to roundTwoDecimals(prevEarn + commissionAmount),
+                        "lastCommissionReqId" to requestId,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                )
+                if (freshReferralDoc.exists()) {
+                    val newRefTotal = roundTwoDecimals(prevRefTotal + commissionAmount)
+                    tx.update(
+                        referralDocRef,
+                        mapOf(
+                            "totalCommissionsBdt" to newRefTotal,
+                            "rewardCredited" to true,
+                            "rewardAmountBdt" to newRefTotal,
+                            "lastCommissionReqId" to requestId,
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    )
+                }
+                true
+            }.await()
+            Result.success(credited)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, "referral_commissions/$requestId")
+            Result.failure(e)
+        } finally {
+            inFlightCommissions.remove(requestId)
+        }
+    }
 
     /**
      * Disabled as a plan-unlock override: users/{uid} is the single authoritative source of truth.

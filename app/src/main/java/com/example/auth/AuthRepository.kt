@@ -14,6 +14,7 @@ import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.MetadataChanges
+import com.google.firebase.firestore.SetOptions
 import com.google.firebase.firestore.Source
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -267,7 +268,7 @@ class AuthRepository(
         }
     }
 
-    private suspend fun ensureReferralCodeIndex(uid: String, snap: DocumentSnapshot) {
+    private suspend fun ensureReferralCodeIndex(uid: String, email: String, snap: DocumentSnapshot) {
         val firestore = db ?: return
         if (uid.isBlank()) return
         try {
@@ -281,17 +282,17 @@ class AuthRepository(
                     )
                 ).await()
             }
+            val cleanEmail = email.trim().ifBlank { snap.getString("email")?.trim().orEmpty() }
             val codeRef = firestore.collection("referral_codes").document(code)
-            val codeSnap = codeRef.get().await()
-            if (!codeSnap.exists()) {
-                codeRef.set(
-                    mapOf(
-                        "uid" to uid,
-                        "code" to code,
-                        "createdAt" to FieldValue.serverTimestamp()
-                    )
-                ).await()
-            }
+            codeRef.set(
+                mapOf(
+                    "uid" to uid,
+                    "code" to code,
+                    "email" to cleanEmail,
+                    "createdAt" to FieldValue.serverTimestamp()
+                ),
+                SetOptions.merge()
+            ).await()
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
@@ -428,7 +429,7 @@ class AuthRepository(
             } catch (e: Exception) {
                 handleFirestoreError(e, OperationType.UPDATE, docRef.path)
             }
-            ensureReferralCodeIndex(user.uid, snap)
+            ensureReferralCodeIndex(user.uid, user.email.orEmpty(), snap)
             return
         }
 
@@ -443,7 +444,7 @@ class AuthRepository(
         }
         try {
             docRef.update(updates).await()
-            ensureReferralCodeIndex(user.uid, snap)
+            ensureReferralCodeIndex(user.uid, user.email.orEmpty(), snap)
         } catch (e: Exception) {
             if (previousLocalToken.isBlank()) {
                 clearLocalSessionToken(user.uid)
@@ -470,13 +471,21 @@ class AuthRepository(
         saveLocalSessionToken(user.uid, token)
         val resolvedName = (displayName ?: user.displayName)?.trim().orEmpty()
         val generatedCode = "PRS" + user.uid.take(6).uppercase()
+        val cleanEmail = (user.email ?: "").trim()
+        val resolvedReferredBy = referredBy?.takeIf { it.isNotBlank() }.orEmpty()
+        val resolvedReferredByCode = if (resolvedReferredBy.isNotBlank()) {
+            referredByCode?.trim()?.uppercase().orEmpty()
+        } else {
+            ""
+        }
         val payload = hashMapOf<String, Any?>(
             "uid" to user.uid,
-            "email" to (user.email ?: "").trim(),
+            "email" to cleanEmail,
             "displayName" to resolvedName,
             "telegramUsername" to telegramUsername.trim(),
             "referralCode" to generatedCode,
-            "referredBy" to (referredBy ?: ""),
+            "referredBy" to resolvedReferredBy,
+            "referredByCode" to resolvedReferredByCode,
             "walletBalanceBdt" to 0,
             "totalReferralEarningsBdt" to 0,
             "planType" to "none",
@@ -490,18 +499,17 @@ class AuthRepository(
             "createdAt" to FieldValue.serverTimestamp(),
             "updatedAt" to FieldValue.serverTimestamp()
         )
-        if (!referredBy.isNullOrBlank() && !referredByCode.isNullOrBlank()) {
-            payload["referredByCode"] = referredByCode.trim().uppercase()
-        }
         try {
             docRef.set(payload).await()
             try {
                 firestore.collection("referral_codes").document(generatedCode).set(
                     mapOf(
-                        "code" to generatedCode,
                         "uid" to user.uid,
+                        "code" to generatedCode,
+                        "email" to cleanEmail,
                         "createdAt" to FieldValue.serverTimestamp()
-                    )
+                    ),
+                    SetOptions.merge()
                 ).await()
             } catch (_: Exception) {
                 // Best-effort lookup doc
