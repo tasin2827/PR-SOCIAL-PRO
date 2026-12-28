@@ -215,6 +215,14 @@ fun DashboardScreen(
         val timeLabel = prefs.getString("last_stop_time_label", "").orEmpty().trim()
         reason to timeLabel
     }
+    val stopDiag = remember(combinedStatus, overlayRefreshTick) {
+        com.example.service.StopDiagnostics.captureHistoricalExitIfUnexpected(
+            context = context,
+            serviceRunning = com.example.service.AutomationForegroundService.isServiceRunning
+        )
+        com.example.service.StopDiagnostics.getDiagnosticSnapshot(context)
+    }
+    var stopDiagExpanded by remember { mutableStateOf(false) }
 
     val fieldColors = OutlinedTextFieldDefaults.colors(
         focusedBorderColor = SunsetOrange,
@@ -308,6 +316,59 @@ fun DashboardScreen(
                                 onClick = { subViewModel.clearMessage() },
                                 minHeight = 40.dp
                             )
+                        }
+                    }
+                }
+            }
+
+            if (!isEngineActive && stopDiag != null && stopDiag.isUnexpected) {
+                item {
+                    ObsidianCard(
+                        borderColor = CrimsonError.copy(alpha = 0.55f),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                        modifier = Modifier
+                            .testTag("dashboard_stop_diag_pill")
+                            .clickable { stopDiagExpanded = !stopDiagExpanded }
+                    ) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = stopDiag.shortLine,
+                                    style = MaterialTheme.typography.bodySmall.copy(
+                                        color = CrimsonError,
+                                        fontWeight = FontWeight.SemiBold
+                                    ),
+                                    maxLines = if (stopDiagExpanded) 4 else 1,
+                                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                ShimmerGradientButton(
+                                    text = "Copy Log",
+                                    onClick = {
+                                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                        cm.setPrimaryClip(
+                                            ClipData.newPlainText("PRSocialStopDiag", stopDiag.fullReport)
+                                        )
+                                        Toast.makeText(context, "Stop diagnostic copied", Toast.LENGTH_SHORT).show()
+                                    },
+                                    minHeight = 40.dp,
+                                    testTag = "dashboard_copy_stop_log_button"
+                                )
+                            }
+                            AnimatedVisibility(visible = stopDiagExpanded) {
+                                Text(
+                                    text = stopDiag.detailText.ifBlank { stopDiag.fullReport },
+                                    style = MaterialTheme.typography.bodySmall.copy(color = TextSecondary)
+                                )
+                            }
                         }
                     }
                 }

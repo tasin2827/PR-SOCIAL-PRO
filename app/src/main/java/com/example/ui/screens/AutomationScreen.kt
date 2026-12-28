@@ -1530,8 +1530,10 @@ fun PersistentWebViewHost(
         },
         update = { container ->
             val expected = webViewManager.allWebViews()
+            var reattached = false
             expected.forEach { wv ->
                 if (wv.parent !== container) {
+                    reattached = true
                     (wv.parent as? ViewGroup)?.removeView(wv)
                     container.addView(
                         wv,
@@ -1554,6 +1556,10 @@ fun PersistentWebViewHost(
                 wv.isFocusableInTouchMode = true
             }
             webViewManager.syncActiveTabPresentation(container)
+            if (reattached) {
+                val activeView = if (activeTab == 1) webViewManager.viewerWebView else webViewManager.mainWebView
+                webViewManager.syncVisibleViewport(activeView, container)
+            }
             @Suppress("UNUSED_EXPRESSION")
             activeTab
             @Suppress("UNUSED_EXPRESSION")

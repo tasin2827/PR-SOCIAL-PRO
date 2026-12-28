@@ -30,6 +30,7 @@ import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings
+import android.util.Log
 import android.view.Gravity
 import android.view.WindowManager
 import android.webkit.WebView
@@ -53,6 +54,7 @@ import com.google.firebase.firestore.MetadataChanges
 import com.google.firebase.firestore.SetOptions
 import com.google.firebase.firestore.Source
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -83,8 +85,16 @@ abstract class BaseCloneWorkerService : Service() {
     }
 
     private val binder = LocalBinder()
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val serviceJob = SupervisorJob()
+    private val serviceExceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        Log.e("CloneWorker", "Unhandled coroutine exception shielded (slot=$slotId): ${throwable.message}", throwable)
+    }
+    private val serviceScope = CoroutineScope(serviceJob + Dispatchers.Default + serviceExceptionHandler)
     private val mainHandler = Handler(Looper.getMainLooper())
+    @Volatile
+    private var lastNotificationUpdateMs = 0L
+    @Volatile
+    private var lastNotificationText = ""
 
     lateinit var proxyController: CloneProxyController
         private set
@@ -179,14 +189,18 @@ abstract class BaseCloneWorkerService : Service() {
             return try {
                 val w = webView.width
                 val h = webView.height
-                if (w <= 0 || h <= 0) return null
+                if (!webView.isAttachedToWindow || !webView.isLaidOut || w < 200 || h < 200 || webView.alpha < 0.5f) {
+                    return null
+                }
                 val scale = targetWidthPx.toFloat() / w.toFloat()
                 val targetH = (h.toFloat() * scale).toInt().coerceIn(220, 720)
                 bmp = Bitmap.createBitmap(targetWidthPx, targetH, Bitmap.Config.RGB_565)
                 val canvas = Canvas(bmp)
                 canvas.drawColor(Color.WHITE)
+                canvas.save()
                 canvas.scale(scale, scale)
                 webView.draw(canvas)
+                canvas.restore()
                 val baos = ByteArrayOutputStream()
                 bmp.compress(Bitmap.CompressFormat.JPEG, quality, baos)
                 baos.toByteArray()
@@ -774,18 +788,24 @@ abstract class BaseCloneWorkerService : Service() {
         timerKeepAliveJob?.cancel()
         timerKeepAliveJob = serviceScope.launch(Dispatchers.Main) {
             while (isActive) {
-                if (engine.isRunning() || isCloneServiceRunning || CloneProfileRepository.isPersistedRunning(this@BaseCloneWorkerService, slotId)) {
-                    acquireWakeLocks()
-                    startSilentMediaKeepAlive()
-                    if (!isAppInForeground || !isScreenInteractive()) {
-                        val vp = overlayViewport
-                        if (overlayRoot == null || vp == null) {
-                            attachFullViewport1PxOverlayHost()
-                        } else if (webViewManager.allWebViews().any { it.parent !== vp }) {
-                            webViewManager.attachToOverlayViewport(vp, overlayScreenW, overlayScreenH)
+                try {
+                    if (engine.isRunning() || isCloneServiceRunning || CloneProfileRepository.isPersistedRunning(this@BaseCloneWorkerService, slotId)) {
+                        acquireWakeLocks()
+                        startSilentMediaKeepAlive()
+                        if (!isAppInForeground || !isScreenInteractive()) {
+                            val vp = overlayViewport
+                            if (overlayRoot == null || vp == null) {
+                                attachFullViewport1PxOverlayHost()
+                            } else if (webViewManager.allWebViews().any { it.parent !== vp }) {
+                                webViewManager.attachToOverlayViewport(vp, overlayScreenW, overlayScreenH)
+                            }
                         }
+                        webViewManager.keepWebViewsAwake()
                     }
-                    webViewManager.keepWebViewsAwake()
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    Log.w("CloneWorker", "Keep-alive tick recovered (slot=$slotId): ${t.message}")
                 }
                 delay(1_500L)
             }
@@ -1031,6 +1051,21 @@ abstract class BaseCloneWorkerService : Service() {
             overlayRoot = outer
             overlayViewport = inner
             _overlayActive.value = true
+
+            val reclaimIfNeeded = Runnable {
+                val vp = overlayViewport
+                if (vp != null && (!isAppInForeground || !isScreenInteractive()) &&
+                    (isCloneServiceRunning || CloneProfileRepository.isPersistedRunning(this@BaseCloneWorkerService, slotId))
+                ) {
+                    if (webViewManager.allWebViews().any { it.parent !== vp }) {
+                        webViewManager.attachToOverlayViewport(vp, overlayScreenW, overlayScreenH)
+                    } else {
+                        webViewManager.keepWebViewsAwake()
+                    }
+                }
+            }
+            mainHandler.postDelayed(reclaimIfNeeded, 150L)
+            mainHandler.postDelayed(reclaimIfNeeded, 450L)
         } catch (_: Exception) {
             webViewManager.detachFromOverlayViewport(inner)
             overlayRoot = null
@@ -1077,10 +1112,17 @@ abstract class BaseCloneWorkerService : Service() {
         }
     }
 
-    private fun updateNotification(content: String) {
+    private fun updateNotification(content: String, force: Boolean = false) {
         runCatching {
+            val now = SystemClock.elapsedRealtime()
+            if (!force) {
+                if (content == lastNotificationText) return
+                if (now - lastNotificationUpdateMs < 3_000L) return
+            }
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             nm.notify(notificationId(), buildNotification(content))
+            lastNotificationUpdateMs = now
+            lastNotificationText = content
         }
     }
 
@@ -1134,6 +1176,8 @@ abstract class BaseCloneWorkerService : Service() {
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         if (isCloneServiceRunning || CloneProfileRepository.isPersistedRunning(this, slotId)) {
+            acquireWakeLocks()
+            startSilentMediaKeepAlive()
             setAppForegroundState(false)
         }
         super.onTaskRemoved(rootIntent)
@@ -1177,7 +1221,7 @@ abstract class BaseCloneWorkerService : Service() {
         releaseWakeLocks()
         proxyController.shutdown()
         webViewManager.destroy()
-        serviceScope.cancel()
+        serviceJob.cancel()
         isCloneServiceRunning = false
     }
 }

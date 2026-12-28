@@ -53,6 +53,11 @@
             android:foregroundServiceType="dataSync|mediaPlayback"
             android:stopWithTask="false" />
 
+        <receiver
+            android:name=".service.ServiceRestartReceiver"
+            android:enabled="true"
+            android:exported="false" />
+
         <!-- Isolated Multi-Process Automation Clones (:clone1 .. :clone30) -->
         <service android:name=".clone.CloneWorkerService1" android:process=":clone1" android:enabled="true" android:exported="false" android:foregroundServiceType="dataSync|mediaPlayback" android:stopWithTask="false" />
         <activity android:name=".clone.CloneWorkspaceActivity1" android:process=":clone1" android:exported="false" android:screenOrientation="portrait" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode" android:theme="@style/Theme.PRSocialPro" android:windowSoftInputMode="adjustResize" />

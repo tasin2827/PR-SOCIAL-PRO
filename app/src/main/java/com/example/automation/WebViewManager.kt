@@ -112,6 +112,27 @@ class WebViewManager(
             })();
         """
 
+        private const val VIEWPORT_RESYNC_JS = """
+            (function() {
+                try {
+                    window.dispatchEvent(new Event('resize'));
+                    if (window.visualViewport && typeof window.visualViewport.dispatchEvent === 'function') {
+                        window.visualViewport.dispatchEvent(new Event('resize'));
+                    }
+                    var sx = window.scrollX || window.pageXOffset || 0;
+                    var sy = window.scrollY || window.pageYOffset || 0;
+                    window.scrollTo(sx, sy);
+                    var docEl = document.documentElement;
+                    if (docEl && docEl.style) {
+                        var prevTransform = docEl.style.transform;
+                        docEl.style.transform = 'translateZ(0)';
+                        void docEl.offsetHeight;
+                        docEl.style.transform = prevTransform;
+                    }
+                } catch (e) {}
+            })();
+        """
+
         private fun isMetaOrInstagramUrl(url: String?): Boolean {
             val u = url?.lowercase() ?: return false
             return u.contains("instagram.com") ||
@@ -238,6 +259,8 @@ class WebViewManager(
     }
 
     private inner class KeepAliveWebView(ctx: Context) : WebView(ctx) {
+        private var resizeSyncRunnable: Runnable? = null
+
         override fun onWindowVisibilityChanged(visibility: Int) {
             val keepAwake = shouldKeepAwake()
             super.onWindowVisibilityChanged(if (keepAwake) View.VISIBLE else visibility)
@@ -249,6 +272,27 @@ class WebViewManager(
                 super.onVisibilityChanged(changedView, View.VISIBLE)
             } else {
                 super.onVisibilityChanged(changedView, visibility)
+            }
+        }
+
+        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+            super.onSizeChanged(w, h, oldw, oldh)
+            if (w > 0 && h > 0 && (w != oldw || h != oldh)) {
+                resizeSyncRunnable?.let { mainHandler.removeCallbacks(it) }
+                val r = Runnable {
+                    runCatching {
+                        if (alpha >= 0.99f && visibility == View.VISIBLE) {
+                            val currentUrl = url
+                            if (!currentUrl.isNullOrBlank() && currentUrl != "about:blank" && !isMetaOrInstagramUrl(currentUrl)) {
+                                evaluateJavascript(VIEWPORT_RESYNC_JS, null)
+                            }
+                            invalidate()
+                            postInvalidateOnAnimation()
+                        }
+                    }
+                }
+                resizeSyncRunnable = r
+                mainHandler.postDelayed(r, 120L)
             }
         }
     }
@@ -361,6 +405,7 @@ class WebViewManager(
                 ): Boolean {
                     val tabName = if (isMainTab) "PR Social" else "Instagram"
                     Log.w("WebViewManager", "Chromium render process died in background. tab=$tabName didCrash=${detail?.didCrash()}")
+                    com.example.service.StopDiagnostics.recordEvent(context, "RENDER_GONE", "tab=$tabName didCrash=${detail?.didCrash()}")
                     emitLog("$tabName WebView renderer died in background — recreating & resuming loop", isError = true)
                     // CRITICAL: MUST RETURN TRUE to prevent Android OS from killing the host app!
                     val savedParent = view?.parent as? ViewGroup
@@ -1105,6 +1150,7 @@ class WebViewManager(
                             ViewGroup.LayoutParams.MATCH_PARENT,
                             ViewGroup.LayoutParams.MATCH_PARENT
                         )
+                        wv.requestLayout()
                     }
                 } catch (_: Exception) {
                 }
@@ -1116,13 +1162,52 @@ class WebViewManager(
         }
     }
 
+    fun syncVisibleViewport(webView: WebView, container: ViewGroup? = webView.parent as? ViewGroup) {
+        runOnMain {
+            try {
+                if (container != null) {
+                    val lp = webView.layoutParams
+                    if (lp !is FrameLayout.LayoutParams ||
+                        lp.width != ViewGroup.LayoutParams.MATCH_PARENT ||
+                        lp.height != ViewGroup.LayoutParams.MATCH_PARENT
+                    ) {
+                        webView.layoutParams = FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT
+                        )
+                    }
+                    container.requestLayout()
+                }
+                webView.requestLayout()
+                webView.invalidate()
+                webView.postInvalidateOnAnimation()
+                val resync = Runnable {
+                    runCatching {
+                        if (webView.alpha >= 0.99f && webView.visibility == View.VISIBLE) {
+                            val currentUrl = webView.url
+                            if (!currentUrl.isNullOrBlank() && currentUrl != "about:blank" && !isMetaOrInstagramUrl(currentUrl)) {
+                                webView.evaluateJavascript(VIEWPORT_RESYNC_JS, null)
+                            }
+                            webView.requestLayout()
+                            webView.invalidate()
+                            webView.postInvalidateOnAnimation()
+                        }
+                    }
+                }
+                mainHandler.postDelayed(resync, 120L)
+                mainHandler.postDelayed(resync, 360L)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
     fun ensureSizedIfDetached() {
         runOnMain {
             val metrics = context.resources.displayMetrics
             val portraitWidthPx = minOf(metrics.widthPixels, metrics.heightPixels).coerceAtLeast(720)
             val portraitHeightPx = maxOf(metrics.widthPixels, metrics.heightPixels).coerceAtLeast(1280)
             allWebViews().forEach { wv ->
-                if (wv.width <= 0 || wv.height <= 0 || wv.width > wv.height) {
+                if (wv.parent == null || wv.width <= 0 || wv.height <= 0 || wv.width > wv.height) {
                     ensureSized(wv, portraitWidthPx, portraitHeightPx)
                 }
             }
@@ -1172,6 +1257,11 @@ class WebViewManager(
                 container.getChildAt(container.childCount - 1) !== activeView
             ) {
                 container.bringChildToFront(activeView)
+            }
+            if (container != null && activeView.parent === container) {
+                activeView.requestLayout()
+                activeView.invalidate()
+                activeView.postInvalidateOnAnimation()
             }
         }
     }

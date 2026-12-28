@@ -766,6 +766,7 @@ private fun applyCloneTabPresentation(
         if (container != null && viewer.parent === container) {
             container.bringChildToFront(viewer)
         }
+        wvm.syncVisibleViewport(viewer, container)
         viewer.requestFocus()
         if (loadInstagramIfNeeded) {
             val curUrl = viewer.url.orEmpty()
@@ -796,6 +797,7 @@ private fun applyCloneTabPresentation(
         if (container != null && main.parent === container) {
             container.bringChildToFront(main)
         }
+        wvm.syncVisibleViewport(main, container)
         main.requestFocus()
     }
 }

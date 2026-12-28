@@ -182,6 +182,11 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
+        com.example.service.StopDiagnostics.captureHistoricalExitIfUnexpected(
+            context = this,
+            serviceRunning = AutomationForegroundService.isServiceRunning
+        )
+
         val svcIntent = Intent(this, AutomationForegroundService::class.java)
         bindService(svcIntent, connection, Context.BIND_AUTO_CREATE or Context.BIND_IMPORTANT)
 

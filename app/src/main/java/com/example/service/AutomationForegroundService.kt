@@ -1,6 +1,7 @@
 package com.example.service
 
 import android.annotation.SuppressLint
+import android.app.AlarmManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -179,6 +180,7 @@ class AutomationForegroundService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        StopDiagnostics.recordEvent(this, "SERVICE_CREATE")
         acquireWakeLocks()
         createNotificationChannel()
         promoteToForeground("PR Social Pro 24/7 Host Ready")
@@ -226,6 +228,11 @@ class AutomationForegroundService : Service() {
     override fun onBind(intent: Intent?): IBinder = binder
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        StopDiagnostics.recordEvent(
+            this,
+            "START_CMD",
+            if (intent != null) "action=${intent.action ?: "none"}" else "intent=null (STICKY)"
+        )
         promoteToForeground("PR Social Pro 24/7 Active")
         when (intent?.action) {
             ACTION_STOP -> {
@@ -257,6 +264,7 @@ class AutomationForegroundService : Service() {
                 )
                 val timerNotExpired = isNonStop || savedEndAtMs == 0L || savedEndAtMs > System.currentTimeMillis()
                 if (shouldBeRunning && timerNotExpired) {
+                    StopDiagnostics.recordEvent(this, "RESUME_AFTER_KILL", "isNonStop=$isNonStop")
                     StatsRepository.getInstance(this)
                         .appendLog("Service restarted by system — resuming 24/7 Instagram automation")
                     launchRunPipeline(isNonStop = isNonStop, endAtMs = savedEndAtMs)
@@ -344,6 +352,13 @@ class AutomationForegroundService : Service() {
             .putLong("last_stop_timestamp_ms", System.currentTimeMillis())
             .commit()
 
+        val isExpectedStop = resolvedReason == StopReason.USER_MANUAL_STOP ||
+            resolvedReason == StopReason.HOUR_TIMER_EXPIRED
+        StopDiagnostics.recordStopCalled(
+            this,
+            "[${resolvedReason.name}] $cleanReason",
+            isExpected = isExpectedStop
+        )
         clearActiveRunState()
         countdownJob?.cancel()
         stopSilentMediaKeepAlive()
@@ -567,8 +582,8 @@ class AutomationForegroundService : Service() {
                     return@collect
                 }
 
-                // Immediately verify with server when Admin sets planType == "none" / revokedAt / clears expiry
-                if (snap.isRevoked || snap.planType == "none" || snap.expiresAtMs <= 0L) {
+                // Immediately verify with server when Admin explicitly sets isRevoked or planType == "none"
+                if (snap.isRevoked || snap.planType == "none") {
                     serviceScope.launch {
                         verifyWithServerBeforeStopping(uid, docRef)
                     }
@@ -638,7 +653,7 @@ class AutomationForegroundService : Service() {
             verifiedStatus = parsed.planStatus
             verifiedExpiresAtMs = parsed.expiresAtMs
 
-            if (parsed.isRevoked || parsed.planType == "none" || parsed.expiresAtMs <= 0L) {
+            if (parsed.isRevoked || parsed.planType == "none") {
                 if (isAnyEngineRunning() || isServiceRunning || isPersistedRunning(this)) {
                     val reason = "Subscription revoked by Admin (server verified)"
                     mainHandler.post {
@@ -1075,26 +1090,44 @@ class AutomationForegroundService : Service() {
         try {
             val notification = buildNotification(content)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val fgsType = if (mediaPlaybackOnly) {
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                if (mediaPlaybackOnly) {
+                    try {
+                        startForeground(
+                            NOTIFICATION_ID,
+                            notification,
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                        )
+                    } catch (e: Exception) {
+                        StopDiagnostics.recordEvent(this, "FGS_FALLBACK", "mediaPlayback failed: ${e::class.java.simpleName}")
+                        startForeground(NOTIFICATION_ID, notification)
+                    }
                 } else {
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
-                }
-                try {
-                    startForeground(NOTIFICATION_ID, notification, fgsType)
-                } catch (_: Exception) {
-                    startForeground(
-                        NOTIFICATION_ID,
-                        notification,
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
-                    )
+                    val combinedType =
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                    try {
+                        startForeground(NOTIFICATION_ID, notification, combinedType)
+                    } catch (e1: Exception) {
+                        StopDiagnostics.recordEvent(this, "FGS_FALLBACK", "dataSync|mediaPlayback failed: ${e1::class.java.simpleName}")
+                        try {
+                            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+                        } catch (e2: Exception) {
+                            StopDiagnostics.recordEvent(this, "FGS_FALLBACK", "dataSync failed: ${e2::class.java.simpleName}")
+                            try {
+                                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+                            } catch (e3: Exception) {
+                                StopDiagnostics.recordEvent(this, "FGS_FALLBACK", "mediaPlayback failed: ${e3::class.java.simpleName}")
+                                startForeground(NOTIFICATION_ID, notification)
+                            }
+                        }
+                    }
                 }
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
             lastNotificationUpdateMs = SystemClock.elapsedRealtime()
             lastNotificationText = content
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            StopDiagnostics.recordEvent(this, "FGS_ERROR", "${e::class.java.simpleName}: ${e.message.orEmpty().take(100)}")
         }
     }
 
@@ -1179,11 +1212,47 @@ class AutomationForegroundService : Service() {
         return String.format(Locale.US, "%02d:%02d:%02d", h, m, s)
     }
 
+    private fun scheduleResurrectionAlarm() {
+        try {
+            val shouldBeRunning = runPrefs.getBoolean(
+                KEY_SHOULD_BE_RUNNING,
+                runPrefs.getBoolean("is_active", false)
+            )
+            if (!shouldBeRunning) return
+            val isNonStop = runPrefs.getBoolean(KEY_IS_NON_STOP, false)
+            val savedEndAtMs = runPrefs.getLong(
+                KEY_HOUR_END_TIME_MS,
+                runPrefs.getLong("end_at_ms", 0L)
+            )
+            if (!isNonStop && savedEndAtMs > 0L && System.currentTimeMillis() >= savedEndAtMs) {
+                return
+            }
+            val am = getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+            val restartIntent = Intent(this, ServiceRestartReceiver::class.java)
+            val pi = PendingIntent.getBroadcast(
+                this,
+                7029,
+                restartIntent,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+            am.setAndAllowWhileIdle(
+                AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                SystemClock.elapsedRealtime() + 2_500L,
+                pi
+            )
+            StopDiagnostics.recordEvent(this, "RESTART_SCHEDULED", "2.5s AlarmManager wake")
+        } catch (e: Exception) {
+            StopDiagnostics.recordEvent(this, "RESTART_ALARM_ERR", "${e::class.java.simpleName}: ${e.message.orEmpty().take(100)}")
+        }
+    }
+
     override fun onTaskRemoved(rootIntent: Intent?) {
         // NEVER stop active timer or service on task removal; keep 1px overlay host alive
         if (isServiceRunning || isAnyEngineRunning() || isPersistedRunning(this)) {
+            StopDiagnostics.recordEvent(this, "TASK_REMOVED", "Keeping alive + scheduling resurrection guard")
             acquireWakeLocks()
             setAppForegroundState(false)
+            scheduleResurrectionAlarm()
             val status = engine.state.value
             val isNonStop = status.isNonStop || runPrefs.getBoolean(KEY_IS_NON_STOP, false)
             val remaining = status.remainingTimerMs
@@ -1196,6 +1265,7 @@ class AutomationForegroundService : Service() {
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
+        StopDiagnostics.recordEvent(this, "ON_TIMEOUT", "fgsType=$fgsType")
         if (isPersistedRunning(this) || isServiceRunning || isAnyEngineRunning()) {
             // Re-promote to mediaPlayback only to bypass Android 15 6h dataSync limit — NEVER stop automation
             promoteToForeground("PR Social Pro 24/7 Active", mediaPlaybackOnly = true)
@@ -1220,6 +1290,11 @@ class AutomationForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        val shouldResurrect = isPersistedRunning(this)
+        StopDiagnostics.recordEvent(this, "SERVICE_DESTROY", "shouldBeRunning=$shouldResurrect")
+        if (shouldResurrect) {
+            scheduleResurrectionAlarm()
+        }
         super.onDestroy()
         try {
             screenStateReceiver?.let { unregisterReceiver(it) }

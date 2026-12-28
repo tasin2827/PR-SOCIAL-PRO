@@ -39,6 +39,11 @@ class PRSocialApplication : Application() {
         val previousHandler = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
             try {
+                com.example.service.StopDiagnostics.recordStopCalled(
+                    context = this,
+                    reason = "UNCAUGHT_CRASH: ${throwable::class.java.simpleName}: ${throwable.message.orEmpty().take(120)}",
+                    isExpected = false
+                )
                 val intent = Intent(this, CrashHandlerActivity::class.java).apply {
                     putExtra("error_message", throwable.stackTraceToString())
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)

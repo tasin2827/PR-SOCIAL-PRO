@@ -135,6 +135,8 @@ class PrSocialEngine(
     private var tasksPausedBackoffLevel: Int = 0
     private val wrongCategoryIndices = mutableSetOf<Int>()
     private var categoryMissStreak: Int = 0
+    private var consecutiveStartNoProgressCount: Int = 0
+    private var consecutiveBlankOrNullMainCount: Int = 0
 
     init {
         val (lastReason, lastTime) = cloneHooks?.readLastStopDiag() ?: (
@@ -169,6 +171,8 @@ class PrSocialEngine(
         tasksPausedBackoffLevel = 0
         wrongCategoryIndices.clear()
         categoryMissStreak = 0
+        consecutiveStartNoProgressCount = 0
+        consecutiveBlankOrNullMainCount = 0
         refreshPrunedCountSafe()
         lastActivityMs = System.currentTimeMillis()
         isEngineActiveFlag = true
@@ -264,6 +268,15 @@ class PrSocialEngine(
 
     fun stopEngine(reason: String) {
         val cleanReason = reason.trim().ifBlank { "Stopped (unspecified)" }
+        val lower = cleanReason.lowercase(Locale.US)
+        val isExpected = lower.contains("user") || lower.contains("notification stop") ||
+            lower.contains("timer completed") || lower.contains("timer expired") ||
+            lower.contains("signed out")
+        com.example.service.StopDiagnostics.recordStopCalled(
+            context = context,
+            reason = cleanReason,
+            isExpected = isExpected
+        )
         val timeLabel = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
         isEngineActiveFlag = false
         loopJob?.cancel()
@@ -277,6 +290,8 @@ class PrSocialEngine(
         tasksPausedBackoffLevel = 0
         wrongCategoryIndices.clear()
         categoryMissStreak = 0
+        consecutiveStartNoProgressCount = 0
+        consecutiveBlankOrNullMainCount = 0
         alarmManager.stopAlarm()
         webViewManager.activeLiveWebTab.value = 0
 
@@ -357,9 +372,37 @@ class PrSocialEngine(
                 // STATE 1: Inspect mainWebView and navigate to /tasks -> Instagram
                 var mainInfo = inspectMain()
                 if (mainInfo == null) {
+                    consecutiveBlankOrNullMainCount++
+                    if (consecutiveBlankOrNullMainCount >= 4) {
+                        logMsg("PR Social page unresponsive/blank -> refreshing once", isError = true)
+                        performFullTaskListReload("Blank/unresponsive page -> refreshing pr.social/tasks...")
+                        continue
+                    }
                     delay(400L)
                     continue
                 }
+
+                if (!mainInfo.isOnTasks &&
+                    !mainInfo.isLogin &&
+                    !mainInfo.isCaptcha &&
+                    !mainInfo.isTasksPaused &&
+                    !mainInfo.isFollowsChecking &&
+                    mainInfo.modalState == "none" &&
+                    mainInfo.taskCount == 0 &&
+                    mainInfo.balance.isBlank()
+                ) {
+                    if (isMainDomBlank()) {
+                        consecutiveBlankOrNullMainCount++
+                        if (consecutiveBlankOrNullMainCount >= 2) {
+                            logMsg("PR Social blank white screen detected -> refreshing once", isError = true)
+                            performFullTaskListReload("Blank screen detected -> refreshing pr.social/tasks...")
+                            continue
+                        }
+                        delay(800L)
+                        continue
+                    }
+                }
+                consecutiveBlankOrNullMainCount = 0
 
                 if (mainInfo.isCaptcha) {
                     triggerAlertPause("Captcha detected on pr.social! Solve in Live Web -> Tab 1.")
@@ -771,7 +814,17 @@ class PrSocialEngine(
                         true
                     } else false
                 }
-                val afterStart = updated ?: return
+                val afterStart = updated
+                if (afterStart == null) {
+                    val blankNow = isMainDomBlank()
+                    consecutiveStartNoProgressCount++
+                    if (blankNow || consecutiveStartNoProgressCount >= 2) {
+                        logMsg("Stuck at Start / blank screen -> refreshing pr.social/tasks once", isError = true)
+                        performFullTaskListReload("Stuck at Start -> refreshing pr.social/tasks...")
+                    }
+                    return
+                }
+                consecutiveStartNoProgressCount = 0
                 if (afterStart.isFollowsChecking || afterStart.modalState == "follows_checking") {
                     takenNextAttempts = 0
                     performFollowsBeingCheckedCooldown(hasOpenModal = afterStart.modalState == "follows_checking")
@@ -1662,6 +1715,8 @@ class PrSocialEngine(
         categoryMissStreak = 0
         consecutiveTakenCount = 0
         takenNextAttempts = 0
+        consecutiveStartNoProgressCount = 0
+        consecutiveBlankOrNullMainCount = 0
         updateStep(reason)
         logMsg(reason)
         webViewManager.activeLiveWebTab.value = 0
@@ -1716,6 +1771,30 @@ class PrSocialEngine(
             } else false
         }
         return result
+    }
+
+    private suspend fun isMainDomBlank(): Boolean {
+        val raw = safeEvalJs(
+            webViewManager.mainWebView,
+            """
+            (function() {
+                try {
+                    var href = (window.location && window.location.href) ? String(window.location.href) : '';
+                    if (!href || href === 'about:blank') return 'blank';
+                    var body = document.body;
+                    if (!body) return 'blank';
+                    var rs = document.readyState || '';
+                    var textLen = (body.innerText || '').trim().length;
+                    var scrollH = body.scrollHeight || 0;
+                    if (rs === 'complete' && textLen === 0 && scrollH < 120) return 'blank';
+                    return 'ok';
+                } catch (e) {
+                    return 'ok';
+                }
+            })();
+            """.trimIndent()
+        )
+        return raw == "blank"
     }
 
     private suspend fun inspectMain(): MainPageInfo? {
