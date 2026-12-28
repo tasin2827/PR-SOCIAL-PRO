@@ -17,6 +17,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.text.SimpleDateFormat
@@ -216,6 +217,39 @@ class PrSocialEngine(
         }
     }
 
+    @Volatile
+    private var consecutiveJsTimeouts: Int = 0
+
+    private suspend fun safeEvalJs(webView: WebView, script: String): String? {
+        val startedAt = System.currentTimeMillis()
+        val result = withTimeoutOrNull(7_000L) {
+            webViewManager.evaluateJs(webView, script)
+        }
+        val elapsedMs = System.currentTimeMillis() - startedAt
+        if (result == null && elapsedMs >= 6_800L) {
+            consecutiveJsTimeouts++
+            Log.w("PrSocialEngine", "JS evaluation timed out (screen off throttle, count=$consecutiveJsTimeouts). Waking WebViews...")
+            try {
+                withContext(Dispatchers.Main) {
+                    runCatching { webView.resumeTimers() }
+                    runCatching { webView.onResume() }
+                }
+            } catch (_: Throwable) {
+            }
+            if (consecutiveJsTimeouts >= 2 && shouldKeepRunning()) {
+                consecutiveJsTimeouts = 0
+                logMsg("Repeated JS timeout in background -> reloading pr.social/tasks & continuing", isError = true)
+                recoverToTasksPage()
+                delay(3_000L)
+            }
+            return null
+        }
+        if (result != null) {
+            consecutiveJsTimeouts = 0
+        }
+        return result
+    }
+
     private suspend fun recoverToTasksPage() {
         try {
             withContext(Dispatchers.Main) {
@@ -396,7 +430,7 @@ class PrSocialEngine(
                         false
                     }
                     if (!reachedViaTap && tappedNav) {
-                        webViewManager.evaluateJs(
+                        safeEvalJs(
                             webViewManager.mainWebView,
                             PrSocialJsScripts.CLICK_TASKS_NAV_FALLBACK
                         )
@@ -451,7 +485,7 @@ class PrSocialEngine(
                             Random.nextInt(180, 290).toFloat()
                         )
                         delay(Random.nextLong(350L, 650L))
-                        webViewManager.evaluateJs(webViewManager.mainWebView, PrSocialJsScripts.REVEAL_TASKS_LIST)
+                        safeEvalJs(webViewManager.mainWebView, PrSocialJsScripts.REVEAL_TASKS_LIST)
                         var foundAfterScroll: MainPageInfo? = null
                         pollUntil(4000L, 200L) {
                             val check = inspectMain()
@@ -486,7 +520,7 @@ class PrSocialEngine(
                 }
 
                 // Preventive check: if "task in progress" exists anywhere in DOM, scroll to top and click Continue first
-                val bannerScrollCheck = webViewManager.evaluateJs(
+                val bannerScrollCheck = safeEvalJs(
                     webViewManager.mainWebView,
                     PrSocialJsScripts.scrollToTopForContinueScript(onlyIfBannerPresent = true)
                 )
@@ -500,7 +534,7 @@ class PrSocialEngine(
                 // STATE 2: Scroll first -> wait 150ms -> measure rect -> proportional MotionEvent tap (with JS fallback)
                 updateStep("State 2: Locating first Follow on Instagram task...")
                 val skippedJson = JSONArray(pruneAndGetSkippedUsernames()).toString()
-                val scrollRaw = webViewManager.evaluateJs(
+                val scrollRaw = safeEvalJs(
                     webViewManager.mainWebView,
                     PrSocialJsScripts.scrollToFirstFollowTaskScript(skippedJson)
                 )
@@ -525,7 +559,7 @@ class PrSocialEngine(
                 // Wait 150ms for layout scroll to settle before reading getBoundingClientRect()
                 delay(if (prefsRepo.settings.value.humanTouchEnabled) Random.nextLong(150L, 260L) else 150L)
 
-                val measureRaw = webViewManager.evaluateJs(
+                val measureRaw = safeEvalJs(
                     webViewManager.mainWebView,
                     PrSocialJsScripts.MEASURE_FIRST_FOLLOW_TASK
                 )
@@ -581,7 +615,7 @@ class PrSocialEngine(
                     } else {
                         if (!jsFallbackSent && System.currentTimeMillis() - waitStartMs >= 400L) {
                             jsFallbackSent = true
-                            webViewManager.evaluateJs(
+                            safeEvalJs(
                                 webViewManager.mainWebView,
                                 PrSocialJsScripts.CLICK_FIRST_FOLLOW_TASK_FALLBACK
                             )
@@ -682,7 +716,7 @@ class PrSocialEngine(
                 delay(postClickDelayMs())
                 val checkAfterClose = inspectMain()
                 if (checkAfterClose != null && checkAfterClose.modalState != "none") {
-                    webViewManager.evaluateJs(
+                    safeEvalJs(
                         webViewManager.mainWebView,
                         PrSocialJsScripts.CLICK_MODAL_CLOSE_FALLBACK
                     )
@@ -888,7 +922,7 @@ class PrSocialEngine(
                             PrSocialJsScripts.FIND_INSTAGRAM_FOLLOW_COORDS
                         )
                     } else {
-                        webViewManager.evaluateJs(
+                        safeEvalJs(
                             webViewManager.viewerWebView,
                             PrSocialJsScripts.FALLBACK_CLICK_INSTAGRAM_FOLLOW
                         )
@@ -982,7 +1016,7 @@ class PrSocialEngine(
                 delay(postClickDelayMs())
                 val snapAfterX = inspectMain()
                 if (snapAfterX != null && snapAfterX.modalState != "none") {
-                    webViewManager.evaluateJs(
+                    safeEvalJs(
                         webViewManager.mainWebView,
                         PrSocialJsScripts.CLICK_MODAL_CLOSE_FALLBACK
                     )
@@ -1086,7 +1120,7 @@ class PrSocialEngine(
     private suspend fun selectAndVerifyInstagramCategory() {
         updateStep("State 1: Matching Instagram category by logo...")
         val excludedJson = JSONArray(wrongCategoryIndices.toList()).toString()
-        val raw = webViewManager.evaluateJs(
+        val raw = safeEvalJs(
             webViewManager.mainWebView,
             PrSocialJsScripts.findInstagramCategoryCoordsScript(excludedJson)
         )
@@ -1103,7 +1137,7 @@ class PrSocialEngine(
         if (activeJson?.optBoolean("found", false) == true && score >= 30) {
             if (activeJson.optBoolean("scrolled", false)) {
                 delay(180L)
-                val reRaw = webViewManager.evaluateJs(
+                val reRaw = safeEvalJs(
                     webViewManager.mainWebView,
                     PrSocialJsScripts.findInstagramCategoryCoordsScript(excludedJson)
                 )
@@ -1149,7 +1183,7 @@ class PrSocialEngine(
                 return
             }
             // Fallback: trigger single synthetic JS click on the matched outer card before retrying
-            webViewManager.evaluateJs(
+            safeEvalJs(
                 webViewManager.mainWebView,
                 PrSocialJsScripts.CLICK_INSTAGRAM_CATEGORY_FALLBACK
             )
@@ -1203,7 +1237,7 @@ class PrSocialEngine(
                 Random.nextInt(170, 270).toFloat()
             )
             delay(Random.nextLong(300L, 550L))
-            webViewManager.evaluateJs(webViewManager.mainWebView, PrSocialJsScripts.REVEAL_TASKS_LIST)
+            safeEvalJs(webViewManager.mainWebView, PrSocialJsScripts.REVEAL_TASKS_LIST)
             pollUntil(2600L, 200L) {
                 val check = inspectMain()
                 check != null && check.taskCount > 0
@@ -1271,7 +1305,7 @@ class PrSocialEngine(
         var retriedClose = false
         val closedCleanly = pollUntil(2500L, 200L) {
             lastActivityMs = System.currentTimeMillis()
-            val modalVis = webViewManager.evaluateJs(
+            val modalVis = safeEvalJs(
                 webViewManager.mainWebView,
                 PrSocialJsScripts.IS_ANOTHER_TASK_MODAL_VISIBLE
             )
@@ -1286,7 +1320,7 @@ class PrSocialEngine(
                         PrSocialJsScripts.FIND_MODAL_CLOSE_COORDS
                     )
                     if (!tappedRetry) {
-                        webViewManager.evaluateJs(
+                        safeEvalJs(
                             webViewManager.mainWebView,
                             PrSocialJsScripts.CLICK_MODAL_CLOSE_FALLBACK
                         )
@@ -1296,12 +1330,12 @@ class PrSocialEngine(
             }
         }
         if (!closedCleanly) {
-            webViewManager.evaluateJs(
+            safeEvalJs(
                 webViewManager.mainWebView,
                 PrSocialJsScripts.CLICK_MODAL_CLOSE_FALLBACK
             )
             pollUntil(800L, 200L) {
-                webViewManager.evaluateJs(
+                safeEvalJs(
                     webViewManager.mainWebView,
                     PrSocialJsScripts.IS_ANOTHER_TASK_MODAL_VISIBLE
                 ) == "closed"
@@ -1331,7 +1365,7 @@ class PrSocialEngine(
                 PrSocialJsScripts.FIND_CONFIRM_CANCEL_YES_COORDS
             )
             if (!confirmedYes) {
-                webViewManager.evaluateJs(
+                safeEvalJs(
                     webViewManager.mainWebView,
                     PrSocialJsScripts.CLICK_CANCEL_TASK_FALLBACK
                 )
@@ -1342,7 +1376,7 @@ class PrSocialEngine(
                 )
             }
             if (!confirmedYes) {
-                val jsYes = webViewManager.evaluateJs(
+                val jsYes = safeEvalJs(
                     webViewManager.mainWebView,
                     PrSocialJsScripts.CLICK_CONFIRM_CANCEL_YES_FALLBACK
                 )
@@ -1353,7 +1387,7 @@ class PrSocialEngine(
                 delay(Random.nextLong(850L, 1001L))
                 val afterYes = inspectMain()
                 if (afterYes != null && afterYes.modalState != "none") {
-                    webViewManager.evaluateJs(
+                    safeEvalJs(
                         webViewManager.mainWebView,
                         PrSocialJsScripts.CLICK_CONFIRM_CANCEL_YES_FALLBACK
                     )
@@ -1372,7 +1406,7 @@ class PrSocialEngine(
         delay(postClickDelayMs())
         val afterClose = inspectMain()
         if (afterClose != null && afterClose.modalState != "none") {
-            webViewManager.evaluateJs(
+            safeEvalJs(
                 webViewManager.mainWebView,
                 PrSocialJsScripts.CLICK_MODAL_CLOSE_FALLBACK
             )
@@ -1390,7 +1424,7 @@ class PrSocialEngine(
     private suspend fun tapContinueButtonAndOpenModal(): Boolean {
         lastActivityMs = System.currentTimeMillis()
         val prepared = pollUntil(2500L, 200L) {
-            webViewManager.evaluateJs(
+            safeEvalJs(
                 webViewManager.mainWebView,
                 PrSocialJsScripts.PREPARE_CONTINUE_TASK_SCROLL
             ) == "ready"
@@ -1406,7 +1440,7 @@ class PrSocialEngine(
             PrSocialJsScripts.MEASURE_CONTINUE_TASK_COORDS
         )
         if (!tappedNative) {
-            webViewManager.evaluateJs(
+            safeEvalJs(
                 webViewManager.mainWebView,
                 PrSocialJsScripts.CLICK_CONTINUE_TASK_FALLBACK
             )
@@ -1416,7 +1450,7 @@ class PrSocialEngine(
 
         var bannerModal = inspectMain()?.takeIf { it.modalState != "none" || it.isFollowsChecking }
         if (bannerModal == null) {
-            webViewManager.evaluateJs(
+            safeEvalJs(
                 webViewManager.mainWebView,
                 PrSocialJsScripts.CLICK_CONTINUE_TASK_FALLBACK
             )
@@ -1454,7 +1488,7 @@ class PrSocialEngine(
             delay(postClickDelayMs())
             val checkAfterClose = inspectMain()
             if (checkAfterClose != null && checkAfterClose.modalState != "none") {
-                webViewManager.evaluateJs(
+                safeEvalJs(
                     webViewManager.mainWebView,
                     PrSocialJsScripts.CLICK_MODAL_CLOSE_FALLBACK
                 )
@@ -1551,7 +1585,7 @@ class PrSocialEngine(
     }
 
     private suspend fun tryAdvancePaginationNext(): Boolean {
-        val raw = webViewManager.evaluateJs(
+        val raw = safeEvalJs(
             webViewManager.mainWebView,
             PrSocialJsScripts.FIND_PAGINATION_NEXT_COORDS
         ) ?: return false
@@ -1562,7 +1596,7 @@ class PrSocialEngine(
                 webViewManager.mainWebView,
                 Random.nextInt(110, 180).toFloat()
             )
-            val reRaw = webViewManager.evaluateJs(
+            val reRaw = safeEvalJs(
                 webViewManager.mainWebView,
                 PrSocialJsScripts.FIND_PAGINATION_NEXT_COORDS
             ) ?: raw
@@ -1642,7 +1676,7 @@ class PrSocialEngine(
     }
 
     private suspend fun tapElementViaJsCoords(webView: WebView, jsFinderScript: String): Boolean {
-        val raw = webViewManager.evaluateJs(webView, jsFinderScript) ?: return false
+        val raw = safeEvalJs(webView, jsFinderScript) ?: return false
         return try {
             val json = JSONObject(raw)
             if (!json.optBoolean("found", false)) return false
@@ -1685,7 +1719,7 @@ class PrSocialEngine(
     }
 
     private suspend fun inspectMain(): MainPageInfo? {
-        val raw = webViewManager.evaluateJs(webViewManager.mainWebView, PrSocialJsScripts.INSPECT_MAIN_PAGE)
+        val raw = safeEvalJs(webViewManager.mainWebView, PrSocialJsScripts.INSPECT_MAIN_PAGE)
             ?: return null
         return try {
             val j = JSONObject(raw)
@@ -1716,7 +1750,7 @@ class PrSocialEngine(
     }
 
     private suspend fun inspectInstagram(): InstagramProfileInfo? {
-        val raw = webViewManager.evaluateJs(webViewManager.viewerWebView, PrSocialJsScripts.INSPECT_INSTAGRAM_PROFILE)
+        val raw = safeEvalJs(webViewManager.viewerWebView, PrSocialJsScripts.INSPECT_INSTAGRAM_PROFILE)
             ?: return null
         return try {
             val j = JSONObject(raw)

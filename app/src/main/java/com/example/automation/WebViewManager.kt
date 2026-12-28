@@ -9,6 +9,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.Message
 import android.os.SystemClock
+import android.util.Log
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
@@ -359,9 +360,21 @@ class WebViewManager(
                     detail: RenderProcessGoneDetail?
                 ): Boolean {
                     val tabName = if (isMainTab) "PR Social" else "Instagram"
-                    emitLog("$tabName WebView renderer crashed — recreating & resuming loop", isError = true)
-                    if (isMainTab) recreateMainWebViewAfterCrash()
-                    else recreateViewerWebView(switchToMainTab = true)
+                    Log.w("WebViewManager", "Chromium render process died in background. tab=$tabName didCrash=${detail?.didCrash()}")
+                    emitLog("$tabName WebView renderer died in background — recreating & resuming loop", isError = true)
+                    // CRITICAL: MUST RETURN TRUE to prevent Android OS from killing the host app!
+                    val savedParent = view?.parent as? ViewGroup
+                    val savedLp = view?.layoutParams
+                    try {
+                        savedParent?.removeView(view)
+                        view?.destroy()
+                    } catch (_: Exception) {
+                    }
+                    recreateAndRecoverWebViews(
+                        crashedIsMain = isMainTab,
+                        fallbackParent = savedParent,
+                        fallbackLp = savedLp
+                    )
                     return true
                 }
             }
@@ -557,11 +570,42 @@ class WebViewManager(
         }
     }
 
-    fun recreateViewerWebView(switchToMainTab: Boolean = true) {
+    @Volatile
+    private var isRecoveringFromRendererCrash: Boolean = false
+
+    private fun recreateAndRecoverWebViews(
+        crashedIsMain: Boolean,
+        fallbackParent: ViewGroup? = null,
+        fallbackLp: ViewGroup.LayoutParams? = null
+    ) {
+        runOnMain {
+            if (isRecoveringFromRendererCrash) return@runOnMain
+            isRecoveringFromRendererCrash = true
+            try {
+                if (crashedIsMain) {
+                    recreateMainWebViewAfterCrash(fallbackParent, fallbackLp)
+                } else {
+                    recreateViewerWebView(switchToMainTab = true, fallbackParent = fallbackParent, fallbackLp = fallbackLp)
+                }
+                ensureSizedIfDetached()
+                keepWebViewsAwake()
+            } catch (t: Throwable) {
+                Log.w("WebViewManager", "Renderer recovery caught error: ${t.message}")
+            } finally {
+                isRecoveringFromRendererCrash = false
+            }
+        }
+    }
+
+    fun recreateViewerWebView(
+        switchToMainTab: Boolean = true,
+        fallbackParent: ViewGroup? = null,
+        fallbackLp: ViewGroup.LayoutParams? = null
+    ) {
         runOnMain {
             val oldViewer = viewerWebView
-            val parentContainer = oldViewer.parent as? ViewGroup
-            val preservedLp = oldViewer.layoutParams ?: FrameLayout.LayoutParams(
+            val parentContainer = (oldViewer.parent as? ViewGroup) ?: fallbackParent
+            val preservedLp = oldViewer.layoutParams ?: fallbackLp ?: FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
@@ -582,6 +626,8 @@ class WebViewManager(
                 }
             }
             _viewerVersion.value += 1
+            ensureSizedIfDetached()
+            keepWebViewsAwake()
             mainHandler.post {
                 try {
                     (oldViewer.parent as? ViewGroup)?.removeView(oldViewer)
@@ -592,11 +638,14 @@ class WebViewManager(
         }
     }
 
-    private fun recreateMainWebViewAfterCrash() {
+    private fun recreateMainWebViewAfterCrash(
+        fallbackParent: ViewGroup? = null,
+        fallbackLp: ViewGroup.LayoutParams? = null
+    ) {
         runOnMain {
             val oldMain = mainWebView
-            val parentContainer = oldMain.parent as? ViewGroup
-            val preservedLp = oldMain.layoutParams ?: FrameLayout.LayoutParams(
+            val parentContainer = (oldMain.parent as? ViewGroup) ?: fallbackParent
+            val preservedLp = oldMain.layoutParams ?: fallbackLp ?: FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
@@ -614,7 +663,9 @@ class WebViewManager(
                 }
             }
             _viewerVersion.value += 1
-            freshMain.loadUrl(AppConfig.TASKS_URL)
+            ensureSizedIfDetached()
+            keepWebViewsAwake()
+            runCatching { freshMain.loadUrl(AppConfig.TASKS_URL) }
             mainHandler.post {
                 try {
                     (oldMain.parent as? ViewGroup)?.removeView(oldMain)
@@ -706,7 +757,7 @@ class WebViewManager(
     }
 
     suspend fun evaluateJs(webView: WebView, script: String): String? =
-        withTimeoutOrNull(8_000L) {
+        withTimeoutOrNull(7_000L) {
             withContext(Dispatchers.Main) {
                 suspendCancellableCoroutine { cont ->
                     try {
@@ -714,8 +765,8 @@ class WebViewManager(
                             if (webView.width <= 0 || webView.height <= 0) {
                                 ensureSizedIfDetached()
                             }
-                            webView.onResume()
-                            webView.resumeTimers()
+                            runCatching { webView.resumeTimers() }
+                            runCatching { webView.onResume() }
                         }
                         webView.evaluateJavascript(script) { raw ->
                             if (!cont.isActive) return@evaluateJavascript
@@ -726,6 +777,13 @@ class WebViewManager(
                     }
                 }
             }
+        } ?: run {
+            Log.w("WebViewManager", "JS evaluation timed out (screen off throttle). Waking WebViews...")
+            withContext(Dispatchers.Main) {
+                runCatching { webView.resumeTimers() }
+                runCatching { webView.onResume() }
+            }
+            null
         }
 
     private fun obtainTouchMotionEvent(

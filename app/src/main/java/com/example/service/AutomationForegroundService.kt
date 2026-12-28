@@ -1182,6 +1182,7 @@ class AutomationForegroundService : Service() {
     override fun onTaskRemoved(rootIntent: Intent?) {
         // NEVER stop active timer or service on task removal; keep 1px overlay host alive
         if (isServiceRunning || isAnyEngineRunning() || isPersistedRunning(this)) {
+            acquireWakeLocks()
             setAppForegroundState(false)
             val status = engine.state.value
             val isNonStop = status.isNonStop || runPrefs.getBoolean(KEY_IS_NON_STOP, false)
