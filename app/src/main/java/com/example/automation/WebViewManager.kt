@@ -210,7 +210,7 @@ class WebViewManager(
     @Volatile
     private var lastGcAtMs: Long = 0L
     @Volatile
-    private var lastViewerRecycleAtMs: Long = 0L
+    private var isViewerFreshUnnavigated: Boolean = true
 
     var mainWebView: WebView = createConfiguredWebView(isMainTab = true)
         private set
@@ -259,7 +259,8 @@ class WebViewManager(
         } else {
             mainWebView.loadUrl("about:blank")
         }
-        viewerWebView.loadUrl("about:blank")
+        // Keep viewerWebView strictly un-navigated until a task or manual IG login loads it
+        isViewerFreshUnnavigated = true
     }
 
     private inline fun runOnMain(crossinline block: () -> Unit) {
@@ -329,9 +330,10 @@ class WebViewManager(
                 userAgentString = resolvedUserAgent()
                 useWideViewPort = true
                 loadWithOverviewMode = true
-                cacheMode = WebSettings.LOAD_DEFAULT
-                loadsImagesAutomatically = true
-                blockNetworkImage = false
+                val blockViewerMediaFromStart = !isMainTab && isLowMemoryAutomationMode && !isManualIgLoginActive
+                cacheMode = if (blockViewerMediaFromStart) WebSettings.LOAD_NO_CACHE else WebSettings.LOAD_DEFAULT
+                loadsImagesAutomatically = !blockViewerMediaFromStart
+                blockNetworkImage = blockViewerMediaFromStart
                 setSupportZoom(true)
                 builtInZoomControls = true
                 displayZoomControls = false
@@ -406,7 +408,10 @@ class WebViewManager(
                 override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
                     super.onPageStarted(view, url, favicon)
                     if (isMainTab) _mainPageUrl.value = url.orEmpty()
-                    else if (!url.isNullOrBlank()) _viewerPageUrl.value = url
+                    else {
+                        isViewerFreshUnnavigated = false
+                        if (!url.isNullOrBlank()) _viewerPageUrl.value = url
+                    }
                     if (isMainTab && !url.isNullOrBlank() && url != "about:blank" && !isMetaOrInstagramUrl(url)) {
                         view?.evaluateJavascript(VISIBILITY_KEEP_ALIVE_JS, null)
                     }
@@ -470,16 +475,40 @@ class WebViewManager(
                     if (resultMsg == null) return false
                     if (!isMainTab) {
                         // Bridge Instagram/Facebook OAuth or 2FA popups directly into viewerWebView
+                        // Always use a brand-new, never-navigated WebView for WebViewTransport
                         val popupWebView = WebView(context).apply {
                             settings.javaScriptEnabled = true
                             settings.domStorageEnabled = true
                             settings.databaseEnabled = true
                             settings.userAgentString = resolvedUserAgent()
+                            if (isLowMemoryAutomationMode && !isManualIgLoginActive) {
+                                settings.loadsImagesAutomatically = false
+                                settings.blockNetworkImage = true
+                                settings.cacheMode = WebSettings.LOAD_NO_CACHE
+                                setLayerType(View.LAYER_TYPE_NONE, null)
+                            }
                             if (WebViewFeature.isFeatureSupported(WebViewFeature.REQUESTED_WITH_HEADER_ALLOW_LIST)) {
                                 WebSettingsCompat.setRequestedWithHeaderOriginAllowList(settings, emptySet())
                             }
                             CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
                             webViewClient = object : WebViewClient() {
+                                override fun shouldInterceptRequest(
+                                    popupView: WebView?,
+                                    request: WebResourceRequest?
+                                ): WebResourceResponse? {
+                                    if (isLowMemoryAutomationMode && !isManualIgLoginActive) {
+                                        val rawUrl = request?.url?.toString()
+                                        if (!rawUrl.isNullOrBlank() && isBlockedHeavyMediaRequest(rawUrl)) {
+                                            return WebResourceResponse(
+                                                "text/plain",
+                                                "utf-8",
+                                                ByteArrayInputStream(ByteArray(0))
+                                            )
+                                        }
+                                    }
+                                    return super.shouldInterceptRequest(popupView, request)
+                                }
+
                                 override fun shouldOverrideUrlLoading(
                                     popupView: WebView?,
                                     request: WebResourceRequest?
@@ -487,7 +516,10 @@ class WebViewManager(
                                     val targetUrl = request?.url?.toString()
                                     if (!targetUrl.isNullOrBlank()) {
                                         handleUrlIntercept(viewerWebView, targetUrl, isMainTab = false).let { intercepted ->
-                                            if (!intercepted) viewerWebView.loadUrl(targetUrl)
+                                            if (!intercepted) {
+                                                isViewerFreshUnnavigated = false
+                                                viewerWebView.loadUrl(targetUrl)
+                                            }
                                         }
                                     }
                                     mainHandler.post { runCatching { popupView?.destroy() } }
@@ -495,37 +527,96 @@ class WebViewManager(
                                 }
                             }
                         }
-                        val transport = resultMsg.obj as? WebView.WebViewTransport
-                        if (transport != null) {
+                        return try {
+                            val transport = resultMsg.obj as? WebView.WebViewTransport
+                                ?: run {
+                                    runCatching { popupWebView.destroy() }
+                                    return false
+                                }
                             transport.webView = popupWebView
                             resultMsg.sendToTarget()
-                            return true
+                            true
+                        } catch (e: IllegalArgumentException) {
+                            Log.e("WebViewManager", "onCreateWindow rejected popupWebView: ${e.message}")
+                            runCatching { popupWebView.destroy() }
+                            false
                         }
-                        popupWebView.destroy()
-                        return false
                     }
-                    // Reuse existing viewerWebView instead of creating/destroying a new Chromium WebView per task
-                    val reusableViewer = viewerWebView
-                    runCatching {
-                        reusableViewer.stopLoading()
-                        reusableViewer.setBackgroundColor(Color.WHITE)
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                            reusableViewer.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
-                        }
-                        reusableViewer.onResume()
-                        reusableViewer.resumeTimers()
-                    }
-                    _isIgViewerOpen.value = true
-                    if (activeLiveWebTab.value == 0) activeLiveWebTab.value = 1
-                    applyViewerImagePolicy()
-                    syncActiveTabPresentation(reusableViewer.parent as? ViewGroup)
 
-                    val transport = resultMsg.obj as? WebView.WebViewTransport
-                    if (transport != null) {
-                        transport.webView = reusableViewer
-                        resultMsg.sendToTarget()
+                    // CRITICAL: ALWAYS instantiate a BRAND-NEW, untouched, never-navigated WebView!
+                    // Passing a previously navigated viewerWebView (even about:blank) crashes Chromium.
+                    val oldViewer = viewerWebView
+                    val parentContainer = oldViewer.parent as? ViewGroup
+                    val preservedLp = oldViewer.layoutParams ?: FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
+                    val freshWebView = createConfiguredWebView(isMainTab = false).apply {
+                        if (isLowMemoryAutomationMode && !isManualIgLoginActive) {
+                            settings.loadsImagesAutomatically = false
+                            settings.blockNetworkImage = true
+                            settings.cacheMode = WebSettings.LOAD_NO_CACHE
+                            setLayerType(View.LAYER_TYPE_NONE, null)
+                        }
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            runCatching { setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false) }
+                        }
+                        runCatching { onResume() }
+                        runCatching { resumeTimers() }
                     }
-                    return true
+
+                    return try {
+                        val transport = resultMsg.obj as? WebView.WebViewTransport
+                            ?: run {
+                                runCatching { freshWebView.destroy() }
+                                return false
+                            }
+                        viewerWebView = freshWebView
+                        isViewerFreshUnnavigated = false // About to be navigated by Chromium transport
+                        _viewerPageUrl.value = ""
+                        _isIgViewerOpen.value = true
+                        if (activeLiveWebTab.value == 0) activeLiveWebTab.value = 1
+
+                        if (parentContainer != null) {
+                            runCatching { parentContainer.removeView(oldViewer) }
+                            runCatching { parentContainer.addView(freshWebView, preservedLp) }
+                            syncActiveTabPresentation(parentContainer)
+                        } else {
+                            applyLayerTypes(freshWebView)
+                        }
+                        _viewerVersion.value += 1
+
+                        // Deliver strictly untouched freshWebView to WebViewTransport (NO loadUrl/reload before this!)
+                        transport.webView = freshWebView
+                        resultMsg.sendToTarget()
+
+                        // Destroy previous viewer cleanly on next tick (never clearing cookies!)
+                        mainHandler.post {
+                            try {
+                                (oldViewer.parent as? ViewGroup)?.removeView(oldViewer)
+                                oldViewer.stopLoading()
+                                oldViewer.clearHistory()
+                                oldViewer.clearCache(false)
+                                oldViewer.destroy()
+                            } catch (_: Exception) {
+                            }
+                        }
+                        true
+                    } catch (e: IllegalArgumentException) {
+                        Log.e("WebViewManager", "onCreateWindow rejected WebView: ${e.message}")
+                        viewerWebView = oldViewer
+                        isViewerFreshUnnavigated = false
+                        runCatching { freshWebView.destroy() }
+                        if (parentContainer != null) {
+                            runCatching {
+                                if (oldViewer.parent !== parentContainer) {
+                                    parentContainer.addView(oldViewer, preservedLp)
+                                }
+                            }
+                            syncActiveTabPresentation(parentContainer)
+                        }
+                        false
+                    }
                 }
             }
         }
@@ -703,6 +794,7 @@ class WebViewManager(
                 setBackgroundColor(Color.WHITE)
             }
             viewerWebView = freshViewer
+            isViewerFreshUnnavigated = true
             _viewerPageUrl.value = "about:blank"
             if (switchToMainTab) {
                 activeLiveWebTab.value = 0
@@ -799,9 +891,14 @@ class WebViewManager(
             ".jpg", ".jpeg", ".png", ".webp", ".heic", ".gif"
         )
         if (blockedExts.any { noQuery.endsWith(it) }) return true
-        if (noQuery.endsWith(".woff2") &&
-            (lower.contains("cdninstagram.com") || lower.contains("fbcdn.net"))
-        ) {
+        val isMetaCdn = lower.contains("cdninstagram.com") ||
+            lower.contains("fbcdn.net") ||
+            lower.contains("scontent.") ||
+            lower.contains("scontent-")
+        if ((noQuery.endsWith(".woff") || noQuery.endsWith(".woff2")) && isMetaCdn) {
+            return true
+        }
+        if (isMetaCdn && (lower.contains("/v/t5") || lower.contains("/t51.") || lower.contains("/t50."))) {
             return true
         }
         return false
@@ -821,6 +918,7 @@ class WebViewManager(
             runCatching {
                 viewerWebView.settings.loadsImagesAutomatically = !block
                 viewerWebView.settings.blockNetworkImage = block
+                viewerWebView.settings.cacheMode = if (block) WebSettings.LOAD_NO_CACHE else WebSettings.LOAD_DEFAULT
             }
         }
     }
@@ -869,18 +967,24 @@ class WebViewManager(
         }
     }
 
-    fun recycleViewerWebView(force: Boolean = false) {
+    fun destroyViewerWebView(switchToMainTab: Boolean = true, force: Boolean = false) {
         runOnMain {
-            val now = SystemClock.elapsedRealtime()
-            if (!force && (now - lastViewerRecycleAtMs < 15_000L)) return@runOnMain
-            if (!force && (isManualIgLoginActive || activeLiveWebTab.value == 1)) return@runOnMain
-            lastViewerRecycleAtMs = now
+            if (!force && isManualIgLoginActive) return@runOnMain
+            if (!force && isViewerFreshUnnavigated && _viewerPageUrl.value.let { it.isBlank() || it == "about:blank" }) {
+                if (switchToMainTab && activeLiveWebTab.value == 1) {
+                    activeLiveWebTab.value = 0
+                }
+                _isIgViewerOpen.value = false
+                applyLayerTypes()
+                return@runOnMain
+            }
             val oldViewer = viewerWebView
             val parentContainer = oldViewer.parent as? ViewGroup
             val preservedLp = oldViewer.layoutParams ?: FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
+            // Replace with a lightweight un-navigated WebView (NEVER call loadUrl("about:blank")!)
             val freshViewer = createConfiguredWebView(isMainTab = false).apply {
                 setBackgroundColor(Color.WHITE)
                 setLayerType(View.LAYER_TYPE_NONE, null)
@@ -889,8 +993,12 @@ class WebViewManager(
                 }
             }
             viewerWebView = freshViewer
+            isViewerFreshUnnavigated = true
             _viewerPageUrl.value = "about:blank"
             _isIgViewerOpen.value = false
+            if (switchToMainTab && activeLiveWebTab.value == 1) {
+                activeLiveWebTab.value = 0
+            }
             applyViewerImagePolicy()
             if (parentContainer != null) {
                 try {
@@ -903,18 +1011,22 @@ class WebViewManager(
                 applyLayerTypes()
             }
             _viewerVersion.value += 1
-            runCatching { freshViewer.loadUrl("about:blank") }
+            // Immediately destroy the navigated Instagram renderer & free JS heap (NEVER clear cookies!)
             mainHandler.post {
                 try {
                     (oldViewer.parent as? ViewGroup)?.removeView(oldViewer)
                     oldViewer.stopLoading()
                     oldViewer.clearHistory()
-                    oldViewer.clearCache(false) // Never clear cookies/sessions
+                    oldViewer.clearCache(false)
                     oldViewer.destroy()
                 } catch (_: Exception) {
                 }
             }
         }
+    }
+
+    fun recycleViewerWebView(force: Boolean = false) {
+        destroyViewerWebView(switchToMainTab = true, force = force)
     }
 
     fun loadInViewerTab(url: String) {
@@ -926,6 +1038,7 @@ class WebViewManager(
             }
             viewerWebView.onResume()
             viewerWebView.resumeTimers()
+            isViewerFreshUnnavigated = false
             viewerWebView.loadUrl(url)
             _viewerPageUrl.value = url
             val open = url.isNotBlank() && url != "about:blank"
@@ -940,47 +1053,30 @@ class WebViewManager(
     fun clearViewerTab() {
         mainHandler.post {
             isManualIgLoginActive = false
-            runCatching { viewerWebView.stopLoading() }
-            viewerWebView.setBackgroundColor(Color.WHITE)
-            runCatching { viewerWebView.loadUrl("about:blank") }
-            runCatching { viewerWebView.clearHistory() }
-            runCatching { viewerWebView.clearFormData() }
             clearViewerCount++
             if (clearViewerCount % 5 == 0) {
-                // Free decoded Instagram images/JS cache without touching cookies or login sessions
-                runCatching { viewerWebView.clearCache(false) }
                 maybeRunThrottledGc()
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                runCatching { viewerWebView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, true) }
-            }
-            applyViewerImagePolicy()
-            _viewerPageUrl.value = "about:blank"
-            _isIgViewerOpen.value = false
-            if (activeLiveWebTab.value == 1) {
-                activeLiveWebTab.value = 0
-            }
-            applyLayerTypes()
+            destroyViewerWebView(switchToMainTab = true, force = true)
         }
     }
 
     fun trimMemory(aggressive: Boolean = false) {
         runOnMain {
-            val viewerIdle = activeLiveWebTab.value == 0 &&
-                !isManualIgLoginActive &&
-                (_viewerPageUrl.value.isBlank() || _viewerPageUrl.value == "about:blank")
-            if (viewerIdle || aggressive) {
+            val viewerIdle = activeLiveWebTab.value == 0 && !isManualIgLoginActive
+            if (viewerIdle) {
+                destroyViewerWebView(switchToMainTab = true, force = false)
+            } else if (aggressive && !isManualIgLoginActive) {
                 runCatching { viewerWebView.clearCache(false) }
                 runCatching { viewerWebView.clearHistory() }
-                if (viewerIdle) {
-                    runCatching { viewerWebView.clearFormData() }
-                    recycleViewerWebView(force = false)
-                }
             }
+            runCatching { mainWebView.clearCache(false) }
+            runCatching { mainWebView.clearHistory() }
+            if (isMainInBackground) {
+                runCatching { mainWebView.setLayerType(View.LAYER_TYPE_NONE, null) }
+            }
+            applyLayerTypes()
             if (aggressive) {
-                runCatching { mainWebView.clearCache(false) }
-                runCatching { mainWebView.clearHistory() }
-                applyLayerTypes()
                 maybeRunThrottledGc()
             }
         }

@@ -1130,9 +1130,9 @@ class PrSocialEngine(
         recordFollowDone(rewardUsd, latestBalance)
         logMsg("Task verified ($handle) +$${String.format(Locale.US, "%.4f", rewardUsd)} [$completedBurstCount/5 | $sessionFollowsForCoffeeBreak/20]")
         lastActivityMs = System.currentTimeMillis()
-        if (tasksSinceViewerRecycle >= 10 && reviewInfo?.modalState != "another_in_progress") {
-            tasksSinceViewerRecycle = 0
-            webViewManager.recycleViewerWebView()
+        tasksSinceViewerRecycle = 0
+        if (reviewInfo?.modalState != "another_in_progress") {
+            webViewManager.destroyViewerWebView()
         }
 
         if (reviewInfo?.isFollowsChecking == true || reviewInfo?.modalState == "follows_checking") {
