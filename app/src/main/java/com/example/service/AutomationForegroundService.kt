@@ -71,6 +71,7 @@ import kotlinx.coroutines.tasks.await
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.TimeZone
+import java.util.concurrent.atomic.AtomicBoolean
 
 class AutomationForegroundService : Service() {
 
@@ -137,6 +138,7 @@ class AutomationForegroundService : Service() {
     private var lastWatchdogAlarmRefreshMs: Long = 0L
     @Volatile
     private var lastTrimLogMs: Long = 0L
+    private val autoResumeGuard = AtomicBoolean(false)
     private val authStateListener = FirebaseAuth.AuthStateListener { firebaseAuth ->
         val uid = firebaseAuth.currentUser?.uid
         if (uid != monitoredUid) {
@@ -228,6 +230,11 @@ class AutomationForegroundService : Service() {
             proxyManager.refreshNordCountries()
             proxyManager.applyProxy()
         }
+
+        // Handle OS restart where service is recreated (SERVICE_CREATE) without ACTION_START
+        mainHandler.post {
+            maybeAutoResumeIfPersisted("onCreate")
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder = binder
@@ -258,28 +265,12 @@ class AutomationForegroundService : Service() {
                 launchRunPipeline(isNonStop = hours <= 0, endAtMs = endAtMs)
             }
             else -> {
-                val shouldBeRunning = runPrefs.getBoolean(
-                    KEY_SHOULD_BE_RUNNING,
-                    runPrefs.getBoolean("is_active", false)
+                val handled = maybeAutoResumeIfPersisted(
+                    "onStartCommand(${if (intent == null) "null" else intent.action ?: "none"})"
                 )
-                val isNonStop = runPrefs.getBoolean(KEY_IS_NON_STOP, false)
-                val savedEndAtMs = runPrefs.getLong(
-                    KEY_HOUR_END_TIME_MS,
-                    runPrefs.getLong("end_at_ms", 0L)
-                )
-                val timerNotExpired = isNonStop || savedEndAtMs == 0L || savedEndAtMs > System.currentTimeMillis()
-                if (shouldBeRunning && timerNotExpired) {
-                    StopDiagnostics.recordEvent(this, "RESUME_AFTER_KILL", "isNonStop=$isNonStop")
-                    StatsRepository.getInstance(this)
-                        .appendLog("Service restarted by system — resuming 24/7 Instagram automation")
-                    launchRunPipeline(isNonStop = isNonStop, endAtMs = savedEndAtMs)
-                } else if (shouldBeRunning) {
-                    stopAutomationAndService(
-                        reason = "Selected run timer expired while service restarted",
-                        stopReason = StopReason.HOUR_TIMER_EXPIRED
-                    )
+                if (handled == AutoResumeResult.EXPIRED) {
                     return START_NOT_STICKY
-                } else {
+                } else if (handled == AutoResumeResult.NOT_PERSISTED) {
                     promoteToForeground("PR Social Pro 24/7 Host Ready")
                 }
             }
@@ -287,10 +278,51 @@ class AutomationForegroundService : Service() {
         return START_STICKY
     }
 
+    private enum class AutoResumeResult {
+        RESUMED,
+        ALREADY_RUNNING,
+        EXPIRED,
+        NOT_PERSISTED
+    }
+
+    private fun maybeAutoResumeIfPersisted(trigger: String): AutoResumeResult {
+        val shouldBeRunning = runPrefs.getBoolean(
+            KEY_SHOULD_BE_RUNNING,
+            runPrefs.getBoolean("is_active", false)
+        )
+        if (!shouldBeRunning) return AutoResumeResult.NOT_PERSISTED
+        val isNonStop = runPrefs.getBoolean(KEY_IS_NON_STOP, false)
+        val savedEndAtMs = runPrefs.getLong(
+            KEY_HOUR_END_TIME_MS,
+            runPrefs.getLong("end_at_ms", 0L)
+        )
+        val timerNotExpired = isNonStop || savedEndAtMs == 0L || savedEndAtMs > System.currentTimeMillis()
+        if (!timerNotExpired) {
+            stopAutomationAndService(
+                reason = "Selected run timer expired while service restarted",
+                stopReason = StopReason.HOUR_TIMER_EXPIRED
+            )
+            return AutoResumeResult.EXPIRED
+        }
+        if (engine.isRunning() || !autoResumeGuard.compareAndSet(false, true)) {
+            return AutoResumeResult.ALREADY_RUNNING
+        }
+        promoteToForeground("PR Social Pro 24/7 Active")
+        acquireWakeLocks()
+        StopDiagnostics.recordEvent(this, "AUTO_RESUME_AFTER_OS_KILL", "$trigger isNonStop=$isNonStop")
+        StatsRepository.getInstance(this)
+            .appendLog("Service restarted by system ($trigger) — resuming 24/7 Instagram automation")
+        launchRunPipeline(isNonStop = isNonStop, endAtMs = savedEndAtMs)
+        return AutoResumeResult.RESUMED
+    }
+
     private fun launchRunPipeline(isNonStop: Boolean, endAtMs: Long) {
+        autoResumeGuard.set(true)
         startForegroundNotification("Starting PR Social Pro...")
         acquireWakeLocks()
         startSilentMediaKeepAlive()
+        webViewManager.setLowMemoryAutomationMode(true)
+        webViewManager.setMainBackgroundMode(!isAppInForeground || !isScreenInteractive())
         scheduleResurrectionAlarm(delayMs = 90_000L, logEvent = false)
         val activeUid = safeFirebaseAuth()?.currentUser?.uid
         if (activeUid != monitoredUid || subscriptionMonitorJob == null) {
@@ -311,12 +343,17 @@ class AutomationForegroundService : Service() {
                 delay(10_000L)
             }
             if (!proxyReady || !isPersistedRunning(this@AutomationForegroundService)) {
+                autoResumeGuard.set(false)
                 return@launch
             }
             startHourCountdownUntil(isNonStop = isNonStop, endAtMs = endAtMs)
             launch(Dispatchers.Main) {
-                if (!isPersistedRunning(this@AutomationForegroundService)) return@launch
+                if (!isPersistedRunning(this@AutomationForegroundService)) {
+                    autoResumeGuard.set(false)
+                    return@launch
+                }
                 engine.start()
+                autoResumeGuard.set(false)
                 if (!isAppInForeground || !isScreenInteractive()) {
                     attachFullViewport1PxOverlayHost()
                 }
@@ -333,6 +370,9 @@ class AutomationForegroundService : Service() {
         }
         isAppInForeground = inForeground
         val screenOn = isScreenInteractive()
+        if (::webViewManager.isInitialized) {
+            webViewManager.setMainBackgroundMode(!inForeground || !screenOn)
+        }
         if (inForeground && screenOn) {
             removeOverlayHost()
         } else if (isAnyEngineRunning() || isServiceRunning || isPersistedRunning(this)) {
@@ -365,10 +405,15 @@ class AutomationForegroundService : Service() {
             "[${resolvedReason.name}] $cleanReason",
             isExpected = isExpectedStop
         )
+        autoResumeGuard.set(false)
         clearActiveRunState()
         cancelResurrectionAlarm()
         countdownJob?.cancel()
         stopSilentMediaKeepAlive()
+        if (::webViewManager.isInitialized) {
+            webViewManager.setLowMemoryAutomationMode(false)
+            webViewManager.setMainBackgroundMode(false)
+        }
         engine.stopEngine(cleanReason)
         removeOverlayHost()
         releaseWakeLocks()
@@ -468,6 +513,9 @@ class AutomationForegroundService : Service() {
             override fun onReceive(context: Context?, intent: Intent?) {
                 when (intent?.action) {
                     Intent.ACTION_SCREEN_OFF -> {
+                        if (::webViewManager.isInitialized) {
+                            webViewManager.setMainBackgroundMode(true)
+                        }
                         if (isAnyEngineRunning() || isServiceRunning || isPersistedRunning(this@AutomationForegroundService)) {
                             acquireWakeLocks()
                             mainHandler.post {
@@ -477,7 +525,11 @@ class AutomationForegroundService : Service() {
                         }
                     }
                     Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> {
-                        if (isAppInForeground && isScreenInteractive()) {
+                        val screenOn = isScreenInteractive()
+                        if (::webViewManager.isInitialized) {
+                            webViewManager.setMainBackgroundMode(!isAppInForeground || !screenOn)
+                        }
+                        if (isAppInForeground && screenOn) {
                             mainHandler.post { removeOverlayHost() }
                         } else if (isAnyEngineRunning() || isServiceRunning || isPersistedRunning(this@AutomationForegroundService)) {
                             acquireWakeLocks()
@@ -1282,15 +1334,17 @@ class AutomationForegroundService : Service() {
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         if (!::webViewManager.isInitialized) return
-        val aggressive = level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
+        val aggressive = level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
+            level == ComponentCallbacks2.TRIM_MEMORY_COMPLETE ||
             level >= ComponentCallbacks2.TRIM_MEMORY_COMPLETE
         val shouldTrim = aggressive ||
-            level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
-            level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND
+            level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
+            level == ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
+            level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW
         if (shouldTrim) {
             webViewManager.trimMemory(aggressive = aggressive)
             val now = SystemClock.elapsedRealtime()
-            if (aggressive && now - lastTrimLogMs >= 30_000L) {
+            if (aggressive && now - lastTrimLogMs >= 60_000L) {
                 lastTrimLogMs = now
                 StopDiagnostics.recordEvent(this, "TRIM_MEMORY", "level=$level aggressive=$aggressive")
             }
@@ -1303,7 +1357,7 @@ class AutomationForegroundService : Service() {
         if (::webViewManager.isInitialized) {
             webViewManager.trimMemory(aggressive = true)
             val now = SystemClock.elapsedRealtime()
-            if (now - lastTrimLogMs >= 30_000L) {
+            if (now - lastTrimLogMs >= 60_000L) {
                 lastTrimLogMs = now
                 StopDiagnostics.recordEvent(this, "LOW_MEMORY", "trimmed caches")
             }

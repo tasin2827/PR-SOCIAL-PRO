@@ -17,10 +17,12 @@ import android.webkit.CookieManager
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
+import java.io.ByteArrayInputStream
 import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewFeature
 import com.example.config.AppConfig
@@ -199,6 +201,16 @@ class WebViewManager(
     private var lastTapX: Float = -1f
     @Volatile
     private var lastTapY: Float = -1f
+    @Volatile
+    private var isLowMemoryAutomationMode: Boolean = false
+    @Volatile
+    private var isMainInBackground: Boolean = false
+    @Volatile
+    private var isManualIgLoginActive: Boolean = false
+    @Volatile
+    private var lastGcAtMs: Long = 0L
+    @Volatile
+    private var lastViewerRecycleAtMs: Long = 0L
 
     var mainWebView: WebView = createConfiguredWebView(isMainTab = true)
         private set
@@ -318,6 +330,7 @@ class WebViewManager(
                 useWideViewPort = true
                 loadWithOverviewMode = true
                 cacheMode = WebSettings.LOAD_DEFAULT
+                loadsImagesAutomatically = true
                 blockNetworkImage = false
                 setSupportZoom(true)
                 builtInZoomControls = true
@@ -342,6 +355,8 @@ class WebViewManager(
                 }
             }
 
+            setLayerType(View.LAYER_TYPE_NONE, null)
+
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 if (isMainTab) {
                     setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
@@ -357,6 +372,23 @@ class WebViewManager(
             }
 
             webViewClient = object : WebViewClient() {
+                override fun shouldInterceptRequest(
+                    view: WebView?,
+                    request: WebResourceRequest?
+                ): WebResourceResponse? {
+                    if (!isMainTab && isLowMemoryAutomationMode && !isManualIgLoginActive) {
+                        val rawUrl = request?.url?.toString()
+                        if (!rawUrl.isNullOrBlank() && isBlockedHeavyMediaRequest(rawUrl)) {
+                            return WebResourceResponse(
+                                "text/plain",
+                                "utf-8",
+                                ByteArrayInputStream(ByteArray(0))
+                            )
+                        }
+                    }
+                    return super.shouldInterceptRequest(view, request)
+                }
+
                 override fun shouldOverrideUrlLoading(
                     view: WebView?,
                     request: WebResourceRequest?
@@ -485,6 +517,7 @@ class WebViewManager(
                     }
                     _isIgViewerOpen.value = true
                     if (activeLiveWebTab.value == 0) activeLiveWebTab.value = 1
+                    applyViewerImagePolicy()
                     syncActiveTabPresentation(reusableViewer.parent as? ViewGroup)
 
                     val transport = resultMsg.obj as? WebView.WebViewTransport
@@ -751,9 +784,143 @@ class WebViewManager(
         }
     }
 
+    private fun isBlockedHeavyMediaRequest(rawUrl: String): Boolean {
+        val lower = rawUrl.lowercase()
+        val noQuery = lower.substringBefore('#').substringBefore('?')
+        if (noQuery.endsWith(".js") || noQuery.endsWith(".css") ||
+            noQuery.endsWith(".html") || noQuery.endsWith(".json") ||
+            lower.contains("/api/") || lower.contains("/graphql")
+        ) {
+            return false
+        }
+        if (lower.contains("videoplayback")) return true
+        val blockedExts = listOf(
+            ".mp4", ".m4v", ".webm", ".m3u8", ".mpd",
+            ".jpg", ".jpeg", ".png", ".webp", ".heic", ".gif"
+        )
+        if (blockedExts.any { noQuery.endsWith(it) }) return true
+        if (noQuery.endsWith(".woff2") &&
+            (lower.contains("cdninstagram.com") || lower.contains("fbcdn.net"))
+        ) {
+            return true
+        }
+        return false
+    }
+
+    private fun maybeRunThrottledGc() {
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastGcAtMs >= 60_000L) {
+            lastGcAtMs = now
+            runCatching { System.gc() }
+        }
+    }
+
+    private fun applyViewerImagePolicy() {
+        runOnMain {
+            val block = isLowMemoryAutomationMode && !isManualIgLoginActive
+            runCatching {
+                viewerWebView.settings.loadsImagesAutomatically = !block
+                viewerWebView.settings.blockNetworkImage = block
+            }
+        }
+    }
+
+    private fun applyMainImagePolicy() {
+        runOnMain {
+            val block = isLowMemoryAutomationMode && isMainInBackground
+            runCatching {
+                mainWebView.settings.loadsImagesAutomatically = !block
+                mainWebView.settings.blockNetworkImage = block
+            }
+        }
+    }
+
+    private fun applyLayerTypes(activeView: WebView? = null) {
+        val resolvedActive = activeView ?: when (activeLiveWebTab.value) {
+            1 -> viewerWebView
+            else -> mainWebView
+        }
+        allWebViews().forEach { wv ->
+            val targetLayer = if (!isMainInBackground && wv === resolvedActive) {
+                View.LAYER_TYPE_HARDWARE
+            } else {
+                View.LAYER_TYPE_NONE
+            }
+            if (wv.layerType != targetLayer) {
+                runCatching { wv.setLayerType(targetLayer, null) }
+            }
+        }
+    }
+
+    fun setLowMemoryAutomationMode(enabled: Boolean) {
+        isLowMemoryAutomationMode = enabled
+        runOnMain {
+            applyViewerImagePolicy()
+            applyMainImagePolicy()
+            applyLayerTypes()
+        }
+    }
+
+    fun setMainBackgroundMode(inBackground: Boolean) {
+        isMainInBackground = inBackground
+        runOnMain {
+            applyMainImagePolicy()
+            applyLayerTypes()
+        }
+    }
+
+    fun recycleViewerWebView(force: Boolean = false) {
+        runOnMain {
+            val now = SystemClock.elapsedRealtime()
+            if (!force && (now - lastViewerRecycleAtMs < 15_000L)) return@runOnMain
+            if (!force && (isManualIgLoginActive || activeLiveWebTab.value == 1)) return@runOnMain
+            lastViewerRecycleAtMs = now
+            val oldViewer = viewerWebView
+            val parentContainer = oldViewer.parent as? ViewGroup
+            val preservedLp = oldViewer.layoutParams ?: FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            val freshViewer = createConfiguredWebView(isMainTab = false).apply {
+                setBackgroundColor(Color.WHITE)
+                setLayerType(View.LAYER_TYPE_NONE, null)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    runCatching { setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, true) }
+                }
+            }
+            viewerWebView = freshViewer
+            _viewerPageUrl.value = "about:blank"
+            _isIgViewerOpen.value = false
+            applyViewerImagePolicy()
+            if (parentContainer != null) {
+                try {
+                    parentContainer.removeView(oldViewer)
+                    parentContainer.addView(freshViewer, preservedLp)
+                    syncActiveTabPresentation(parentContainer)
+                } catch (_: Exception) {
+                }
+            } else {
+                applyLayerTypes()
+            }
+            _viewerVersion.value += 1
+            runCatching { freshViewer.loadUrl("about:blank") }
+            mainHandler.post {
+                try {
+                    (oldViewer.parent as? ViewGroup)?.removeView(oldViewer)
+                    oldViewer.stopLoading()
+                    oldViewer.clearHistory()
+                    oldViewer.clearCache(false) // Never clear cookies/sessions
+                    oldViewer.destroy()
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
     fun loadInViewerTab(url: String) {
         mainHandler.post {
             viewerWebView.setBackgroundColor(Color.WHITE)
+            applyViewerImagePolicy()
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 runCatching { viewerWebView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false) }
             }
@@ -766,11 +933,13 @@ class WebViewManager(
             if (open && activeLiveWebTab.value == 0) {
                 activeLiveWebTab.value = 1
             }
+            applyLayerTypes()
         }
     }
 
     fun clearViewerTab() {
         mainHandler.post {
+            isManualIgLoginActive = false
             runCatching { viewerWebView.stopLoading() }
             viewerWebView.setBackgroundColor(Color.WHITE)
             runCatching { viewerWebView.loadUrl("about:blank") }
@@ -780,36 +949,39 @@ class WebViewManager(
             if (clearViewerCount % 5 == 0) {
                 // Free decoded Instagram images/JS cache without touching cookies or login sessions
                 runCatching { viewerWebView.clearCache(false) }
-                runCatching { System.gc() }
+                maybeRunThrottledGc()
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 runCatching { viewerWebView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, true) }
             }
+            applyViewerImagePolicy()
             _viewerPageUrl.value = "about:blank"
             _isIgViewerOpen.value = false
             if (activeLiveWebTab.value == 1) {
                 activeLiveWebTab.value = 0
             }
+            applyLayerTypes()
         }
     }
 
     fun trimMemory(aggressive: Boolean = false) {
         runOnMain {
             val viewerIdle = activeLiveWebTab.value == 0 &&
+                !isManualIgLoginActive &&
                 (_viewerPageUrl.value.isBlank() || _viewerPageUrl.value == "about:blank")
             if (viewerIdle || aggressive) {
                 runCatching { viewerWebView.clearCache(false) }
+                runCatching { viewerWebView.clearHistory() }
                 if (viewerIdle) {
-                    runCatching { viewerWebView.clearHistory() }
                     runCatching { viewerWebView.clearFormData() }
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                        runCatching { viewerWebView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, true) }
-                    }
+                    recycleViewerWebView(force = false)
                 }
             }
             if (aggressive) {
                 runCatching { mainWebView.clearCache(false) }
-                runCatching { System.gc() }
+                runCatching { mainWebView.clearHistory() }
+                applyLayerTypes()
+                maybeRunThrottledGc()
             }
         }
     }
@@ -833,9 +1005,12 @@ class WebViewManager(
 
     fun openLoginTab(@Suppress("UNUSED_PARAMETER") platform: String = "IG") {
         runOnMain {
+            isManualIgLoginActive = true
+            applyViewerImagePolicy()
             resetUnauthenticatedInstagramCookiesIfNeeded()
             loadInViewerTab(AppConfig.INSTAGRAM_LOGIN_URL)
             activeLiveWebTab.value = 1
+            applyLayerTypes()
         }
     }
 
@@ -1299,6 +1474,7 @@ class WebViewManager(
                     wv.isFocusableInTouchMode = true
                 }
             }
+            applyLayerTypes(activeView)
             if (container != null && activeView.parent === container &&
                 container.getChildAt(container.childCount - 1) !== activeView
             ) {

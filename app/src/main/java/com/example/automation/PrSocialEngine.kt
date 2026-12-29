@@ -137,6 +137,7 @@ class PrSocialEngine(
     private var categoryMissStreak: Int = 0
     private var consecutiveStartNoProgressCount: Int = 0
     private var consecutiveBlankOrNullMainCount: Int = 0
+    private var tasksSinceViewerRecycle: Int = 0
 
     init {
         val (lastReason, lastTime) = cloneHooks?.readLastStopDiag() ?: (
@@ -173,6 +174,7 @@ class PrSocialEngine(
         categoryMissStreak = 0
         consecutiveStartNoProgressCount = 0
         consecutiveBlankOrNullMainCount = 0
+        tasksSinceViewerRecycle = 0
         refreshPrunedCountSafe()
         lastActivityMs = System.currentTimeMillis()
         isEngineActiveFlag = true
@@ -292,6 +294,7 @@ class PrSocialEngine(
         categoryMissStreak = 0
         consecutiveStartNoProgressCount = 0
         consecutiveBlankOrNullMainCount = 0
+        tasksSinceViewerRecycle = 0
         alarmManager.stopAlarm()
         webViewManager.activeLiveWebTab.value = 0
 
@@ -1121,11 +1124,16 @@ class PrSocialEngine(
         justCompletedTask = true
         completedBurstCount++
         sessionFollowsForCoffeeBreak++
+        tasksSinceViewerRecycle++
         val rewardUsd = parseUsdReward(info.modalReward)
         val latestBalance = reviewInfo?.balance?.takeIf { it.isNotBlank() }
         recordFollowDone(rewardUsd, latestBalance)
         logMsg("Task verified ($handle) +$${String.format(Locale.US, "%.4f", rewardUsd)} [$completedBurstCount/5 | $sessionFollowsForCoffeeBreak/20]")
         lastActivityMs = System.currentTimeMillis()
+        if (tasksSinceViewerRecycle >= 10 && reviewInfo?.modalState != "another_in_progress") {
+            tasksSinceViewerRecycle = 0
+            webViewManager.recycleViewerWebView()
+        }
 
         if (reviewInfo?.isFollowsChecking == true || reviewInfo?.modalState == "follows_checking") {
             performFollowsBeingCheckedCooldown(hasOpenModal = reviewInfo?.modalState == "follows_checking")

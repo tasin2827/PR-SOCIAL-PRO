@@ -626,10 +626,7 @@ abstract class BaseCloneWorkerService : Service() {
         previewCaptureJob = serviceScope.launch {
             delay(1_200L)
             while (isActive) {
-                val shouldCapture = isAppInForeground ||
-                    engine.isRunning() ||
-                    isCloneServiceRunning ||
-                    CloneProfileRepository.isPersistedRunning(this@BaseCloneWorkerService, slotId)
+                val shouldCapture = isAppInForeground && isScreenInteractive()
                 if (shouldCapture) {
                     capturePreviewNow()
                 }
@@ -640,7 +637,9 @@ abstract class BaseCloneWorkerService : Service() {
 
     fun capturePreviewNow() {
         if (!::webViewManager.isInitialized) return
+        if (!isAppInForeground || !isScreenInteractive()) return
         val captureTask = Runnable {
+            if (!isAppInForeground || !isScreenInteractive()) return@Runnable
             val activeTab = webViewManager.activeLiveWebTab.value
             val viewer = webViewManager.viewerWebView
             val viewerUrl = viewer.url.orEmpty()
