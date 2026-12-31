@@ -52,6 +52,34 @@ enum class AutomationSpeed(
     }
 }
 
+enum class SiteExecutionMode(
+    val id: String,
+    val label: String,
+    val shortLabel: String
+) {
+    PR_SOCIAL_ONLY("PR_SOCIAL_ONLY", "PR Social Only", "PR Only"),
+    FAMSUP_ONLY("FAMSUP_ONLY", "FamsUpTasks Only", "FamsUp Only"),
+    BOTH_PARALLEL("BOTH_PARALLEL", "Both (Parallel)", "Both");
+
+    fun includesPrSocial(): Boolean = this == PR_SOCIAL_ONLY || this == BOTH_PARALLEL
+    fun includesFamsUp(): Boolean = this == FAMSUP_ONLY || this == BOTH_PARALLEL
+
+    companion object {
+        fun fromId(raw: String?): SiteExecutionMode =
+            entries.firstOrNull { it.id == raw } ?: PR_SOCIAL_ONLY
+    }
+}
+
+data class FamsUpTaskSettings(
+    val siteMode: SiteExecutionMode = SiteExecutionMode.PR_SOCIAL_ONLY,
+    val igFollowEnabled: Boolean = true,
+    val ytSubLikeEnabled: Boolean = true,
+    val xFollowEnabled: Boolean = true
+) {
+    fun hasAnyFamsUpTaskEnabled(): Boolean =
+        igFollowEnabled || ytSubLikeEnabled || xFollowEnabled
+}
+
 data class HumanTouchUiSettings(
     val humanTouchEnabled: Boolean = true,
     val hourlyFollowLimit: Int = 30, // -1 = Unlimited
@@ -65,11 +93,17 @@ class AutomationPreferences private constructor(context: Context) {
     private val prefs = context.applicationContext
         .getSharedPreferences("pr_social_human_touch_prefs", Context.MODE_PRIVATE)
 
+    private val sitePrefs = context.applicationContext
+        .getSharedPreferences("pr_fams_site_mode_prefs", Context.MODE_PRIVATE)
+
     private val lock = Any()
     private val followTimestamps = mutableListOf<Long>()
 
     private val _settings = MutableStateFlow(loadInitial())
     val settings: StateFlow<HumanTouchUiSettings> = _settings.asStateFlow()
+
+    private val _famsUpSettings = MutableStateFlow(loadFamsUpSettings())
+    val famsUpSettings: StateFlow<FamsUpTaskSettings> = _famsUpSettings.asStateFlow()
 
     companion object {
         val HOURLY_LIMIT_OPTIONS = listOf(15, 30, 45, 60, -1)
@@ -78,6 +112,10 @@ class AutomationPreferences private constructor(context: Context) {
         private const val KEY_SMART_IG_COOLDOWN = "smart_ig_cooldown_enabled"
         private const val KEY_SPEED = "automation_speed"
         private const val KEY_FOLLOW_TIMESTAMPS = "follow_timestamps_ms"
+        private const val KEY_SITE_EXECUTION_MODE = "site_execution_mode"
+        private const val KEY_FAMSUP_IG_ENABLED = "famsup_ig_enabled"
+        private const val KEY_FAMSUP_YT_ENABLED = "famsup_yt_enabled"
+        private const val KEY_FAMSUP_X_ENABLED = "famsup_x_enabled"
         private const val ONE_HOUR_MS = 3_600_000L
 
         @Volatile
@@ -129,6 +167,37 @@ class AutomationPreferences private constructor(context: Context) {
     fun setSpeed(speed: AutomationSpeed) {
         prefs.edit().putString(KEY_SPEED, speed.id).apply()
         refreshState()
+    }
+
+    private fun loadFamsUpSettings(): FamsUpTaskSettings {
+        return FamsUpTaskSettings(
+            siteMode = SiteExecutionMode.fromId(
+                sitePrefs.getString(KEY_SITE_EXECUTION_MODE, SiteExecutionMode.PR_SOCIAL_ONLY.id)
+            ),
+            igFollowEnabled = sitePrefs.getBoolean(KEY_FAMSUP_IG_ENABLED, true),
+            ytSubLikeEnabled = sitePrefs.getBoolean(KEY_FAMSUP_YT_ENABLED, true),
+            xFollowEnabled = sitePrefs.getBoolean(KEY_FAMSUP_X_ENABLED, true)
+        )
+    }
+
+    fun setSiteExecutionMode(mode: SiteExecutionMode) {
+        sitePrefs.edit().putString(KEY_SITE_EXECUTION_MODE, mode.id).apply()
+        _famsUpSettings.value = loadFamsUpSettings()
+    }
+
+    fun setFamsUpIgFollowEnabled(enabled: Boolean) {
+        sitePrefs.edit().putBoolean(KEY_FAMSUP_IG_ENABLED, enabled).apply()
+        _famsUpSettings.value = loadFamsUpSettings()
+    }
+
+    fun setFamsUpYtSubLikeEnabled(enabled: Boolean) {
+        sitePrefs.edit().putBoolean(KEY_FAMSUP_YT_ENABLED, enabled).apply()
+        _famsUpSettings.value = loadFamsUpSettings()
+    }
+
+    fun setFamsUpXFollowEnabled(enabled: Boolean) {
+        sitePrefs.edit().putBoolean(KEY_FAMSUP_X_ENABLED, enabled).apply()
+        _famsUpSettings.value = loadFamsUpSettings()
     }
 
     fun recordFollowCompleted(timestampMs: Long = System.currentTimeMillis()) {

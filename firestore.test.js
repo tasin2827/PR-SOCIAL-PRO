@@ -211,3 +211,58 @@ test("Payment request creation, unique TrxID lock, and scoped query succeed", as
   await assertFails(aliceDb.collection("payment_requests").get());
   await assertFails(bobDb.collection("payment_requests").doc("req_1").get());
 });
+
+test("FamsUpTasks trial_devices_famsup claim succeeds once and expiresAtFamsUp spoofing is rejected", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const now = new Date(Date.now() - 2000);
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).set({
+      uid: ALICE_UID,
+      email: "alice@example.com",
+      boundDeviceId: DEVICE_ALICE,
+      activeSessionToken: "token_1",
+      hasUsedTrial: false,
+      planStatus: "free",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Direct spoofing of expiresAtFamsUp without trial doc or code must fail
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).update({
+      planStatusFamsUp: "active",
+      planTypeFamsUp: "active",
+      expiresAtFamsUp: new Date(Date.now() + 30 * 86400 * 1000),
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Atomic 4h FamsUp trial claim succeeds once per hardware device
+  const batch = aliceDb.batch();
+  batch.set(aliceDb.collection("trial_devices_famsup").doc(DEVICE_ALICE), {
+    deviceId: DEVICE_ALICE,
+    uid: ALICE_UID,
+    claimedAt: new Date(Date.now() - 1000),
+  });
+  batch.update(aliceDb.collection("users").doc(ALICE_UID), {
+    hasUsedTrialFamsUp: true,
+    planStatusFamsUp: "trial",
+    planTypeFamsUp: "trial",
+    activePackageNameFamsUp: "FamsUp 4-Hour Free Trial",
+    planExpiresAtFamsUp: new Date(Date.now() + 4 * 3600 * 1000),
+    expiresAtFamsUp: new Date(Date.now() + 4 * 3600 * 1000),
+    updatedAt: new Date(Date.now() - 1000),
+  });
+  await assertSucceeds(batch.commit());
+
+  // Second FamsUp trial claim on same device must fail
+  await assertFails(
+    aliceDb.collection("trial_devices_famsup").doc(DEVICE_ALICE).set({
+      deviceId: DEVICE_ALICE,
+      uid: ALICE_UID,
+      claimedAt: new Date(Date.now() - 500),
+    })
+  );
+});
+

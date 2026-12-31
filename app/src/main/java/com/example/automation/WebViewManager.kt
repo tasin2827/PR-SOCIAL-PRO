@@ -15,6 +15,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.RenderProcessGoneDetail
+import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -23,6 +24,7 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import java.io.ByteArrayInputStream
+import java.util.UUID
 import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewFeature
 import com.example.config.AppConfig
@@ -35,6 +37,13 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONTokener
 import kotlin.coroutines.resume
+
+data class BrowserTabItem(
+    val id: String,
+    val title: String,
+    val url: String,
+    val webView: WebView
+)
 
 class WebViewManager(
     private val context: Context,
@@ -154,6 +163,16 @@ class WebViewManager(
                 u.contains("/consent")
         }
 
+        private fun isProtectedLoginOrOAuthUrl(url: String?): Boolean {
+            if (isMetaOrInstagramUrl(url)) return true
+            val u = url?.lowercase() ?: return false
+            return u.contains("x.com/i/flow/login") ||
+                u.contains("twitter.com/i/flow/login") ||
+                u.contains("accounts.google.com") ||
+                u.contains("accounts.youtube.com") ||
+                (u.contains("famsuptasks.com") && (u.contains("/login") || u.contains("/signin") || u.contains("/register")))
+        }
+
         private fun resolveMatchedChromeUserAgent(context: Context): String {
             return try {
                 val rawUa = WebSettings.getDefaultUserAgent(context)
@@ -179,12 +198,21 @@ class WebViewManager(
                 MOBILE_UA
             }
         }
+
+        const val TAB_PR_MAIN = 0
+        const val TAB_IG_VIEWER = 1
+        const val TAB_FAMSUP_MAIN = 2
+        const val TAB_FAMSUP_VIEWER = 3
+        const val TAB_USER_BROWSER = 4
     }
 
-    val activeLiveWebTab = MutableStateFlow(0) // 0 = PR Social Main, 1 = IG Viewer
+    val activeLiveWebTab = MutableStateFlow(TAB_PR_MAIN) // 0=PR Social Main, 1=IG Viewer, 2=FamsUp Main, 3=FamsUp Viewer, 4=User Tab
 
     private val _isIgViewerOpen = MutableStateFlow(false)
     val isIgViewerOpen: StateFlow<Boolean> = _isIgViewerOpen.asStateFlow()
+
+    private val _isFamsUpViewerOpen = MutableStateFlow(false)
+    val isFamsUpViewerOpen: StateFlow<Boolean> = _isFamsUpViewerOpen.asStateFlow()
 
     private val _viewerVersion = MutableStateFlow(0)
     val viewerVersion: StateFlow<Int> = _viewerVersion.asStateFlow()
@@ -194,6 +222,24 @@ class WebViewManager(
 
     private val _viewerPageUrl = MutableStateFlow("about:blank")
     val viewerPageUrl: StateFlow<String> = _viewerPageUrl.asStateFlow()
+
+    private val _famsupMainPageUrl = MutableStateFlow(AppConfig.FAMSUP_URL)
+    val famsupMainPageUrl: StateFlow<String> = _famsupMainPageUrl.asStateFlow()
+
+    private val _famsupViewerPageUrl = MutableStateFlow("about:blank")
+    val famsupViewerPageUrl: StateFlow<String> = _famsupViewerPageUrl.asStateFlow()
+
+    private val _userTabs = MutableStateFlow<List<BrowserTabItem>>(emptyList())
+    val userTabs: StateFlow<List<BrowserTabItem>> = _userTabs.asStateFlow()
+
+    private val _activeUserTabId = MutableStateFlow<String?>(null)
+    val activeUserTabId: StateFlow<String?> = _activeUserTabId.asStateFlow()
+
+    private val _activeAddressBarUrl = MutableStateFlow(AppConfig.TARGET_URL)
+    val activeAddressBarUrl: StateFlow<String> = _activeAddressBarUrl.asStateFlow()
+
+    var manualFileChooserHandler: (((Array<Uri>?) -> Unit, WebChromeClient.FileChooserParams?) -> Boolean)? = null
+    private var activeFileUploadCallback: ValueCallback<Array<Uri>>? = null
 
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -211,11 +257,41 @@ class WebViewManager(
     private var lastGcAtMs: Long = 0L
     @Volatile
     private var isViewerFreshUnnavigated: Boolean = true
+    @Volatile
+    private var isFamsUpMainLoaded: Boolean = false
+    @Volatile
+    private var isFamsUpViewerFreshUnnavigated: Boolean = true
 
     var mainWebView: WebView = createConfiguredWebView(isMainTab = true)
         private set
     var viewerWebView: WebView = createConfiguredWebView(isMainTab = false)
         private set
+
+    private var _famsupMainWebView: WebView? = null
+    private var _famsupViewerWebView: WebView? = null
+
+    val famsupMainWebView: WebView
+        get() {
+            val existing = _famsupMainWebView
+            if (existing != null) return existing
+            val created = createConfiguredFamsUpWebView(isFamsMain = true)
+            _famsupMainWebView = created
+            _viewerVersion.value += 1
+            return created
+        }
+
+    val famsupViewerWebView: WebView
+        get() {
+            val existing = _famsupViewerWebView
+            if (existing != null) return existing
+            val created = createConfiguredFamsUpWebView(isFamsMain = false)
+            _famsupViewerWebView = created
+            isFamsUpViewerFreshUnnavigated = true
+            _viewerVersion.value += 1
+            return created
+        }
+
+    fun hasFamsUpMainInitialized(): Boolean = _famsupMainWebView != null
 
     private fun resolvedUserAgent(): String =
         customUserAgentProvider?.invoke()?.takeIf { it.isNotBlank() }
@@ -239,8 +315,9 @@ class WebViewManager(
     fun applyUserAgent(userAgent: String) {
         val clean = userAgent.trim().ifBlank { resolveMatchedChromeUserAgent(context) }
         runOnMain {
-            runCatching { mainWebView.settings.userAgentString = clean }
-            runCatching { viewerWebView.settings.userAgentString = clean }
+            allWebViews().forEach { wv ->
+                runCatching { wv.settings.userAgentString = clean }
+            }
         }
     }
 
@@ -261,6 +338,7 @@ class WebViewManager(
         }
         // Keep viewerWebView strictly un-navigated until a task or manual IG login loads it
         isViewerFreshUnnavigated = true
+        refreshActiveAddressBarUrl()
     }
 
     private inline fun runOnMain(crossinline block: () -> Unit) {
@@ -412,7 +490,8 @@ class WebViewManager(
                         isViewerFreshUnnavigated = false
                         if (!url.isNullOrBlank()) _viewerPageUrl.value = url
                     }
-                    if (isMainTab && !url.isNullOrBlank() && url != "about:blank" && !isMetaOrInstagramUrl(url)) {
+                    refreshActiveAddressBarUrl()
+                    if (isMainTab && !url.isNullOrBlank() && url != "about:blank" && !isProtectedLoginOrOAuthUrl(url)) {
                         view?.evaluateJavascript(VISIBILITY_KEEP_ALIVE_JS, null)
                     }
                 }
@@ -426,7 +505,8 @@ class WebViewManager(
                             runCatching { view?.clearHistory() }
                         }
                     }
-                    if (isMainTab && !url.isNullOrBlank() && url != "about:blank" && !isMetaOrInstagramUrl(url)) {
+                    refreshActiveAddressBarUrl()
+                    if (isMainTab && !url.isNullOrBlank() && url != "about:blank" && !isProtectedLoginOrOAuthUrl(url)) {
                         view?.evaluateJavascript(VISIBILITY_KEEP_ALIVE_JS, null)
                     }
                     CookieManager.getInstance().flush()
@@ -934,10 +1014,7 @@ class WebViewManager(
     }
 
     private fun applyLayerTypes(activeView: WebView? = null) {
-        val resolvedActive = activeView ?: when (activeLiveWebTab.value) {
-            1 -> viewerWebView
-            else -> mainWebView
-        }
+        val resolvedActive = activeView ?: currentActiveWebView()
         allWebViews().forEach { wv ->
             val targetLayer = if (!isMainInBackground && wv === resolvedActive) {
                 View.LAYER_TYPE_HARDWARE
@@ -1063,15 +1140,25 @@ class WebViewManager(
 
     fun trimMemory(aggressive: Boolean = false) {
         runOnMain {
-            val viewerIdle = activeLiveWebTab.value == 0 && !isManualIgLoginActive
+            val viewerIdle = activeLiveWebTab.value != TAB_IG_VIEWER && !isManualIgLoginActive
             if (viewerIdle) {
-                destroyViewerWebView(switchToMainTab = true, force = false)
+                destroyViewerWebView(switchToMainTab = false, force = false)
             } else if (aggressive && !isManualIgLoginActive) {
                 runCatching { viewerWebView.clearCache(false) }
                 runCatching { viewerWebView.clearHistory() }
             }
             runCatching { mainWebView.clearCache(false) }
             runCatching { mainWebView.clearHistory() }
+            _famsupMainWebView?.let { fm ->
+                runCatching { fm.clearCache(false) }
+            }
+            _famsupViewerWebView?.let { fv ->
+                if (activeLiveWebTab.value != TAB_FAMSUP_VIEWER && !_isFamsUpViewerOpen.value) {
+                    destroyFamsUpViewerWebView(switchToFamsMain = false, force = false)
+                } else if (aggressive) {
+                    runCatching { fv.clearCache(false) }
+                }
+            }
             if (isMainInBackground) {
                 runCatching { mainWebView.setLayerType(View.LAYER_TYPE_NONE, null) }
             }
@@ -1416,8 +1503,898 @@ class WebViewManager(
         }
     }
 
-    fun allWebViews(): List<WebView> =
-        listOf(mainWebView, viewerWebView)
+    fun allWebViews(): List<WebView> {
+        val list = mutableListOf(mainWebView, viewerWebView)
+        _famsupMainWebView?.let { list.add(it) }
+        _famsupViewerWebView?.let { list.add(it) }
+        _userTabs.value.forEach { tab -> list.add(tab.webView) }
+        return list
+    }
+
+    fun currentActiveWebView(): WebView {
+        return when (activeLiveWebTab.value) {
+            TAB_IG_VIEWER -> viewerWebView
+            TAB_FAMSUP_MAIN -> famsupMainWebView
+            TAB_FAMSUP_VIEWER -> famsupViewerWebView
+            TAB_USER_BROWSER -> {
+                val activeId = _activeUserTabId.value
+                _userTabs.value.firstOrNull { it.id == activeId }?.webView
+                    ?: _userTabs.value.lastOrNull()?.webView
+                    ?: mainWebView
+            }
+            else -> mainWebView
+        }
+    }
+
+    fun selectTab(tabIndex: Int) {
+        runOnMain {
+            if (tabIndex == TAB_FAMSUP_MAIN) {
+                loadFamsUpMainIfBlank()
+            }
+            activeLiveWebTab.value = tabIndex
+            syncActiveTabPresentation()
+            refreshActiveAddressBarUrl()
+        }
+    }
+
+    fun openFamsUpMainTab() {
+        runOnMain {
+            val fm = famsupMainWebView
+            loadFamsUpMainIfBlank()
+            fm.onResume()
+            fm.resumeTimers()
+            activeLiveWebTab.value = TAB_FAMSUP_MAIN
+            syncActiveTabPresentation()
+            refreshActiveAddressBarUrl()
+        }
+    }
+
+    fun loadFamsUpMainIfBlank() {
+        runOnMain {
+            val fm = famsupMainWebView
+            val current = fm.url.orEmpty()
+            if (!isFamsUpMainLoaded || current.isBlank() || current == "about:blank") {
+                isFamsUpMainLoaded = true
+                fm.loadUrl(AppConfig.FAMSUP_URL)
+                _famsupMainPageUrl.value = AppConfig.FAMSUP_URL
+                refreshActiveAddressBarUrl()
+            }
+        }
+    }
+
+    fun loadInFamsUpMainTab(url: String) {
+        runOnMain {
+            val fm = famsupMainWebView
+            fm.setBackgroundColor(Color.WHITE)
+            fm.onResume()
+            fm.resumeTimers()
+            isFamsUpMainLoaded = true
+            fm.loadUrl(url)
+            _famsupMainPageUrl.value = url
+            refreshActiveAddressBarUrl()
+        }
+    }
+
+    fun loadInFamsUpViewerTab(url: String, switchToViewer: Boolean = true) {
+        runOnMain {
+            val fv = famsupViewerWebView
+            fv.setBackgroundColor(Color.WHITE)
+            fv.settings.loadsImagesAutomatically = true
+            fv.settings.blockNetworkImage = false
+            fv.settings.cacheMode = WebSettings.LOAD_DEFAULT
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                runCatching { fv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false) }
+            }
+            fv.onResume()
+            fv.resumeTimers()
+            isFamsUpViewerFreshUnnavigated = false
+            fv.loadUrl(url)
+            _famsupViewerPageUrl.value = url
+            val open = url.isNotBlank() && url != "about:blank"
+            _isFamsUpViewerOpen.value = open
+            if (switchToViewer && open) {
+                activeLiveWebTab.value = TAB_FAMSUP_VIEWER
+            }
+            syncActiveTabPresentation()
+            refreshActiveAddressBarUrl()
+        }
+    }
+
+    fun closeFamsUpViewerTab() {
+        destroyFamsUpViewerWebView(switchToFamsMain = true, force = true)
+    }
+
+    fun destroyFamsUpViewerWebView(switchToFamsMain: Boolean = true, force: Boolean = false) {
+        runOnMain {
+            val oldViewer = _famsupViewerWebView
+            if (oldViewer == null) {
+                _isFamsUpViewerOpen.value = false
+                if (switchToFamsMain && activeLiveWebTab.value == TAB_FAMSUP_VIEWER) {
+                    activeLiveWebTab.value = TAB_FAMSUP_MAIN
+                }
+                refreshActiveAddressBarUrl()
+                return@runOnMain
+            }
+            if (!force && isFamsUpViewerFreshUnnavigated && _famsupViewerPageUrl.value.let { it.isBlank() || it == "about:blank" }) {
+                _isFamsUpViewerOpen.value = false
+                if (switchToFamsMain && activeLiveWebTab.value == TAB_FAMSUP_VIEWER) {
+                    activeLiveWebTab.value = TAB_FAMSUP_MAIN
+                }
+                applyLayerTypes()
+                refreshActiveAddressBarUrl()
+                return@runOnMain
+            }
+
+            val parentContainer = oldViewer.parent as? ViewGroup
+            val preservedLp = oldViewer.layoutParams ?: FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            val freshViewer = createConfiguredFamsUpWebView(isFamsMain = false).apply {
+                setBackgroundColor(Color.WHITE)
+                setLayerType(View.LAYER_TYPE_NONE, null)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    runCatching { setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, true) }
+                }
+            }
+            _famsupViewerWebView = freshViewer
+            isFamsUpViewerFreshUnnavigated = true
+            _famsupViewerPageUrl.value = "about:blank"
+            _isFamsUpViewerOpen.value = false
+            if (switchToFamsMain && activeLiveWebTab.value == TAB_FAMSUP_VIEWER) {
+                activeLiveWebTab.value = TAB_FAMSUP_MAIN
+            }
+            if (parentContainer != null) {
+                runCatching {
+                    parentContainer.removeView(oldViewer)
+                    parentContainer.addView(freshViewer, preservedLp)
+                    syncActiveTabPresentation(parentContainer)
+                }
+            } else {
+                applyLayerTypes()
+            }
+            _viewerVersion.value += 1
+            refreshActiveAddressBarUrl()
+
+            mainHandler.post {
+                try {
+                    (oldViewer.parent as? ViewGroup)?.removeView(oldViewer)
+                    oldViewer.stopLoading()
+                    oldViewer.clearHistory()
+                    oldViewer.clearCache(false)
+                    oldViewer.destroy()
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
+    fun createNewUserTab(initialUrl: String = "https://www.google.com") {
+        runOnMain {
+            val tabId = "tab_${UUID.randomUUID().toString().take(8)}"
+            val wv = createConfiguredUserBrowserWebView(tabId)
+            val initialTitle = formatTabTitle(initialUrl, "New Tab")
+            val item = BrowserTabItem(
+                id = tabId,
+                title = initialTitle,
+                url = initialUrl,
+                webView = wv
+            )
+            _userTabs.value = _userTabs.value + item
+            _activeUserTabId.value = tabId
+            activeLiveWebTab.value = TAB_USER_BROWSER
+            _viewerVersion.value += 1
+            wv.loadUrl(initialUrl)
+            syncActiveTabPresentation()
+            refreshActiveAddressBarUrl()
+        }
+    }
+
+    fun selectUserTab(tabId: String) {
+        runOnMain {
+            if (_userTabs.value.any { it.id == tabId }) {
+                _activeUserTabId.value = tabId
+                activeLiveWebTab.value = TAB_USER_BROWSER
+                syncActiveTabPresentation()
+                refreshActiveAddressBarUrl()
+            }
+        }
+    }
+
+    fun closeUserTab(tabId: String) {
+        runOnMain {
+            val list = _userTabs.value
+            val target = list.firstOrNull { it.id == tabId } ?: return@runOnMain
+            val remaining = list.filterNot { it.id == tabId }
+            _userTabs.value = remaining
+            if (_activeUserTabId.value == tabId) {
+                val nextTab = remaining.lastOrNull()
+                if (nextTab != null) {
+                    _activeUserTabId.value = nextTab.id
+                    activeLiveWebTab.value = TAB_USER_BROWSER
+                } else {
+                    _activeUserTabId.value = null
+                    activeLiveWebTab.value = TAB_PR_MAIN
+                }
+            }
+            _viewerVersion.value += 1
+            syncActiveTabPresentation()
+            refreshActiveAddressBarUrl()
+            mainHandler.post {
+                try {
+                    (target.webView.parent as? ViewGroup)?.removeView(target.webView)
+                    target.webView.stopLoading()
+                    target.webView.clearHistory()
+                    target.webView.destroy()
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
+    fun loadUrlOrSearchInActiveTab(rawInput: String) {
+        val trimmed = rawInput.trim()
+        if (trimmed.isBlank()) return
+        val targetUrl = normalizeUrlOrGoogleSearch(trimmed)
+        runOnMain {
+            val activeView = currentActiveWebView()
+            activeView.setBackgroundColor(Color.WHITE)
+            activeView.onResume()
+            activeView.resumeTimers()
+            if (activeView === _famsupViewerWebView) {
+                isFamsUpViewerFreshUnnavigated = false
+                _isFamsUpViewerOpen.value = true
+                _famsupViewerPageUrl.value = targetUrl
+            } else if (activeView === viewerWebView) {
+                isViewerFreshUnnavigated = false
+                _isIgViewerOpen.value = true
+                _viewerPageUrl.value = targetUrl
+            }
+            activeView.loadUrl(targetUrl)
+            _activeAddressBarUrl.value = targetUrl
+        }
+    }
+
+    fun reloadActiveTab() {
+        runOnMain {
+            val active = currentActiveWebView()
+            active.onResume()
+            active.resumeTimers()
+            active.reload()
+        }
+    }
+
+    fun goHomeInActiveTab() {
+        runOnMain {
+            when (activeLiveWebTab.value) {
+                TAB_IG_VIEWER -> loadInViewerTab(AppConfig.INSTAGRAM_LOGIN_URL)
+                TAB_FAMSUP_MAIN -> loadInFamsUpMainTab(AppConfig.FAMSUP_URL)
+                TAB_FAMSUP_VIEWER -> loadInFamsUpViewerTab("https://m.youtube.com")
+                TAB_USER_BROWSER -> {
+                    val active = currentActiveWebView()
+                    active.loadUrl("https://www.google.com")
+                }
+                else -> loadInMainTab(AppConfig.TARGET_URL)
+            }
+        }
+    }
+
+    private fun normalizeUrlOrGoogleSearch(input: String): String {
+        val lower = input.lowercase()
+        if (lower.startsWith("http://") || lower.startsWith("https://")) return input
+        val looksLikeDomain = !input.contains(" ") &&
+            input.contains(".") &&
+            !input.startsWith(".") &&
+            !input.endsWith(".")
+        return if (looksLikeDomain) {
+            "https://$input"
+        } else {
+            "https://www.google.com/search?q=${Uri.encode(input)}"
+        }
+    }
+
+    private fun formatTabTitle(url: String?, fallback: String): String {
+        val host = runCatching { Uri.parse(url.orEmpty()).host?.removePrefix("www.") }.getOrNull().orEmpty()
+        return host.ifBlank { fallback }.take(18)
+    }
+
+    private fun refreshActiveAddressBarUrl() {
+        val url = when (activeLiveWebTab.value) {
+            TAB_IG_VIEWER -> _viewerPageUrl.value
+            TAB_FAMSUP_MAIN -> _famsupMainPageUrl.value
+            TAB_FAMSUP_VIEWER -> _famsupViewerPageUrl.value
+            TAB_USER_BROWSER -> {
+                val activeId = _activeUserTabId.value
+                _userTabs.value.firstOrNull { it.id == activeId }?.url
+                    ?: _userTabs.value.lastOrNull()?.url
+                    ?: "about:blank"
+            }
+            else -> _mainPageUrl.value
+        }
+        _activeAddressBarUrl.value = url
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun createConfiguredFamsUpWebView(isFamsMain: Boolean): WebView {
+        return KeepAliveWebView(context).apply {
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            setBackgroundColor(Color.WHITE)
+            isClickable = true
+            isFocusable = true
+            isFocusableInTouchMode = true
+
+            settings.apply {
+                javaScriptEnabled = true
+                domStorageEnabled = true
+                databaseEnabled = true
+                userAgentString = resolvedUserAgent()
+                useWideViewPort = true
+                loadWithOverviewMode = true
+                cacheMode = WebSettings.LOAD_DEFAULT
+                loadsImagesAutomatically = true
+                blockNetworkImage = false
+                setSupportZoom(true)
+                builtInZoomControls = true
+                displayZoomControls = false
+                setSupportMultipleWindows(true)
+                javaScriptCanOpenWindowsAutomatically = true
+                mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                mediaPlaybackRequiresUserGesture = false
+
+                if (WebViewFeature.isFeatureSupported(WebViewFeature.REQUESTED_WITH_HEADER_ALLOW_LIST)) {
+                    WebSettingsCompat.setRequestedWithHeaderOriginAllowList(this, emptySet())
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    isAlgorithmicDarkeningAllowed = false
+                } else if (WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)) {
+                    WebSettingsCompat.setAlgorithmicDarkeningAllowed(this, false)
+                }
+            }
+
+            setLayerType(View.LAYER_TYPE_NONE, null)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                setRendererPriorityPolicy(
+                    if (isFamsMain) WebView.RENDERER_PRIORITY_IMPORTANT else WebView.RENDERER_PRIORITY_BOUND,
+                    !isFamsMain
+                )
+            }
+
+            val wv = this
+            CookieManager.getInstance().apply {
+                setAcceptCookie(true)
+                setAcceptThirdPartyCookies(wv, true)
+            }
+
+            webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(
+                    view: WebView?,
+                    request: WebResourceRequest?
+                ): Boolean {
+                    val rawUrl = request?.url?.toString() ?: return false
+                    return handleFamsUpUrlIntercept(view, rawUrl, isFamsMain)
+                }
+
+                @Deprecated("Deprecated in Java")
+                override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
+                    val rawUrl = url ?: return false
+                    return handleFamsUpUrlIntercept(view, rawUrl, isFamsMain)
+                }
+
+                override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                    super.onPageStarted(view, url, favicon)
+                    if (isFamsMain) {
+                        _famsupMainPageUrl.value = url.orEmpty()
+                    } else {
+                        isFamsUpViewerFreshUnnavigated = false
+                        if (!url.isNullOrBlank()) _famsupViewerPageUrl.value = url
+                    }
+                    refreshActiveAddressBarUrl()
+                    if (!url.isNullOrBlank() && url != "about:blank" && !isProtectedLoginOrOAuthUrl(url)) {
+                        view?.evaluateJavascript(VISIBILITY_KEEP_ALIVE_JS, null)
+                    }
+                }
+
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    super.onPageFinished(view, url)
+                    if (isFamsMain) {
+                        _famsupMainPageUrl.value = url.orEmpty()
+                    } else {
+                        _famsupViewerPageUrl.value = url.orEmpty()
+                        if (url == "about:blank") {
+                            runCatching { view?.clearHistory() }
+                        }
+                    }
+                    refreshActiveAddressBarUrl()
+                    if (!url.isNullOrBlank() && url != "about:blank" && !isProtectedLoginOrOAuthUrl(url)) {
+                        view?.evaluateJavascript(VISIBILITY_KEEP_ALIVE_JS, null)
+                    }
+                    CookieManager.getInstance().flush()
+                }
+
+                override fun onRenderProcessGone(
+                    view: WebView?,
+                    detail: RenderProcessGoneDetail?
+                ): Boolean {
+                    val label = if (isFamsMain) "FamsUpTasks" else "FamsUp Web"
+                    Log.w("WebViewManager", "Chromium render process died on $label didCrash=${detail?.didCrash()}")
+                    com.example.service.StopDiagnostics.recordEvent(context, "RENDER_GONE", "tab=$label didCrash=${detail?.didCrash()}")
+                    emitLog("$label WebView renderer died — recreating cleanly", isError = true)
+                    val savedParent = view?.parent as? ViewGroup
+                    val savedLp = view?.layoutParams
+                    runCatching {
+                        savedParent?.removeView(view)
+                        view?.destroy()
+                    }
+                    mainHandler.postDelayed({
+                        recreateFamsUpWebViewAfterCrash(isFamsMain, savedParent, savedLp)
+                    }, 500L)
+                    return true
+                }
+            }
+
+            webChromeClient = object : WebChromeClient() {
+                override fun onShowFileChooser(
+                    webView: WebView?,
+                    filePathCallback: ValueCallback<Array<Uri>>?,
+                    fileChooserParams: FileChooserParams?
+                ): Boolean {
+                    if (filePathCallback == null) return false
+                    // 1. Automated FamsUp proof screenshot injection
+                    val autoProofUri = FamsUpMediaHelper.pendingProofUploadUri.getAndSet(null)
+                    if (autoProofUri != null) {
+                        try {
+                            filePathCallback.onReceiveValue(arrayOf(autoProofUri))
+                        } catch (_: Throwable) {
+                            runCatching { filePathCallback.onReceiveValue(null) }
+                        }
+                        return true
+                    }
+
+                    // 2. Manual user picker fallback (ensure any stale callback is closed so input never locks)
+                    activeFileUploadCallback?.let { oldCb ->
+                        runCatching { oldCb.onReceiveValue(null) }
+                    }
+                    activeFileUploadCallback = filePathCallback
+                    val handler = manualFileChooserHandler
+                    if (handler == null) {
+                        activeFileUploadCallback = null
+                        runCatching { filePathCallback.onReceiveValue(null) }
+                        return true
+                    }
+                    val dispatched = try {
+                        handler.invoke({ uris ->
+                            val cb = activeFileUploadCallback
+                            activeFileUploadCallback = null
+                            runCatching { cb?.onReceiveValue(uris) }
+                        }, fileChooserParams)
+                    } catch (_: Throwable) {
+                        false
+                    }
+                    if (!dispatched) {
+                        activeFileUploadCallback = null
+                        runCatching { filePathCallback.onReceiveValue(null) }
+                    }
+                    return true
+                }
+
+                override fun onCreateWindow(
+                    view: WebView?,
+                    isDialog: Boolean,
+                    isUserGesture: Boolean,
+                    resultMsg: Message?
+                ): Boolean {
+                    if (resultMsg == null) return false
+                    if (!isFamsMain) {
+                        val popupWebView = WebView(context).apply {
+                            settings.javaScriptEnabled = true
+                            settings.domStorageEnabled = true
+                            settings.databaseEnabled = true
+                            settings.userAgentString = resolvedUserAgent()
+                            if (WebViewFeature.isFeatureSupported(WebViewFeature.REQUESTED_WITH_HEADER_ALLOW_LIST)) {
+                                WebSettingsCompat.setRequestedWithHeaderOriginAllowList(settings, emptySet())
+                            }
+                            CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                            webViewClient = object : WebViewClient() {
+                                override fun shouldOverrideUrlLoading(
+                                    popupView: WebView?,
+                                    request: WebResourceRequest?
+                                ): Boolean {
+                                    val url = request?.url?.toString()
+                                    if (!url.isNullOrBlank()) {
+                                        val converted = convertDeepLinkToGeneralHttps(url) ?: url
+                                        loadInFamsUpViewerTab(converted, switchToViewer = true)
+                                    }
+                                    mainHandler.post { runCatching { popupView?.destroy() } }
+                                    return true
+                                }
+                            }
+                        }
+                        return try {
+                            val transport = resultMsg.obj as? WebView.WebViewTransport
+                                ?: run {
+                                    runCatching { popupWebView.destroy() }
+                                    return false
+                                }
+                            transport.webView = popupWebView
+                            resultMsg.sendToTarget()
+                            true
+                        } catch (_: IllegalArgumentException) {
+                            runCatching { popupWebView.destroy() }
+                            false
+                        }
+                    }
+
+                    // ALWAYS create a brand-new, untouched, never-navigated WebView for FamsUp popup targets
+                    val oldViewer = _famsupViewerWebView
+                    val parentContainer = (oldViewer?.parent as? ViewGroup) ?: (famsupMainWebView.parent as? ViewGroup)
+                    val preservedLp = oldViewer?.layoutParams ?: FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
+                    val freshViewer = createConfiguredFamsUpWebView(isFamsMain = false).apply {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            runCatching { setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false) }
+                        }
+                        runCatching { onResume() }
+                        runCatching { resumeTimers() }
+                    }
+                    return try {
+                        val transport = resultMsg.obj as? WebView.WebViewTransport
+                            ?: run {
+                                runCatching { freshViewer.destroy() }
+                                return false
+                            }
+                        _famsupViewerWebView = freshViewer
+                        isFamsUpViewerFreshUnnavigated = false
+                        _famsupViewerPageUrl.value = ""
+                        _isFamsUpViewerOpen.value = true
+                        activeLiveWebTab.value = TAB_FAMSUP_VIEWER
+                        if (parentContainer != null) {
+                            if (oldViewer != null) runCatching { parentContainer.removeView(oldViewer) }
+                            runCatching { parentContainer.addView(freshViewer, preservedLp) }
+                            syncActiveTabPresentation(parentContainer)
+                        } else {
+                            applyLayerTypes(freshViewer)
+                        }
+                        _viewerVersion.value += 1
+                        transport.webView = freshViewer
+                        resultMsg.sendToTarget()
+                        if (oldViewer != null) {
+                            mainHandler.post {
+                                runCatching {
+                                    (oldViewer.parent as? ViewGroup)?.removeView(oldViewer)
+                                    oldViewer.stopLoading()
+                                    oldViewer.clearHistory()
+                                    oldViewer.clearCache(false)
+                                    oldViewer.destroy()
+                                }
+                            }
+                        }
+                        true
+                    } catch (_: IllegalArgumentException) {
+                        _famsupViewerWebView = oldViewer
+                        runCatching { freshViewer.destroy() }
+                        false
+                    }
+                }
+            }
+        }
+    }
+
+    private fun recreateFamsUpWebViewAfterCrash(
+        isFamsMain: Boolean,
+        fallbackParent: ViewGroup?,
+        fallbackLp: ViewGroup.LayoutParams?
+    ) {
+        runOnMain {
+            val lp = fallbackLp ?: FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            if (isFamsMain) {
+                val fresh = createConfiguredFamsUpWebView(isFamsMain = true)
+                _famsupMainWebView = fresh
+                if (fallbackParent != null) {
+                    runCatching { fallbackParent.addView(fresh, lp) }
+                    syncActiveTabPresentation(fallbackParent)
+                }
+                _viewerVersion.value += 1
+                isFamsUpMainLoaded = true
+                fresh.loadUrl(AppConfig.FAMSUP_URL)
+            } else {
+                val fresh = createConfiguredFamsUpWebView(isFamsMain = false)
+                _famsupViewerWebView = fresh
+                isFamsUpViewerFreshUnnavigated = true
+                _famsupViewerPageUrl.value = "about:blank"
+                _isFamsUpViewerOpen.value = false
+                if (fallbackParent != null) {
+                    runCatching { fallbackParent.addView(fresh, lp) }
+                    syncActiveTabPresentation(fallbackParent)
+                }
+                _viewerVersion.value += 1
+            }
+            refreshActiveAddressBarUrl()
+        }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun createConfiguredUserBrowserWebView(tabId: String): WebView {
+        return KeepAliveWebView(context).apply {
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            setBackgroundColor(Color.WHITE)
+            isClickable = true
+            isFocusable = true
+            isFocusableInTouchMode = true
+            settings.apply {
+                javaScriptEnabled = true
+                domStorageEnabled = true
+                databaseEnabled = true
+                userAgentString = resolvedUserAgent()
+                useWideViewPort = true
+                loadWithOverviewMode = true
+                setSupportZoom(true)
+                builtInZoomControls = true
+                displayZoomControls = false
+                setSupportMultipleWindows(true)
+                javaScriptCanOpenWindowsAutomatically = true
+                mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                mediaPlaybackRequiresUserGesture = false
+                if (WebViewFeature.isFeatureSupported(WebViewFeature.REQUESTED_WITH_HEADER_ALLOW_LIST)) {
+                    WebSettingsCompat.setRequestedWithHeaderOriginAllowList(this, emptySet())
+                }
+            }
+            val wv = this
+            CookieManager.getInstance().apply {
+                setAcceptCookie(true)
+                setAcceptThirdPartyCookies(wv, true)
+            }
+            webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(
+                    view: WebView?,
+                    request: WebResourceRequest?
+                ): Boolean {
+                    val rawUrl = request?.url?.toString() ?: return false
+                    val lower = rawUrl.lowercase()
+                    if (lower.startsWith("intent://") ||
+                        lower.startsWith("instagram://") ||
+                        lower.startsWith("twitter://") ||
+                        lower.startsWith("x://") ||
+                        lower.startsWith("vnd.youtube:") ||
+                        lower.startsWith("youtube://")
+                    ) {
+                        val httpsUrl = convertDeepLinkToGeneralHttps(rawUrl)
+                        if (!httpsUrl.isNullOrBlank()) {
+                            view?.loadUrl(httpsUrl)
+                        }
+                        return true
+                    }
+                    val allowed = lower.startsWith("http://") ||
+                        lower.startsWith("https://") ||
+                        lower.startsWith("about:") ||
+                        lower.startsWith("javascript:") ||
+                        lower.startsWith("data:") ||
+                        lower.startsWith("blob:")
+                    return !allowed
+                }
+
+                override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                    super.onPageStarted(view, url, favicon)
+                    updateUserTabMeta(tabId, url.orEmpty(), view?.title)
+                    refreshActiveAddressBarUrl()
+                }
+
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    super.onPageFinished(view, url)
+                    updateUserTabMeta(tabId, url.orEmpty(), view?.title)
+                    refreshActiveAddressBarUrl()
+                    CookieManager.getInstance().flush()
+                }
+
+                override fun onRenderProcessGone(
+                    view: WebView?,
+                    detail: RenderProcessGoneDetail?
+                ): Boolean {
+                    Log.w("WebViewManager", "User tab renderer gone ($tabId)")
+                    closeUserTab(tabId)
+                    return true
+                }
+            }
+            webChromeClient = object : WebChromeClient() {
+                override fun onReceivedTitle(view: WebView?, title: String?) {
+                    super.onReceivedTitle(view, title)
+                    updateUserTabMeta(tabId, view?.url.orEmpty(), title)
+                }
+
+                override fun onShowFileChooser(
+                    webView: WebView?,
+                    filePathCallback: ValueCallback<Array<Uri>>?,
+                    fileChooserParams: FileChooserParams?
+                ): Boolean {
+                    if (filePathCallback == null) return false
+                    activeFileUploadCallback?.let { runCatching { it.onReceiveValue(null) } }
+                    activeFileUploadCallback = filePathCallback
+                    val handler = manualFileChooserHandler ?: run {
+                        activeFileUploadCallback = null
+                        runCatching { filePathCallback.onReceiveValue(null) }
+                        return true
+                    }
+                    val dispatched = runCatching {
+                        handler.invoke({ uris ->
+                            val cb = activeFileUploadCallback
+                            activeFileUploadCallback = null
+                            runCatching { cb?.onReceiveValue(uris) }
+                        }, fileChooserParams)
+                    }.getOrDefault(false)
+                    if (!dispatched) {
+                        activeFileUploadCallback = null
+                        runCatching { filePathCallback.onReceiveValue(null) }
+                    }
+                    return true
+                }
+
+                override fun onCreateWindow(
+                    view: WebView?,
+                    isDialog: Boolean,
+                    isUserGesture: Boolean,
+                    resultMsg: Message?
+                ): Boolean {
+                    if (resultMsg == null) return false
+                    val popupWebView = WebView(context).apply {
+                        settings.javaScriptEnabled = true
+                        settings.domStorageEnabled = true
+                        settings.userAgentString = resolvedUserAgent()
+                        webViewClient = object : WebViewClient() {
+                            override fun shouldOverrideUrlLoading(
+                                popupView: WebView?,
+                                request: WebResourceRequest?
+                            ): Boolean {
+                                val u = request?.url?.toString()
+                                if (!u.isNullOrBlank()) {
+                                    view?.loadUrl(convertDeepLinkToGeneralHttps(u) ?: u)
+                                }
+                                mainHandler.post { runCatching { popupView?.destroy() } }
+                                return true
+                            }
+                        }
+                    }
+                    return try {
+                        val transport = resultMsg.obj as? WebView.WebViewTransport ?: run {
+                            runCatching { popupWebView.destroy() }
+                            return false
+                        }
+                        transport.webView = popupWebView
+                        resultMsg.sendToTarget()
+                        true
+                    } catch (_: IllegalArgumentException) {
+                        runCatching { popupWebView.destroy() }
+                        false
+                    }
+                }
+            }
+        }
+    }
+
+    private fun updateUserTabMeta(tabId: String, url: String, rawTitle: String?) {
+        _userTabs.value = _userTabs.value.map { item ->
+            if (item.id == tabId) {
+                val cleanUrl = url.ifBlank { item.url }
+                val cleanTitle = rawTitle?.trim()?.takeIf { it.isNotBlank() && it != "about:blank" }?.take(18)
+                    ?: formatTabTitle(cleanUrl, item.title)
+                item.copy(title = cleanTitle, url = cleanUrl)
+            } else {
+                item
+            }
+        }
+    }
+
+    private fun handleFamsUpUrlIntercept(
+        view: WebView?,
+        rawUrl: String,
+        isFamsMain: Boolean
+    ): Boolean {
+        val lower = rawUrl.lowercase()
+        if (lower.startsWith("intent://") ||
+            lower.startsWith("instagram://") ||
+            lower.startsWith("twitter://") ||
+            lower.startsWith("x://") ||
+            lower.startsWith("vnd.youtube:") ||
+            lower.startsWith("youtube://")
+        ) {
+            val converted = convertDeepLinkToGeneralHttps(rawUrl) ?: return true
+            if (isFamsMain) {
+                loadInFamsUpViewerTab(converted, switchToViewer = true)
+            } else {
+                val target = view ?: famsupViewerWebView
+                isFamsUpViewerFreshUnnavigated = false
+                target.setBackgroundColor(Color.WHITE)
+                target.loadUrl(converted)
+                _famsupViewerPageUrl.value = converted
+                _isFamsUpViewerOpen.value = true
+                refreshActiveAddressBarUrl()
+            }
+            return true
+        }
+
+        // Route external social targets opened from FamsUpTasks modal cleanly into famsupViewerWebView
+        if (isFamsMain && (
+                lower.contains("instagram.com") ||
+                lower.contains("instagr.am") ||
+                lower.contains("x.com") ||
+                lower.contains("twitter.com") ||
+                lower.contains("youtube.com") ||
+                lower.contains("youtu.be")
+            )
+        ) {
+            loadInFamsUpViewerTab(rawUrl, switchToViewer = true)
+            return true
+        }
+
+        val allowed = lower.startsWith("http://") ||
+            lower.startsWith("https://") ||
+            lower.startsWith("about:") ||
+            lower.startsWith("javascript:") ||
+            lower.startsWith("data:") ||
+            lower.startsWith("blob:")
+        return !allowed
+    }
+
+    fun convertDeepLinkToGeneralHttps(rawUrl: String): String? {
+        return try {
+            val lower = rawUrl.lowercase()
+            if (lower.startsWith("intent://")) {
+                val fallbackMatch = Regex("S\\.browser_fallback_url=([^;]+)").find(rawUrl)
+                if (fallbackMatch != null) {
+                    val decoded = Uri.decode(fallbackMatch.groupValues[1])
+                    if (decoded.startsWith("http://", true) || decoded.startsWith("https://", true)) {
+                        return decoded
+                    }
+                }
+                val pathPart = rawUrl.removePrefix("intent://").substringBefore("#Intent").trimStart('/')
+                return when {
+                    pathPart.contains("instagram.com", true) || pathPart.contains("instagr.am", true) -> "https://$pathPart"
+                    pathPart.contains("x.com", true) || pathPart.contains("twitter.com", true) -> "https://$pathPart"
+                    pathPart.contains("youtube.com", true) || pathPart.contains("youtu.be", true) -> "https://$pathPart"
+                    pathPart.isNotBlank() -> "https://$pathPart"
+                    else -> null
+                }
+            }
+            if (lower.startsWith("instagram://")) {
+                return convertDeepLinkToInstagramHttps(rawUrl)
+            }
+            if (lower.startsWith("twitter://") || lower.startsWith("x://")) {
+                val uri = Uri.parse(rawUrl)
+                val screenName = uri.getQueryParameter("screen_name")
+                return if (!screenName.isNullOrBlank()) {
+                    "https://x.com/$screenName"
+                } else {
+                    val tail = rawUrl.substringAfter("://").substringBefore("#Intent").trimStart('/')
+                    if (tail.contains("x.com", true) || tail.contains("twitter.com", true)) "https://$tail"
+                    else "https://x.com/$tail"
+                }
+            }
+            if (lower.startsWith("vnd.youtube:") || lower.startsWith("youtube://")) {
+                val rawTail = rawUrl.substringAfter(":").trimStart('/')
+                if (rawTail.contains("youtube.com", true) || rawTail.contains("youtu.be", true)) {
+                    return "https://$rawTail"
+                }
+                val videoId = rawTail.substringBefore("?").substringBefore("&").trim()
+                return if (videoId.isNotBlank() && !videoId.contains("/")) {
+                    "https://m.youtube.com/watch?v=$videoId"
+                } else {
+                    "https://m.youtube.com/$rawTail"
+                }
+            }
+            null
+        } catch (_: Exception) {
+            null
+        }
+    }
 
     fun attachToOverlayViewport(container: FrameLayout, widthPx: Int, heightPx: Int) {
         val portraitWidthPx = minOf(widthPx, heightPx).coerceAtLeast(720)
@@ -1546,10 +2523,7 @@ class WebViewManager(
 
     fun syncActiveTabPresentation(container: ViewGroup? = mainWebView.parent as? ViewGroup) {
         runOnMain {
-            val activeView = when (activeLiveWebTab.value) {
-                1 -> viewerWebView
-                else -> mainWebView
-            }
+            val activeView = currentActiveWebView()
             allWebViews().forEach { wv ->
                 if (wv === activeView) {
                     wv.setBackgroundColor(Color.WHITE)
@@ -1587,12 +2561,16 @@ class WebViewManager(
     fun keepWebViewsAwake() {
         runOnMain {
             ensureSizedIfDetached()
-            val viewerActive = activeLiveWebTab.value == 1 ||
+            val viewerActive = activeLiveWebTab.value == TAB_IG_VIEWER ||
                 _isIgViewerOpen.value ||
                 (_viewerPageUrl.value.isNotBlank() && _viewerPageUrl.value != "about:blank")
+            val famsViewerActive = activeLiveWebTab.value == TAB_FAMSUP_VIEWER ||
+                _isFamsUpViewerOpen.value ||
+                (_famsupViewerPageUrl.value.isNotBlank() && _famsupViewerPageUrl.value != "about:blank")
             allWebViews().forEach { wv ->
-                // Do not wake an idle about:blank Instagram viewer so it doesn't pin extra RAM
+                // Do not wake an idle about:blank viewer so it doesn't pin extra RAM
                 if (wv === viewerWebView && !viewerActive) return@forEach
+                if (wv === _famsupViewerWebView && !famsViewerActive) return@forEach
                 runCatching { wv.visibility = View.VISIBLE }
                 runCatching {
                     if (wv.windowVisibility != View.VISIBLE) {
@@ -1603,8 +2581,12 @@ class WebViewManager(
                 runCatching { wv.onResume() }
                 runCatching {
                     val url = wv.url
-                    // Do NOT inject VISIBILITY_KEEP_ALIVE_JS onto IG/Meta login pages
-                    if (wv === mainWebView && !url.isNullOrBlank() && url != "about:blank" && !isMetaOrInstagramUrl(url)) {
+                    // Do NOT inject VISIBILITY_KEEP_ALIVE_JS onto IG/Meta/X/Google/FamsUp login pages
+                    if ((wv === mainWebView || wv === _famsupMainWebView) &&
+                        !url.isNullOrBlank() &&
+                        url != "about:blank" &&
+                        !isProtectedLoginOrOAuthUrl(url)
+                    ) {
                         wv.evaluateJavascript(VISIBILITY_KEEP_ALIVE_JS, null)
                     }
                 }
@@ -1614,6 +2596,8 @@ class WebViewManager(
 
     fun destroy() {
         runOnMain {
+            activeFileUploadCallback?.let { runCatching { it.onReceiveValue(null) } }
+            activeFileUploadCallback = null
             allWebViews().forEach { wv ->
                 try { wv.destroy() } catch (_: Exception) {}
             }

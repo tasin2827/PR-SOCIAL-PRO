@@ -1,13 +1,18 @@
 package com.example.ui.theme
 
+import android.app.Activity
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Shapes
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 
 val ButtonBlueLight = Color(0xFF3B82F6)
 val ButtonBlueDeep = Color(0xFF1D4ED8)
@@ -53,6 +58,18 @@ private val ObsidianShapes = Shapes(
 
 @Composable
 fun PRSocialProTheme(content: @Composable () -> Unit) {
+    val view = LocalView.current
+    if (!view.isInEditMode) {
+        SideEffect {
+            val window = (view.context as? Activity)?.window
+            if (window != null) {
+                val controller = WindowCompat.getInsetsController(window, view)
+                controller.isAppearanceLightStatusBars = false
+                controller.isAppearanceLightNavigationBars = false
+                controller.show(WindowInsetsCompat.Type.statusBars())
+            }
+        }
+    }
     MaterialTheme(
         colorScheme = ObsidianColorScheme,
         typography = PRSocialTypography,

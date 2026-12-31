@@ -8,9 +8,10 @@ enum class AuthMode {
 
 object AppConfig {
     val DEFAULT_AUTH_MODE: AuthMode = AuthMode.GOOGLE_ONLY
-    const val APP_NAME = "PR Social Pro"
+    const val APP_NAME = "PR-Fams Pro"
     const val TARGET_URL = "https://pr.social/?ref=c5c6d50d"
     const val TASKS_URL = "https://pr.social/tasks"
+    const val FAMSUP_URL = "https://famsuptasks.com?ref=459229"
     const val INSTAGRAM_LOGIN_URL = "https://www.instagram.com/accounts/login/"
     const val TWITTER_LOGIN_URL = "https://x.com/i/flow/login"
     const val TELEGRAM_TRIAL_URL = "https://t.me/autoearn25"

@@ -43,6 +43,11 @@ data class StatsSnapshot(
     val todayIgTasks: Int = 0,
     val todayTwitterTasks: Int = 0,
     val todaySurfTasks: Int = 0,
+    val todayFamsUpIgTasks: Int = 0,
+    val todayFamsUpYtTasks: Int = 0,
+    val todayFamsUpXTasks: Int = 0,
+    val todayFamsUpTotalTasks: Int = 0,
+    val famsUpStepText: String = "Ready",
     val todayEarningsUsd: Double = 0.0,
     val totalTasks: Int = 0,
     val siteBalanceText: String = "$0.0000",
@@ -71,6 +76,10 @@ class StatsRepository private constructor(private val context: Context) {
         val TODAY_IG_TASKS = intPreferencesKey("today_ig_tasks")
         val TODAY_TWITTER_TASKS = intPreferencesKey("today_twitter_tasks")
         val TODAY_SURF_TASKS = intPreferencesKey("today_surf_tasks")
+        val TODAY_FAMSUP_IG_TASKS = intPreferencesKey("today_famsup_ig_tasks")
+        val TODAY_FAMSUP_YT_TASKS = intPreferencesKey("today_famsup_yt_tasks")
+        val TODAY_FAMSUP_X_TASKS = intPreferencesKey("today_famsup_x_tasks")
+        val TODAY_FAMSUP_TOTAL_TASKS = intPreferencesKey("today_famsup_total_tasks")
         val TODAY_EARNINGS = stringPreferencesKey("today_earnings")
         val TOTAL_TASKS = intPreferencesKey("total_tasks")
         val SITE_BALANCE = stringPreferencesKey("site_balance")
@@ -98,18 +107,26 @@ class StatsRepository private constructor(private val context: Context) {
         var todayIgTasks = prefs[Keys.TODAY_IG_TASKS] ?: todayTasks
         var todayTwitterTasks = prefs[Keys.TODAY_TWITTER_TASKS] ?: 0
         var todaySurfTasks = prefs[Keys.TODAY_SURF_TASKS] ?: 0
+        var todayFamsUpIgTasks = prefs[Keys.TODAY_FAMSUP_IG_TASKS] ?: 0
+        var todayFamsUpYtTasks = prefs[Keys.TODAY_FAMSUP_YT_TASKS] ?: 0
+        var todayFamsUpXTasks = prefs[Keys.TODAY_FAMSUP_X_TASKS] ?: 0
+        var todayFamsUpTotalTasks = prefs[Keys.TODAY_FAMSUP_TOTAL_TASKS] ?: 0
         var todayEarnings = prefs[Keys.TODAY_EARNINGS]?.toDoubleOrNull() ?: 0.0
         val history = parseHistory(prefs[Keys.HISTORY_JSON]).toMutableList()
 
         if (storedDay != currentDay) {
-            if (todayTasks > 0 || todayEarnings > 0.0) {
+            if (todayTasks > 0 || todayFamsUpTotalTasks > 0 || todayEarnings > 0.0) {
                 history.removeAll { it.date == storedDay }
-                history.add(DailyStatPoint(storedDay, todayTasks, todayEarnings))
+                history.add(DailyStatPoint(storedDay, todayTasks + todayFamsUpTotalTasks, todayEarnings))
             }
             todayTasks = 0
             todayIgTasks = 0
             todayTwitterTasks = 0
             todaySurfTasks = 0
+            todayFamsUpIgTasks = 0
+            todayFamsUpYtTasks = 0
+            todayFamsUpXTasks = 0
+            todayFamsUpTotalTasks = 0
             todayEarnings = 0.0
             context.prSocialDataStore.edit {
                 it[Keys.TODAY_DATE] = currentDay
@@ -117,6 +134,10 @@ class StatsRepository private constructor(private val context: Context) {
                 it[Keys.TODAY_IG_TASKS] = 0
                 it[Keys.TODAY_TWITTER_TASKS] = 0
                 it[Keys.TODAY_SURF_TASKS] = 0
+                it[Keys.TODAY_FAMSUP_IG_TASKS] = 0
+                it[Keys.TODAY_FAMSUP_YT_TASKS] = 0
+                it[Keys.TODAY_FAMSUP_X_TASKS] = 0
+                it[Keys.TODAY_FAMSUP_TOTAL_TASKS] = 0
                 it[Keys.TODAY_EARNINGS] = "0.0"
                 it[Keys.HISTORY_JSON] = encodeHistory(history.takeLast(7))
             }
@@ -127,6 +148,10 @@ class StatsRepository private constructor(private val context: Context) {
             todayIgTasks = todayIgTasks,
             todayTwitterTasks = todayTwitterTasks,
             todaySurfTasks = todaySurfTasks,
+            todayFamsUpIgTasks = todayFamsUpIgTasks,
+            todayFamsUpYtTasks = todayFamsUpYtTasks,
+            todayFamsUpXTasks = todayFamsUpXTasks,
+            todayFamsUpTotalTasks = todayFamsUpTotalTasks,
             todayEarningsUsd = todayEarnings,
             totalTasks = prefs[Keys.TOTAL_TASKS] ?: 0,
             siteBalanceText = prefs[Keys.SITE_BALANCE] ?: "$0.0000",
@@ -196,6 +221,43 @@ class StatsRepository private constructor(private val context: Context) {
                 it[Keys.HISTORY_JSON] = encodeHistory(updatedHistory)
             }
         }
+    }
+
+    @Synchronized
+    fun recordFamsUpTaskCompleted(platform: String) {
+        val current = _stats.value
+        val norm = platform.trim().uppercase(Locale.US)
+        val newIg = if (norm == "IG" || norm == "INSTAGRAM") current.todayFamsUpIgTasks + 1 else current.todayFamsUpIgTasks
+        val newYt = if (norm == "YT" || norm == "YOUTUBE") current.todayFamsUpYtTasks + 1 else current.todayFamsUpYtTasks
+        val newX = if (norm == "X" || norm == "TWITTER") current.todayFamsUpXTasks + 1 else current.todayFamsUpXTasks
+        val newFamsTotal = current.todayFamsUpTotalTasks + 1
+        val newTotal = current.totalTasks + 1
+        val today = todayKey()
+
+        _stats.value = current.copy(
+            todayFamsUpIgTasks = newIg,
+            todayFamsUpYtTasks = newYt,
+            todayFamsUpXTasks = newX,
+            todayFamsUpTotalTasks = newFamsTotal,
+            totalTasks = newTotal
+        )
+
+        scope.launch {
+            context.prSocialDataStore.edit {
+                it[Keys.TODAY_DATE] = today
+                it[Keys.TODAY_FAMSUP_IG_TASKS] = newIg
+                it[Keys.TODAY_FAMSUP_YT_TASKS] = newYt
+                it[Keys.TODAY_FAMSUP_X_TASKS] = newX
+                it[Keys.TODAY_FAMSUP_TOTAL_TASKS] = newFamsTotal
+                it[Keys.TOTAL_TASKS] = newTotal
+            }
+        }
+    }
+
+    fun updateFamsUpStepText(stepText: String) {
+        val trimmed = stepText.trim()
+        if (_stats.value.famsUpStepText == trimmed) return
+        _stats.value = _stats.value.copy(famsUpStepText = trimmed)
     }
 
     /** Strictly overwrites available balance from live site scrape (supports decreases/withdrawals). */

@@ -53,17 +53,41 @@ data class AuthoritativePlanSnapshot(
     val revokedAtMs: Long = 0L,
     val updatedAtMs: Long = 0L,
     val hasUsedTrial: Boolean = false,
+    val isFamsUpRevoked: Boolean = false,
+    val planTypeFamsUp: String = "none",
+    val planStatusFamsUp: String = "free",
+    val activePackageNameFamsUp: String = "Free Tier",
+    val expiresAtFamsUpMs: Long = 0L,
+    val revokedAtFamsUpMs: Long = 0L,
+    val updatedAtFamsUpMs: Long = 0L,
+    val hasUsedTrialFamsUp: Boolean = false,
     val rawDoc: DocumentSnapshot? = null
 ) {
+    fun isPrSocialActive(serverNowMs: Long): Boolean {
+        if (isBlocked || isRevoked || serverNowMs <= 0L) return false
+        val lowerType = planType.trim().lowercase(Locale.US)
+        val lowerStatus = planStatus.trim().lowercase(Locale.US)
+        val activeLabel = lowerType == "combo" || lowerStatus == "combo" || lowerType != "none"
+        return activeLabel && expiresAtMs > serverNowMs
+    }
+
+    fun isFamsUpActive(serverNowMs: Long): Boolean {
+        if (isBlocked || serverNowMs <= 0L) return false
+        val lowerType = planType.trim().lowercase(Locale.US)
+        val lowerStatus = planStatus.trim().lowercase(Locale.US)
+        val comboActive = !isRevoked &&
+            (lowerType == "combo" || lowerStatus == "combo") &&
+            expiresAtMs > serverNowMs
+        if (comboActive) return true
+        val famsType = planTypeFamsUp.trim().lowercase(Locale.US)
+        return !isFamsUpRevoked && famsType != "none" && expiresAtFamsUpMs > serverNowMs
+    }
+
     fun isExplicitlyInactive(): Boolean {
-        return isBlocked ||
-            isRevoked ||
-            planType == "none" ||
-            planStatus == "none" ||
-            planStatus == "revoked" ||
-            planStatus == "expired" ||
-            planStatus == "free" ||
-            expiresAtMs <= 0L
+        return isBlocked || (
+            (isRevoked || planType == "none" || planStatus in setOf("none", "revoked", "expired", "free") || expiresAtMs <= 0L) &&
+                (isFamsUpRevoked || planTypeFamsUp == "none" || planStatusFamsUp in setOf("none", "revoked", "expired", "free") || expiresAtFamsUpMs <= 0L)
+            )
     }
 }
 
@@ -201,35 +225,18 @@ class SubscriptionRepository(
                     planStatus = "free",
                     activePackageName = "Free Tier",
                     expiresAtMs = 0L,
+                    planTypeFamsUp = "none",
+                    planStatusFamsUp = "free",
+                    activePackageNameFamsUp = "Free Tier",
+                    expiresAtFamsUpMs = 0L,
                     rawDoc = doc
                 )
             }
 
             val isBlocked = (doc.getBoolean("isBlocked") == true) || (doc.getBoolean("banned") == true)
-            val rawPlanType = doc.getString("planType")?.trim()?.lowercase(Locale.US).orEmpty()
-            val rawPlanStatus = doc.getString("planStatus")?.trim()?.lowercase(Locale.US).orEmpty()
-            val revokedAtMs = parseExpiryMillis(doc.get("revokedAt")) ?: 0L
             val updatedAtMs = parseExpiryMillis(doc.get("updatedAt")) ?: 0L
             val hasUsedTrial = doc.getBoolean("hasUsedTrial") == true
-
-            val expPrimary = parseExpiryMillis(doc.get("expiresAt"))
-            val expSecondary = parseExpiryMillis(doc.get("planExpiresAt"))
-
-            val explicitlyNone = rawPlanType == "none" ||
-                rawPlanType == "revoked" ||
-                rawPlanStatus == "none" ||
-                rawPlanStatus == "revoked"
-            val inactivePlanLabels = setOf("none", "revoked", "free", "expired", "blocked", "banned", "")
-            val explicitlyActive = !explicitlyNone && (
-                rawPlanType !in inactivePlanLabels ||
-                    rawPlanStatus !in inactivePlanLabels
-                )
-            val rawExpMs = maxOf(expPrimary ?: 0L, expSecondary ?: 0L)
-            val reapprovedAfterRevoke = revokedAtMs > 0L &&
-                explicitlyActive &&
-                rawExpMs > 0L &&
-                (updatedAtMs == 0L || updatedAtMs >= revokedAtMs)
-            val isRevoked = explicitlyNone || (revokedAtMs > 0L && !reapprovedAfterRevoke)
+            val hasUsedTrialFamsUp = doc.getBoolean("hasUsedTrialFamsUp") == true
 
             if (isBlocked) {
                 return AuthoritativePlanSnapshot(
@@ -242,71 +249,162 @@ class SubscriptionRepository(
                     planStatus = "blocked",
                     activePackageName = "Free Tier",
                     expiresAtMs = 0L,
-                    revokedAtMs = revokedAtMs,
+                    revokedAtMs = parseExpiryMillis(doc.get("revokedAt")) ?: 0L,
                     updatedAtMs = updatedAtMs,
                     hasUsedTrial = hasUsedTrial,
+                    isFamsUpRevoked = true,
+                    planTypeFamsUp = "none",
+                    planStatusFamsUp = "blocked",
+                    activePackageNameFamsUp = "Free Tier",
+                    expiresAtFamsUpMs = 0L,
+                    revokedAtFamsUpMs = parseExpiryMillis(doc.get("revokedAtFamsUp")) ?: 0L,
+                    updatedAtFamsUpMs = parseExpiryMillis(doc.get("updatedAtFamsUp")) ?: updatedAtMs,
+                    hasUsedTrialFamsUp = hasUsedTrialFamsUp,
                     rawDoc = doc
                 )
             }
 
+            val inactivePlanLabels = setOf("none", "revoked", "free", "expired", "blocked", "banned", "")
+
+            // 1. Parse PR Social (and Combo) fields cleanly
+            val rawPlanType = doc.getString("planType")?.trim()?.lowercase(Locale.US).orEmpty()
+            val rawPlanStatus = doc.getString("planStatus")?.trim()?.lowercase(Locale.US).orEmpty()
+            val revokedAtMs = parseExpiryMillis(doc.get("revokedAt")) ?: 0L
+            val expPrimary = parseExpiryMillis(doc.get("expiresAt"))
+            val expSecondary = parseExpiryMillis(doc.get("planExpiresAt"))
+            val rawExpMs = maxOf(expPrimary ?: 0L, expSecondary ?: 0L)
+
+            val explicitlyNone = rawPlanType == "none" ||
+                rawPlanType == "revoked" ||
+                rawPlanStatus == "none" ||
+                rawPlanStatus == "revoked"
+            val explicitlyActive = !explicitlyNone && (
+                rawPlanType !in inactivePlanLabels ||
+                    rawPlanStatus !in inactivePlanLabels
+                )
+            val reapprovedAfterRevoke = revokedAtMs > 0L &&
+                explicitlyActive &&
+                rawExpMs > 0L &&
+                (updatedAtMs == 0L || updatedAtMs >= revokedAtMs)
+            val isRevoked = explicitlyNone || (revokedAtMs > 0L && !reapprovedAfterRevoke)
+
+            val resolvedPrType: String
+            val resolvedPrStatus: String
+            val resolvedPrPkgName: String
+            val resolvedPrExpMs: Long
             if (isRevoked) {
-                return AuthoritativePlanSnapshot(
-                    uid = uid,
-                    isFromCache = isFromCache,
-                    exists = true,
-                    isBlocked = false,
-                    isRevoked = true,
-                    planType = "none",
-                    planStatus = "revoked",
-                    activePackageName = "Free Tier",
-                    expiresAtMs = 0L,
-                    revokedAtMs = revokedAtMs,
-                    updatedAtMs = updatedAtMs,
-                    hasUsedTrial = hasUsedTrial,
-                    rawDoc = doc
-                )
+                resolvedPrType = "none"
+                resolvedPrStatus = "revoked"
+                resolvedPrPkgName = "Free Tier"
+                resolvedPrExpMs = 0L
+            } else if (rawExpMs <= 0L || !explicitlyActive) {
+                resolvedPrType = "none"
+                resolvedPrStatus = if (rawExpMs > 0L) "expired" else "free"
+                resolvedPrPkgName = "Free Tier"
+                resolvedPrExpMs = rawExpMs
+            } else {
+                val chosenStatus = rawPlanStatus.takeIf { it !in inactivePlanLabels }
+                    ?: rawPlanType.takeIf { it !in inactivePlanLabels }
+                    ?: "active"
+                resolvedPrType = rawPlanType.takeIf { it !in inactivePlanLabels } ?: chosenStatus
+                resolvedPrStatus = when (chosenStatus) {
+                    "trial" -> "trial"
+                    "combo" -> "combo"
+                    else -> "active"
+                }
+                resolvedPrPkgName = doc.getString("activePackageName")
+                    ?.trim()
+                    ?.takeIf { it.isNotEmpty() }
+                    ?: when {
+                        resolvedPrStatus == "trial" -> "4-Hour Free Trial"
+                        resolvedPrType == "combo" || resolvedPrStatus == "combo" -> "Combo Pro Plan"
+                        else -> "Pro Plan"
+                    }
+                resolvedPrExpMs = rawExpMs
             }
 
-            if (rawExpMs <= 0L || !explicitlyActive) {
-                return AuthoritativePlanSnapshot(
-                    uid = uid,
-                    isFromCache = isFromCache,
-                    exists = true,
-                    isBlocked = false,
-                    isRevoked = false,
-                    planType = "none",
-                    planStatus = if (rawExpMs > 0L) "expired" else "free",
-                    activePackageName = "Free Tier",
-                    expiresAtMs = rawExpMs,
-                    revokedAtMs = revokedAtMs,
-                    updatedAtMs = updatedAtMs,
-                    hasUsedTrial = hasUsedTrial,
-                    rawDoc = doc
+            // 2. Independently parse FamsUpTasks fields (NEVER skipped even if PR Social is none/revoked!)
+            val rawFamsType = doc.getString("planTypeFamsUp")?.trim()?.lowercase(Locale.US).orEmpty()
+            val rawFamsStatus = doc.getString("planStatusFamsUp")?.trim()?.lowercase(Locale.US).orEmpty()
+            val revokedAtFamsMs = parseExpiryMillis(doc.get("revokedAtFamsUp")) ?: 0L
+            val updatedAtFamsMs = parseExpiryMillis(doc.get("updatedAtFamsUp")) ?: updatedAtMs
+            val expFamsPrimary = parseExpiryMillis(doc.get("expiresAtFamsUp"))
+            val expFamsSecondary = parseExpiryMillis(doc.get("planExpiresAtFamsUp"))
+            val rawFamsExpMs = maxOf(expFamsPrimary ?: 0L, expFamsSecondary ?: 0L)
+
+            val famsExplicitlyNone = rawFamsType == "none" ||
+                rawFamsType == "revoked" ||
+                rawFamsStatus == "none" ||
+                rawFamsStatus == "revoked"
+            val famsExplicitlyActive = !famsExplicitlyNone && (
+                rawFamsType !in inactivePlanLabels ||
+                    rawFamsStatus !in inactivePlanLabels
                 )
+            val famsReapprovedAfterRevoke = revokedAtFamsMs > 0L &&
+                famsExplicitlyActive &&
+                rawFamsExpMs > 0L &&
+                (updatedAtFamsMs == 0L || updatedAtFamsMs >= revokedAtFamsMs)
+            val isFamsRevoked = famsExplicitlyNone || (revokedAtFamsMs > 0L && !famsReapprovedAfterRevoke)
+
+            var resolvedFamsType: String
+            var resolvedFamsStatus: String
+            var resolvedFamsPkgName: String
+            var resolvedFamsExpMs: Long
+            if (isFamsRevoked) {
+                resolvedFamsType = "none"
+                resolvedFamsStatus = "revoked"
+                resolvedFamsPkgName = "Free Tier"
+                resolvedFamsExpMs = 0L
+            } else if (rawFamsExpMs <= 0L || !famsExplicitlyActive) {
+                resolvedFamsType = "none"
+                resolvedFamsStatus = if (rawFamsExpMs > 0L) "expired" else "free"
+                resolvedFamsPkgName = "Free Tier"
+                resolvedFamsExpMs = rawFamsExpMs
+            } else {
+                val chosenFamsStatus = rawFamsStatus.takeIf { it !in inactivePlanLabels }
+                    ?: rawFamsType.takeIf { it !in inactivePlanLabels }
+                    ?: "active"
+                resolvedFamsType = rawFamsType.takeIf { it !in inactivePlanLabels } ?: chosenFamsStatus
+                resolvedFamsStatus = if (chosenFamsStatus == "trial") "trial" else "active"
+                resolvedFamsPkgName = doc.getString("activePackageNameFamsUp")
+                    ?.trim()
+                    ?.takeIf { it.isNotEmpty() }
+                    ?: if (resolvedFamsStatus == "trial") "FamsUp 4-Hour Free Trial" else "FamsUp Pro Plan"
+                resolvedFamsExpMs = rawFamsExpMs
             }
 
-            val resolvedStatus = rawPlanStatus.takeIf { it !in inactivePlanLabels }
-                ?: rawPlanType.takeIf { it !in inactivePlanLabels }
-                ?: "active"
-            val resolvedPlanType = rawPlanType.takeIf { it !in inactivePlanLabels } ?: resolvedStatus
-            val pkgName = doc.getString("activePackageName")
-                ?.trim()
-                ?.takeIf { it.isNotEmpty() }
-                ?: if (resolvedStatus == "trial") "4-Hour Free Trial" else "Pro Plan"
+            // Combo on PR Social unlocks FamsUpTasks too unless explicitly revoked via FamsUp revoke
+            val comboUnlocked = !isRevoked &&
+                (resolvedPrType == "combo" || resolvedPrStatus == "combo") &&
+                resolvedPrExpMs > 0L
+            if (comboUnlocked && resolvedFamsExpMs < resolvedPrExpMs) {
+                resolvedFamsType = "combo"
+                resolvedFamsStatus = "combo"
+                resolvedFamsPkgName = resolvedPrPkgName
+                resolvedFamsExpMs = resolvedPrExpMs
+            }
 
             return AuthoritativePlanSnapshot(
                 uid = uid,
                 isFromCache = isFromCache,
                 exists = true,
                 isBlocked = false,
-                isRevoked = false,
-                planType = resolvedPlanType,
-                planStatus = if (resolvedStatus == "trial") "trial" else "active",
-                activePackageName = pkgName,
-                expiresAtMs = rawExpMs,
+                isRevoked = isRevoked,
+                planType = resolvedPrType,
+                planStatus = resolvedPrStatus,
+                activePackageName = resolvedPrPkgName,
+                expiresAtMs = resolvedPrExpMs,
                 revokedAtMs = revokedAtMs,
                 updatedAtMs = updatedAtMs,
                 hasUsedTrial = hasUsedTrial,
+                isFamsUpRevoked = isFamsRevoked && !comboUnlocked,
+                planTypeFamsUp = resolvedFamsType,
+                planStatusFamsUp = resolvedFamsStatus,
+                activePackageNameFamsUp = resolvedFamsPkgName,
+                expiresAtFamsUpMs = resolvedFamsExpMs,
+                revokedAtFamsUpMs = revokedAtFamsMs,
+                updatedAtFamsUpMs = updatedAtFamsMs,
+                hasUsedTrialFamsUp = hasUsedTrialFamsUp,
                 rawDoc = doc
             )
         }
@@ -381,6 +479,20 @@ class SubscriptionRepository(
         } catch (_: Exception) {
             try {
                 firestore.collection("trial_devices").document(deviceId).get().await().exists()
+            } catch (_: Exception) {
+                false
+            }
+        }
+    }
+
+    suspend fun checkFamsUpDeviceTrialClaimed(deviceId: String): Boolean {
+        val firestore = db ?: return false
+        return try {
+            val doc = firestore.collection("trial_devices_famsup").document(deviceId).get(Source.SERVER).await()
+            doc.exists()
+        } catch (_: Exception) {
+            try {
+                firestore.collection("trial_devices_famsup").document(deviceId).get().await().exists()
             } catch (_: Exception) {
                 false
             }
@@ -933,6 +1045,87 @@ class SubscriptionRepository(
         }
     }
 
+    suspend fun activateFamsUpFourHourTrial(serverOffsetMs: Long = 0L): Result<Long> {
+        val firestore = db ?: return Result.failure(IllegalStateException("Firebase not initialized."))
+        val uid = try {
+            requireUid()
+        } catch (e: Exception) {
+            return Result.failure(e)
+        }
+        val effectiveOffset = if (serverOffsetMs != 0L) serverOffsetMs else measureServerTimeOffsetMs(uid)
+        val deviceId = hardwareDeviceId()
+        val trialRef = firestore.collection("trial_devices_famsup").document(deviceId)
+        val userRef = firestore.collection("users").document(uid)
+        val email = auth?.currentUser?.email ?: ""
+        val displayName = auth?.currentUser?.displayName?.trim().orEmpty()
+
+        return try {
+            val expiresAtMs = firestore.runTransaction { tx ->
+                val existingTrial = tx.get(trialRef)
+                if (existingTrial.exists()) {
+                    throw IllegalStateException("This device has already used its FamsUpTasks 4-Hour Free Trial.")
+                }
+                val userSnap = tx.get(userRef)
+                if (userSnap.exists() && userSnap.getBoolean("hasUsedTrialFamsUp") == true) {
+                    throw IllegalStateException("This account has already claimed its FamsUpTasks free trial.")
+                }
+
+                val computedExpiryMs = System.currentTimeMillis() + effectiveOffset + AppConfig.TRIAL_DURATION_MS
+                val expiryTs = Timestamp(Date(computedExpiryMs))
+
+                tx.set(
+                    trialRef,
+                    mapOf(
+                        "deviceId" to deviceId,
+                        "uid" to uid,
+                        "claimedAt" to FieldValue.serverTimestamp()
+                    )
+                )
+                if (userSnap.exists()) {
+                    tx.update(
+                        userRef,
+                        mapOf(
+                            "hasUsedTrialFamsUp" to true,
+                            "planStatusFamsUp" to "trial",
+                            "planTypeFamsUp" to "trial",
+                            "activePackageNameFamsUp" to "FamsUp 4-Hour Free Trial",
+                            "planExpiresAtFamsUp" to expiryTs,
+                            "expiresAtFamsUp" to expiryTs,
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    )
+                } else {
+                    val token = "sess_${UUID.randomUUID().toString().replace("-", "").take(20)}"
+                    val createMap = buildMap<String, Any> {
+                        put("uid", uid)
+                        if (displayName.isNotEmpty()) put("displayName", displayName.take(100))
+                        put("email", email)
+                        put("boundDeviceId", deviceId)
+                        put("activeSessionToken", token)
+                        put("hasUsedTrial", false)
+                        put("hasUsedTrialFamsUp", true)
+                        put("planStatus", "free")
+                        put("planStatusFamsUp", "trial")
+                        put("planTypeFamsUp", "trial")
+                        put("activePackageNameFamsUp", "FamsUp 4-Hour Free Trial")
+                        put("planExpiresAtFamsUp", expiryTs)
+                        put("expiresAtFamsUp", expiryTs)
+                        put("createdAt", FieldValue.serverTimestamp())
+                        put("updatedAt", FieldValue.serverTimestamp())
+                    }
+                    tx.set(userRef, createMap)
+                }
+                computedExpiryMs
+            }.await()
+            Result.success(expiresAtMs)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, trialRef.path)
+            Result.failure(e)
+        }
+    }
+
     suspend fun submitPaymentRequest(
         pkg: SubscriptionPackage,
         method: PaymentMethod,
@@ -998,12 +1191,14 @@ class SubscriptionRepository(
                 0.0
             }
 
+            val targetModule = pkg.normalizedModule()
             val reqPayload = buildMap<String, Any> {
                 put("uid", uid)
                 put("userId", uid)
                 put("userEmail", email)
                 put("packageId", pkg.id)
                 put("packageName", pkg.name.take(100))
+                put("targetModule", targetModule)
                 put("amountBdt", pkg.priceBdt)
                 put("durationDays", pkg.durationDays.coerceAtLeast(1))
                 put("method", method.id)
@@ -1096,6 +1291,26 @@ class SubscriptionRepository(
                     throw IllegalArgumentException("This code is not valid for ${targetPackage.name}.")
                 }
 
+                val rawCodeModule = ((codeSnap.getString("targetModule")
+                    ?: codeSnap.getString("module"))?.trim()?.lowercase(Locale.US)).orEmpty()
+                val pkgModule = targetPackage.normalizedModule()
+                if (rawCodeModule.isNotEmpty() && rawCodeModule != "any") {
+                    val normCodeModule = SubscriptionPackage.normalizeModuleId(rawCodeModule)
+                    if (normCodeModule != pkgModule) {
+                        val expectedLabel = when (normCodeModule) {
+                            SubscriptionPackage.MODULE_COMBO -> "Combo"
+                            SubscriptionPackage.MODULE_FAMSUP -> "FamsUpTasks"
+                            else -> "PR Social"
+                        }
+                        throw IllegalArgumentException("This code is only valid for $expectedLabel packages.")
+                    }
+                }
+                val effectiveModule = if (rawCodeModule.isNotEmpty() && rawCodeModule != "any") {
+                    SubscriptionPackage.normalizeModuleId(rawCodeModule)
+                } else {
+                    pkgModule
+                }
+
                 val codeDays = (codeSnap.get("durationDays") as? Number)?.toInt()
                 val days = if (targetScope.equals("any", ignoreCase = true)) {
                     targetPackage.durationDays.coerceAtLeast(1)
@@ -1120,9 +1335,33 @@ class SubscriptionRepository(
                         "usedAt" to FieldValue.serverTimestamp()
                     )
                 )
-                tx.update(
-                    userRef,
-                    mapOf(
+                val userUpdateFields = when (effectiveModule) {
+                    SubscriptionPackage.MODULE_FAMSUP -> mapOf(
+                        "planStatusFamsUp" to "active",
+                        "planTypeFamsUp" to "active",
+                        "activePackageNameFamsUp" to targetPackage.name.take(100),
+                        "planExpiresAtFamsUp" to expiryTs,
+                        "expiresAtFamsUp" to expiryTs,
+                        "redeemedCodeFamsUp" to cleanCode,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                    SubscriptionPackage.MODULE_COMBO -> mapOf(
+                        "planStatus" to "combo",
+                        "planType" to "combo",
+                        "activePackageName" to targetPackage.name.take(100),
+                        "planExpiresAt" to expiryTs,
+                        "expiresAt" to expiryTs,
+                        "planStatusFamsUp" to "active",
+                        "planTypeFamsUp" to "active",
+                        "activePackageNameFamsUp" to targetPackage.name.take(100),
+                        "planExpiresAtFamsUp" to expiryTs,
+                        "expiresAtFamsUp" to expiryTs,
+                        "redeemedCode" to cleanCode,
+                        "activatedByCode" to cleanCode,
+                        "redeemedCodeFamsUp" to cleanCode,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                    else -> mapOf(
                         "planStatus" to "active",
                         "planType" to "active",
                         "activePackageName" to targetPackage.name.take(100),
@@ -1132,7 +1371,8 @@ class SubscriptionRepository(
                         "activatedByCode" to cleanCode,
                         "updatedAt" to FieldValue.serverTimestamp()
                     )
-                )
+                }
+                tx.update(userRef, userUpdateFields)
                 days
             }.await()
             Result.success("${targetPackage.name} activated for $finalDays days!")
@@ -1196,7 +1436,7 @@ class SubscriptionRepository(
             val desc = (data["description"] as? String)
                 ?: (data["details"] as? String)
                 ?: (data["subtitle"] as? String)
-                ?: "Full 24/7 PR Social Automation Access"
+                ?: "Full 24/7 Automation Access"
             val price = ((data["price"] as? Number)
                 ?: (data["amount"] as? Number)
                 ?: (data["priceBdt"] as? Number)
@@ -1205,10 +1445,15 @@ class SubscriptionRepository(
                 ?: (data["days"] as? Number)
                 ?: (data["validityDays"] as? Number))?.toInt() ?: 30
             val pkgType = (data["packageType"] as? String) ?: ""
+            val rawModule = (data["module"] as? String)
+                ?: (data["targetModule"] as? String)
+                ?: (data["appModule"] as? String)
+            val normModule = SubscriptionPackage.normalizeModuleId(rawModule)
 
             SubscriptionPackage(
                 id = doc.id,
                 packageType = pkgType,
+                module = normModule,
                 name = name,
                 description = desc,
                 priceBdt = price,
@@ -1227,15 +1472,20 @@ class SubscriptionRepository(
                 ?: true
             if (!activeFlag) return@mapIndexedNotNull null
             val name = (map["name"] as? String) ?: (map["title"] as? String) ?: return@mapIndexedNotNull null
-            val desc = (map["description"] as? String) ?: (map["details"] as? String) ?: "PR Social Plan"
+            val desc = (map["description"] as? String) ?: (map["details"] as? String) ?: "Automation Plan"
             val price = ((map["price"] as? Number)
                 ?: (map["amount"] as? Number)
                 ?: (map["priceBdt"] as? Number))?.toDouble() ?: return@mapIndexedNotNull null
             val days = ((map["durationDays"] as? Number) ?: (map["days"] as? Number))?.toInt() ?: 30
             val pkgType = (map["packageType"] as? String) ?: ""
+            val rawModule = (map["module"] as? String)
+                ?: (map["targetModule"] as? String)
+                ?: (map["appModule"] as? String)
+            val normModule = SubscriptionPackage.normalizeModuleId(rawModule)
             SubscriptionPackage(
                 id = (map["id"] as? String) ?: "pkg_$idx",
                 packageType = pkgType,
+                module = normModule,
                 name = name,
                 description = desc,
                 priceBdt = price,
@@ -1254,6 +1504,9 @@ class SubscriptionRepository(
         val days = (data["durationDays"] as? Number)?.toInt() ?: 30
         val method = (data["method"] as? String) ?: "bkash"
         val trxId = (data["trxId"] as? String) ?: ""
+        val targetModule = SubscriptionPackage.normalizeModuleId(
+            (data["targetModule"] as? String) ?: (data["module"] as? String)
+        )
         val rejectReason = ((data["rejectReason"] as? String)
             ?: (data["rejectionReason"] as? String)
             ?: (data["reason"] as? String))?.trim().orEmpty()
@@ -1270,6 +1523,7 @@ class SubscriptionRepository(
             method = method,
             trxId = trxId,
             status = status,
+            targetModule = targetModule,
             rejectReason = rejectReason,
             createdAtMs = createdAtMs,
             updatedAtMs = updatedAtMs,

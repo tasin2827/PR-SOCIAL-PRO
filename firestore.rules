@@ -43,8 +43,15 @@ service cloud.firestore {
              data.boundDeviceId is string && data.boundDeviceId.size() >= 1 && data.boundDeviceId.size() <= 128 &&
              data.activeSessionToken is string && data.activeSessionToken.size() <= 128 &&
              data.hasUsedTrial is bool &&
-             (!('planStatus' in data) || data.planStatus in ['free', 'none', 'trial', 'active', 'expired']) &&
-             (!('planType' in data) || data.planType in ['free', 'none', 'trial', 'active', 'expired']) &&
+             (!('planStatus' in data) || data.planStatus in ['free', 'none', 'trial', 'active', 'expired', 'combo']) &&
+             (!('planType' in data) || data.planType in ['free', 'none', 'trial', 'active', 'expired', 'combo']) &&
+             (!('hasUsedTrialFamsUp' in data) || data.hasUsedTrialFamsUp is bool) &&
+             (!('planStatusFamsUp' in data) || data.planStatusFamsUp in ['free', 'none', 'trial', 'active', 'expired', 'combo']) &&
+             (!('planTypeFamsUp' in data) || data.planTypeFamsUp in ['free', 'none', 'trial', 'active', 'expired', 'combo']) &&
+             (!('activePackageNameFamsUp' in data) || (data.activePackageNameFamsUp is string && data.activePackageNameFamsUp.size() <= 100)) &&
+             (!('planExpiresAtFamsUp' in data) || data.planExpiresAtFamsUp == null || data.planExpiresAtFamsUp is timestamp || data.planExpiresAtFamsUp is int) &&
+             (!('expiresAtFamsUp' in data) || data.expiresAtFamsUp == null || data.expiresAtFamsUp is timestamp || data.expiresAtFamsUp is int) &&
+             (!('redeemedCodeFamsUp' in data) || (data.redeemedCodeFamsUp is string && data.redeemedCodeFamsUp.size() <= 128)) &&
              (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 100)) &&
              (!('telegramUsername' in data) || (data.telegramUsername is string && data.telegramUsername.size() <= 100)) &&
              (!('isBlocked' in data) || data.isBlocked is bool) &&
@@ -92,6 +99,7 @@ service cloud.firestore {
              (!('senderBinanceId' in data) || (data.senderBinanceId is string && data.senderBinanceId.size() >= 3 && data.senderBinanceId.size() <= 80)) &&
              data.trxId is string && data.trxId.size() >= 3 && data.trxId.size() <= 80 &&
              (!('screenshotBase64' in data) || (data.screenshotBase64 is string && data.screenshotBase64.size() <= 240000)) &&
+             (!('targetModule' in data) || (data.targetModule is string && data.targetModule in ['pr_social', 'famsup', 'combo'])) &&
              (!('requestCategory' in data) || (data.requestCategory is string && data.requestCategory in ['subscription', 'wallet_deposit'])) &&
              (!('referredBy' in data) || (data.referredBy is string && data.referredBy.size() <= 128)) &&
              (!('commissionPercent' in data) || ((data.commissionPercent is int || data.commissionPercent is float) && data.commissionPercent >= 0 && data.commissionPercent <= 50)) &&
@@ -192,19 +200,31 @@ service cloud.firestore {
       allow create: if isOwner(userId) && isValidId(userId) &&
                        incoming().uid == request.auth.uid &&
                        incoming().keys().hasAll(['uid', 'email', 'boundDeviceId', 'activeSessionToken', 'hasUsedTrial', 'createdAt', 'updatedAt']) &&
-                       incoming().keys().hasOnly(['uid', 'displayName', 'telegramUsername', 'email', 'boundDeviceId', 'activeSessionToken', 'lastSessionHeartbeat', 'hasUsedTrial', 'planStatus', 'planType', 'activePackageName', 'planExpiresAt', 'expiresAt', 'isBlocked', 'referralCode', 'referredBy', 'referredByCode', 'walletBalanceBdt', 'totalReferralEarningsBdt', 'referralEarningsBdt', 'totalReferrals', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['uid', 'displayName', 'telegramUsername', 'email', 'boundDeviceId', 'activeSessionToken', 'lastSessionHeartbeat', 'hasUsedTrial', 'planStatus', 'planType', 'activePackageName', 'planExpiresAt', 'expiresAt', 'hasUsedTrialFamsUp', 'planStatusFamsUp', 'planTypeFamsUp', 'activePackageNameFamsUp', 'planExpiresAtFamsUp', 'expiresAtFamsUp', 'isBlocked', 'referralCode', 'referredBy', 'referredByCode', 'walletBalanceBdt', 'totalReferralEarningsBdt', 'referralEarningsBdt', 'totalReferrals', 'createdAt', 'updatedAt']) &&
                        (!('isBlocked' in incoming()) || incoming().isBlocked == false) &&
                        (!('walletBalanceBdt' in incoming()) || incoming().walletBalanceBdt == 0) &&
                        (!('totalReferralEarningsBdt' in incoming()) || incoming().totalReferralEarningsBdt == 0) &&
                        (!('referralEarningsBdt' in incoming()) || incoming().referralEarningsBdt == 0) &&
                        (!('totalReferrals' in incoming()) || incoming().totalReferrals == 0) &&
                        (
-                         (incoming().hasUsedTrial == false && (!('planStatus' in incoming()) || incoming().planStatus in ['free', 'none'])) ||
+                         (incoming().hasUsedTrial == false && (!('planStatus' in incoming()) || incoming().planStatus in ['free', 'none']) && !('expiresAt' in incoming()) && !('planExpiresAt' in incoming())) ||
                          (
                            incoming().hasUsedTrial == true &&
                            incoming().planStatus == 'trial' &&
                            (!('planExpiresAt' in incoming()) || (incoming().planExpiresAt is timestamp && incoming().planExpiresAt <= request.time + duration.value(4, 'h') + duration.value(5, 'm'))) &&
+                           (!('expiresAt' in incoming()) || (incoming().expiresAt is timestamp && incoming().expiresAt <= request.time + duration.value(4, 'h') + duration.value(5, 'm'))) &&
                            existsAfter(/databases/$(database)/documents/trial_devices/$(incoming().boundDeviceId))
+                         )
+                       ) &&
+                       (
+                         ((!('hasUsedTrialFamsUp' in incoming()) || incoming().hasUsedTrialFamsUp == false) && (!('planStatusFamsUp' in incoming()) || incoming().planStatusFamsUp in ['free', 'none']) && !('expiresAtFamsUp' in incoming()) && !('planExpiresAtFamsUp' in incoming())) ||
+                         (
+                           incoming().hasUsedTrialFamsUp == true &&
+                           incoming().planStatusFamsUp == 'trial' &&
+                           (!('planTypeFamsUp' in incoming()) || incoming().planTypeFamsUp == 'trial') &&
+                           (!('planExpiresAtFamsUp' in incoming()) || (incoming().planExpiresAtFamsUp is timestamp && incoming().planExpiresAtFamsUp <= request.time + duration.value(4, 'h') + duration.value(5, 'm'))) &&
+                           (!('expiresAtFamsUp' in incoming()) || (incoming().expiresAtFamsUp is timestamp && incoming().expiresAtFamsUp <= request.time + duration.value(4, 'h') + duration.value(5, 'm'))) &&
+                           existsAfter(/databases/$(database)/documents/trial_devices_famsup/$(incoming().boundDeviceId))
                          )
                        ) &&
                        incoming().createdAt is timestamp && incoming().createdAt <= request.time &&
@@ -225,7 +245,7 @@ service cloud.firestore {
             (
               incoming().diff(existing()).affectedKeys().hasOnly(['activeSessionToken', 'activeDeviceId', 'lastSessionHeartbeat', 'serverPing', 'updatedAt'])
             ) ||
-            // Action 2: Activate 4-hour trial atomically with trial_devices/{boundDeviceId}
+            // Action 2: Activate 4-hour PR Social trial atomically with trial_devices/{boundDeviceId}
             (
               (!('hasUsedTrial' in existing()) || existing().hasUsedTrial == false) &&
               incoming().hasUsedTrial == true &&
@@ -236,7 +256,18 @@ service cloud.firestore {
               incoming().diff(existing()).affectedKeys().hasOnly(['hasUsedTrial', 'planStatus', 'planType', 'activePackageName', 'planExpiresAt', 'expiresAt', 'updatedAt']) &&
               existsAfter(/databases/$(database)/documents/trial_devices/$(incoming().boundDeviceId))
             ) ||
-            // Action 3: Redeem valid unused activation code atomically
+            // Action 2b: Activate 4-hour FamsUpTasks trial atomically with trial_devices_famsup/{boundDeviceId}
+            (
+              (!('hasUsedTrialFamsUp' in existing()) || existing().hasUsedTrialFamsUp == false) &&
+              incoming().hasUsedTrialFamsUp == true &&
+              incoming().planStatusFamsUp == 'trial' &&
+              (!('planTypeFamsUp' in incoming()) || incoming().planTypeFamsUp == 'trial') &&
+              (!('planExpiresAtFamsUp' in incoming()) || (incoming().planExpiresAtFamsUp is timestamp && incoming().planExpiresAtFamsUp <= request.time + duration.value(4, 'h') + duration.value(5, 'm'))) &&
+              (!('expiresAtFamsUp' in incoming()) || (incoming().expiresAtFamsUp is timestamp && incoming().expiresAtFamsUp <= request.time + duration.value(4, 'h') + duration.value(5, 'm'))) &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['hasUsedTrialFamsUp', 'planStatusFamsUp', 'planTypeFamsUp', 'activePackageNameFamsUp', 'planExpiresAtFamsUp', 'expiresAtFamsUp', 'updatedAt']) &&
+              existsAfter(/databases/$(database)/documents/trial_devices_famsup/$(incoming().boundDeviceId))
+            ) ||
+            // Action 3: Redeem valid unused activation code atomically (PR Social, FamsUpTasks, or Combo)
             (
               incoming().planStatus == 'active' &&
               (!('planType' in incoming()) || incoming().planType == 'active') &&
@@ -245,6 +276,22 @@ service cloud.firestore {
                 (('redeemedCode' in incoming()) && isValidActivationCodeDoc(incoming().redeemedCode)) ||
                 (('activatedByCode' in incoming()) && isValidActivationCodeDoc(incoming().activatedByCode))
               )
+            ) ||
+            (
+              incoming().planStatusFamsUp == 'active' &&
+              (!('planTypeFamsUp' in incoming()) || incoming().planTypeFamsUp == 'active') &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['planStatusFamsUp', 'planTypeFamsUp', 'activePackageNameFamsUp', 'planExpiresAtFamsUp', 'expiresAtFamsUp', 'redeemedCodeFamsUp', 'updatedAt']) &&
+              'redeemedCodeFamsUp' in incoming() &&
+              isValidActivationCodeDoc(incoming().redeemedCodeFamsUp)
+            ) ||
+            (
+              incoming().planStatus == 'combo' &&
+              incoming().planType == 'combo' &&
+              incoming().planStatusFamsUp == 'active' &&
+              incoming().planTypeFamsUp == 'active' &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['planStatus', 'planType', 'activePackageName', 'planExpiresAt', 'expiresAt', 'planStatusFamsUp', 'planTypeFamsUp', 'activePackageNameFamsUp', 'planExpiresAtFamsUp', 'expiresAtFamsUp', 'redeemedCode', 'activatedByCode', 'redeemedCodeFamsUp', 'updatedAt']) &&
+              'redeemedCode' in incoming() &&
+              isValidActivationCodeDoc(incoming().redeemedCode)
             ) ||
             // Action 4: Self-heal user plan from an admin-approved payment request
             (
@@ -350,6 +397,19 @@ service cloud.firestore {
       allow update, delete: if false;
     }
 
+    match /trial_devices_famsup/{deviceId} {
+      allow get: if isSignedIn() && isValidId(deviceId);
+      allow list: if false;
+      allow create: if isSignedIn() && isValidId(deviceId) &&
+                       !exists(/databases/$(database)/documents/trial_devices_famsup/$(deviceId)) &&
+                       incoming().deviceId == deviceId &&
+                       incoming().uid == request.auth.uid &&
+                       incoming().keys().hasAll(['deviceId', 'uid', 'claimedAt']) &&
+                       incoming().keys().hasOnly(['deviceId', 'uid', 'claimedAt']) &&
+                       incoming().claimedAt is timestamp && incoming().claimedAt <= request.time;
+      allow update, delete: if false;
+    }
+
     match /used_trx_ids/{trxId} {
       allow get: if isSignedIn() && isValidId(trxId);
       allow list: if false;
@@ -374,7 +434,7 @@ service cloud.firestore {
                        incoming().userId == request.auth.uid &&
                        incoming().status == 'pending' &&
                        incoming().keys().hasAll(['uid', 'userId', 'userEmail', 'packageId', 'packageName', 'amountBdt', 'durationDays', 'method', 'senderNumber', 'trxId', 'status', 'deviceId', 'createdAt', 'updatedAt']) &&
-                       incoming().keys().hasOnly(['uid', 'userId', 'userEmail', 'packageId', 'packageName', 'amountBdt', 'durationDays', 'method', 'senderNumber', 'senderBinanceId', 'trxId', 'screenshotBase64', 'requestCategory', 'referredBy', 'commissionPercent', 'commissionAmountBdt', 'commissionCredited', 'status', 'deviceId', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['uid', 'userId', 'userEmail', 'packageId', 'packageName', 'targetModule', 'amountBdt', 'durationDays', 'method', 'senderNumber', 'senderBinanceId', 'trxId', 'screenshotBase64', 'requestCategory', 'referredBy', 'commissionPercent', 'commissionAmountBdt', 'commissionCredited', 'status', 'deviceId', 'createdAt', 'updatedAt']) &&
                        (!('commissionCredited' in incoming()) || incoming().commissionCredited == false) &&
                        (!('referredBy' in incoming()) || incoming().referredBy != request.auth.uid) &&
                        isValidPaymentRequest(incoming());

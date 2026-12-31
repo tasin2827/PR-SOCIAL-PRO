@@ -34,15 +34,28 @@ class SubscriptionViewModel @JvmOverloads constructor(
         private const val TRIAL_PREFS_NAME = "pr_social_trial_prefs"
         private const val KEY_AWAITING_TELEGRAM_TRIAL = "awaiting_telegram_trial"
         private const val KEY_LEFT_APP_ELAPSED_MS = "left_app_elapsed_ms"
+        private const val KEY_PENDING_TRIAL_MODULE = "pending_trial_module"
     }
 
     private var pendingTrialOpenedAtMs: Long = 0L
+    private var pendingTrialModule: String = SubscriptionPackage.MODULE_PR_SOCIAL
     private var lastPlanSnap: AuthoritativePlanSnapshot? = null
     private var lastPayments: List<PaymentRequestRecord> = emptyList()
     private var currentUid: String? = null
 
     init {
         startTicker()
+    }
+
+    fun selectPackageModule(module: String) {
+        val norm = if (module == SubscriptionPackage.MODULE_FAMSUP) {
+            SubscriptionPackage.MODULE_FAMSUP
+        } else {
+            SubscriptionPackage.MODULE_PR_SOCIAL
+        }
+        if (_state.value.selectedPackageModule != norm) {
+            _state.value = _state.value.copy(selectedPackageModule = norm)
+        }
     }
 
     fun bindUser(uid: String) {
@@ -53,9 +66,11 @@ class SubscriptionViewModel @JvmOverloads constructor(
         viewModelScope.launch {
             val deviceId = repository.hardwareDeviceId()
             val deviceClaimed = repository.checkDeviceTrialClaimed(deviceId)
+            val deviceFamsUpClaimed = repository.checkFamsUpDeviceTrialClaimed(deviceId)
             val offset = repository.measureServerTimeOffsetMs(uid)
             _state.value = _state.value.copy(
                 deviceTrialClaimed = deviceClaimed,
+                deviceFamsUpTrialClaimed = deviceFamsUpClaimed,
                 serverTimeOffsetMs = offset
             )
             recomputePlanState()
@@ -234,14 +249,21 @@ class SubscriptionViewModel @JvmOverloads constructor(
         }
     }
 
-    fun markTelegramTrialOpened() {
+    fun markTelegramTrialOpened(module: String = _state.value.selectedPackageModule) {
+        val normModule = if (module == SubscriptionPackage.MODULE_FAMSUP) {
+            SubscriptionPackage.MODULE_FAMSUP
+        } else {
+            SubscriptionPackage.MODULE_PR_SOCIAL
+        }
         val nowElapsed = SystemClock.elapsedRealtime()
         pendingTrialOpenedAtMs = nowElapsed
+        pendingTrialModule = normModule
         getApplication<Application>()
             .getSharedPreferences(TRIAL_PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .putBoolean(KEY_AWAITING_TELEGRAM_TRIAL, true)
             .putLong(KEY_LEFT_APP_ELAPSED_MS, nowElapsed)
+            .putString(KEY_PENDING_TRIAL_MODULE, normModule)
             .commit()
     }
 
@@ -250,6 +272,8 @@ class SubscriptionViewModel @JvmOverloads constructor(
             .getSharedPreferences(TRIAL_PREFS_NAME, Context.MODE_PRIVATE)
         val awaiting = prefs.getBoolean(KEY_AWAITING_TELEGRAM_TRIAL, false)
         val savedLeftAt = prefs.getLong(KEY_LEFT_APP_ELAPSED_MS, 0L)
+        val savedModule = prefs.getString(KEY_PENDING_TRIAL_MODULE, pendingTrialModule)
+            ?: SubscriptionPackage.MODULE_PR_SOCIAL
         val openedAt = if (awaiting && savedLeftAt > 0L) savedLeftAt else pendingTrialOpenedAtMs
         if (openedAt <= 0L) return
 
@@ -258,6 +282,7 @@ class SubscriptionViewModel @JvmOverloads constructor(
         prefs.edit()
             .putBoolean(KEY_AWAITING_TELEGRAM_TRIAL, false)
             .remove(KEY_LEFT_APP_ELAPSED_MS)
+            .remove(KEY_PENDING_TRIAL_MODULE)
             .commit()
 
         if (elapsed < AppConfig.TRIAL_MIN_RETURN_MS) {
@@ -267,26 +292,50 @@ class SubscriptionViewModel @JvmOverloads constructor(
         viewModelScope.launch {
             _isBusy.value = true
             val offset = _state.value.serverTimeOffsetMs
-            val result = repository.activateFourHourTrial(offset)
-            _isBusy.value = false
-            result.onSuccess { expiresAtMs ->
-                val uid = currentUid
-                if (!uid.isNullOrBlank()) {
-                    SubscriptionRepository.refreshSharedUserFromServer(getApplication(), uid)
+            if (savedModule == SubscriptionPackage.MODULE_FAMSUP) {
+                val result = repository.activateFamsUpFourHourTrial(offset)
+                _isBusy.value = false
+                result.onSuccess { expiresAtMs ->
+                    val uid = currentUid
+                    if (!uid.isNullOrBlank()) {
+                        SubscriptionRepository.refreshSharedUserFromServer(getApplication(), uid)
+                    }
+                    val remaining = (expiresAtMs - (System.currentTimeMillis() + offset)).coerceAtLeast(0L)
+                    _state.value = _state.value.copy(
+                        deviceFamsUpTrialClaimed = true,
+                        hasUsedTrialFamsUp = true,
+                        isFamsUpPlanActive = remaining > 0L,
+                        famsUpPlanStatus = "trial",
+                        activeFamsUpPackageName = "FamsUp 4-Hour Free Trial",
+                        famsUpExpiresAtMs = expiresAtMs,
+                        famsUpRemainingTimeMs = remaining
+                    )
+                    _actionMessage.value = "FamsUpTasks 4-Hour Free Trial activated!"
+                }.onFailure { err ->
+                    _actionMessage.value = err.localizedMessage ?: "Unable to activate FamsUpTasks trial."
                 }
-                val remaining = (expiresAtMs - (System.currentTimeMillis() + offset)).coerceAtLeast(0L)
-                _state.value = _state.value.copy(
-                    deviceTrialClaimed = true,
-                    hasUsedTrial = true,
-                    isPlanActive = remaining > 0L,
-                    planStatus = "trial",
-                    activePackageName = "4-Hour Free Trial",
-                    expiresAtMs = expiresAtMs,
-                    remainingTimeMs = remaining
-                )
-                _actionMessage.value = "4-Hour Free Trial activated! Enjoy full PR Social automation."
-            }.onFailure { err ->
-                _actionMessage.value = err.localizedMessage ?: "Unable to activate trial."
+            } else {
+                val result = repository.activateFourHourTrial(offset)
+                _isBusy.value = false
+                result.onSuccess { expiresAtMs ->
+                    val uid = currentUid
+                    if (!uid.isNullOrBlank()) {
+                        SubscriptionRepository.refreshSharedUserFromServer(getApplication(), uid)
+                    }
+                    val remaining = (expiresAtMs - (System.currentTimeMillis() + offset)).coerceAtLeast(0L)
+                    _state.value = _state.value.copy(
+                        deviceTrialClaimed = true,
+                        hasUsedTrial = true,
+                        isPlanActive = remaining > 0L,
+                        planStatus = "trial",
+                        activePackageName = "4-Hour Free Trial",
+                        expiresAtMs = expiresAtMs,
+                        remainingTimeMs = remaining
+                    )
+                    _actionMessage.value = "PR Social 4-Hour Free Trial activated!"
+                }.onFailure { err ->
+                    _actionMessage.value = err.localizedMessage ?: "Unable to activate trial."
+                }
             }
         }
     }
@@ -355,44 +404,53 @@ class SubscriptionViewModel @JvmOverloads constructor(
         if (snap == null) {
             _state.value = _state.value.copy(
                 paymentRequests = lastPayments,
-                syncDiagnostic = "plan=none | exp=0 | now=$trueServerNowMs | err=$errStr"
+                syncDiagnostic = "pr=none | fams=none | now=$trueServerNowMs | err=$errStr"
             )
             return
         }
-        val planTypeStr = snap.planType.ifBlank { "none" }
-        val effectiveExpiryMs = if (snap.isBlocked || snap.isRevoked || snap.planType == "none") 0L else snap.expiresAtMs
-        val diagLine = "plan=$planTypeStr | exp=$effectiveExpiryMs | now=$trueServerNowMs | err=$errStr"
-        val hasUsedTrial = snap.hasUsedTrial || _state.value.deviceTrialClaimed
 
-        if (snap.isBlocked || snap.isRevoked || snap.planType == "none" || effectiveExpiryMs <= 0L) {
-            _state.value = _state.value.copy(
-                isPlanActive = false,
-                planStatus = when {
-                    snap.isBlocked -> "blocked"
-                    snap.isRevoked -> "revoked"
-                    snap.expiresAtMs > 0L -> "expired"
-                    else -> "free"
-                },
-                activePackageName = "Free Tier",
-                expiresAtMs = 0L,
-                remainingTimeMs = 0L,
-                hasUsedTrial = hasUsedTrial,
-                paymentRequests = lastPayments,
-                syncDiagnostic = diagLine
-            )
-            return
+        val prTypeStr = snap.planType.ifBlank { "none" }
+        val famsTypeStr = snap.planTypeFamsUp.ifBlank { "none" }
+        val effectivePrExpiryMs = if (snap.isBlocked || snap.isRevoked || snap.planType == "none") 0L else snap.expiresAtMs
+        val effectiveFamsExpiryMs = if (snap.isBlocked || snap.isFamsUpRevoked || snap.planTypeFamsUp == "none") 0L else snap.expiresAtFamsUpMs
+        val diagLine = "pr=$prTypeStr(${effectivePrExpiryMs}) | fams=$famsTypeStr(${effectiveFamsExpiryMs}) | err=$errStr"
+
+        val hasUsedTrialPr = snap.hasUsedTrial || _state.value.deviceTrialClaimed
+        val hasUsedTrialFams = snap.hasUsedTrialFamsUp || _state.value.deviceFamsUpTrialClaimed
+
+        val prActive = snap.isPrSocialActive(trueServerNowMs)
+        val prRemaining = if (effectivePrExpiryMs > 0L) (effectivePrExpiryMs - trueServerNowMs).coerceAtLeast(0L) else 0L
+        val prStatus = when {
+            snap.isBlocked -> "blocked"
+            snap.isRevoked -> "revoked"
+            prActive -> snap.planStatus
+            effectivePrExpiryMs > 0L -> "expired"
+            else -> "free"
         }
-        val remaining = (effectiveExpiryMs - trueServerNowMs).coerceAtLeast(0L)
-        val active = !snap.isBlocked && !snap.isRevoked && snap.planType != "none" &&
-            trueServerNowMs > 0L && effectiveExpiryMs > trueServerNowMs
+
+        val famsActive = snap.isFamsUpActive(trueServerNowMs)
+        val famsRemaining = if (effectiveFamsExpiryMs > 0L) (effectiveFamsExpiryMs - trueServerNowMs).coerceAtLeast(0L) else 0L
+        val famsStatus = when {
+            snap.isBlocked -> "blocked"
+            snap.isFamsUpRevoked && !famsActive -> "revoked"
+            famsActive -> snap.planStatusFamsUp
+            effectiveFamsExpiryMs > 0L -> "expired"
+            else -> "free"
+        }
 
         _state.value = _state.value.copy(
-            isPlanActive = active,
-            planStatus = if (active) snap.planStatus else if (effectiveExpiryMs > 0L) "expired" else "free",
-            activePackageName = if (active) snap.activePackageName else "Free Tier",
-            expiresAtMs = effectiveExpiryMs,
-            remainingTimeMs = remaining,
-            hasUsedTrial = hasUsedTrial,
+            isPlanActive = prActive,
+            planStatus = prStatus,
+            activePackageName = if (prActive) snap.activePackageName else "Free Tier",
+            expiresAtMs = effectivePrExpiryMs,
+            remainingTimeMs = prRemaining,
+            isFamsUpPlanActive = famsActive,
+            famsUpPlanStatus = famsStatus,
+            activeFamsUpPackageName = if (famsActive) snap.activePackageNameFamsUp else "Free Tier",
+            famsUpExpiresAtMs = effectiveFamsExpiryMs,
+            famsUpRemainingTimeMs = famsRemaining,
+            hasUsedTrial = hasUsedTrialPr,
+            hasUsedTrialFamsUp = hasUsedTrialFams,
             paymentRequests = lastPayments,
             syncDiagnostic = diagLine
         )

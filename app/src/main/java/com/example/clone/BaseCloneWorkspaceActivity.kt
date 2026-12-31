@@ -17,6 +17,7 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.widget.FrameLayout
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -130,7 +131,10 @@ abstract class BaseCloneWorkspaceActivity : ComponentActivity() {
         // Process-first init guard BEFORE creating ANY WebView
         BaseCloneWorkerService.ensureWebViewSuffix(slotId)
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT)
+        )
 
         val svcIntent = Intent(this, CloneSlotsRegistry.workerClass(slotId))
         bindService(svcIntent, connection, Context.BIND_AUTO_CREATE or Context.BIND_IMPORTANT)
@@ -270,10 +274,15 @@ private fun CloneWorkspaceScreen(
             .fillMaxSize()
             .background(ObsidianBackground)
             .then(
-                if (isFullscreen) Modifier
-                else Modifier.windowInsetsPadding(
-                    WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal)
-                )
+                if (isFullscreen) {
+                    Modifier.windowInsetsPadding(
+                        WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
+                    )
+                } else {
+                    Modifier.windowInsetsPadding(
+                        WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal)
+                    )
+                }
             )
     ) {
         // 1. TOP HEADER BAR
@@ -561,7 +570,7 @@ private fun CloneWorkspaceScreen(
                 Row(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.End))
+                        .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.End))
                         .padding(10.dp)
                         .testTag("clone_fullscreen_exit_btn")
                         .minimumInteractiveComponentSize()

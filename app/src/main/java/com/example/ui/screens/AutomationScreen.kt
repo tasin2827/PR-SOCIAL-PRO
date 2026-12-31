@@ -33,9 +33,13 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
@@ -83,8 +87,10 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -94,7 +100,9 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.automation.AutomationPreferences
 import com.example.automation.EngineStatus
+import com.example.automation.SiteExecutionMode
 import com.example.automation.WebViewManager
 import com.example.clone.BaseCloneWorkerService
 import com.example.clone.CloneLiveStatus
@@ -109,6 +117,7 @@ import com.example.clone.MAX_CLONE_SLOTS
 import com.example.config.AppConfig
 import com.example.service.AutomationForegroundService
 import com.example.stats.StatsRepository
+import com.example.subscription.SubscriptionPackage
 import com.example.subscription.SubscriptionViewModel
 import com.example.ui.components.InstagramLogoBadge
 import com.example.ui.components.ObsidianCard
@@ -147,13 +156,16 @@ fun AutomationScreen(
     statsRepo: StatsRepository,
     onStartRequested: (Int) -> Unit,
     onStopRequested: () -> Unit,
-    onRequirePlan: () -> Unit,
+    onRequirePlan: (String) -> Unit,
+    onFullscreenChanged: (Boolean) -> Unit = {},
     onboardingRegistry: OnboardingAnchorRegistry? = null
 ) {
     val subState by subViewModel.state.collectAsStateWithLifecycle()
     val stats by statsRepo.stats.collectAsStateWithLifecycle()
+    val hasAnyActivePlan = subState.isPlanActive || subState.isFamsUpPlanActive
 
-    if (!subState.isPlanActive) {
+    if (!hasAnyActivePlan) {
+        LaunchedEffect(Unit) { onFullscreenChanged(false) }
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -191,7 +203,7 @@ fun AutomationScreen(
                         textAlign = TextAlign.Center
                     )
                     Text(
-                        text = "Activate your 4-Hour Free Trial or a Package on Dashboard to use Automation",
+                        text = "Activate your 4-Hour Free Trial or a PR Social / FamsUp / Combo Package on Dashboard to use Automation",
                         style = MaterialTheme.typography.bodyMedium.copy(color = TextSecondary),
                         textAlign = TextAlign.Center
                     )
@@ -199,7 +211,7 @@ fun AutomationScreen(
                     ShimmerGradientButton(
                         text = "Go to Dashboard",
                         icon = Icons.Filled.Dashboard,
-                        onClick = onRequirePlan,
+                        onClick = { onRequirePlan(SubscriptionPackage.MODULE_PR_SOCIAL) },
                         modifier = Modifier.fillMaxWidth(),
                         testTag = "locked_go_to_dashboard_button"
                     )
@@ -222,13 +234,22 @@ fun AutomationScreen(
     }
 
     val engineState by service.engine.state.collectAsStateWithLifecycle()
+    val famsUpEngineState by service.famsUpEngine.state.collectAsStateWithLifecycle()
     val isAlarmRinging by service.alarmManager.isRinging.collectAsStateWithLifecycle()
     val activeTab by service.webViewManager.activeLiveWebTab.collectAsStateWithLifecycle()
     val isIgViewerOpen by service.webViewManager.isIgViewerOpen.collectAsStateWithLifecycle()
+    val isFamsUpViewerOpen by service.webViewManager.isFamsUpViewerOpen.collectAsStateWithLifecycle()
+    val userTabs by service.webViewManager.userTabs.collectAsStateWithLifecycle()
+    val activeUserTabId by service.webViewManager.activeUserTabId.collectAsStateWithLifecycle()
+    val activeAddressBarUrl by service.webViewManager.activeAddressBarUrl.collectAsStateWithLifecycle()
     val viewerVersion by service.webViewManager.viewerVersion.collectAsStateWithLifecycle()
     val overlayActive by service.overlayActive.collectAsStateWithLifecycle()
 
     val context = LocalContext.current
+    val focusManager = LocalFocusManager.current
+    val automationPrefs = remember { AutomationPreferences.getInstance(context.applicationContext) }
+    val famsUpSettings by automationPrefs.famsUpSettings.collectAsStateWithLifecycle()
+
     var showSingleMainView by remember { mutableStateOf(false) }
     var isFullscreen by remember { mutableStateOf(false) }
     var showCloneManager by remember { mutableStateOf(false) }
@@ -238,6 +259,34 @@ fun AutomationScreen(
     var noticeBanner by remember { mutableStateOf<String?>(null) }
     var settingsSlotId by remember { mutableStateOf<Int?>(null) }
     var deleteTarget by remember { mutableStateOf<CloneProfile?>(null) }
+    var missingModulePrompt by remember { mutableStateOf<String?>(null) }
+    var addressInput by remember { mutableStateOf(activeAddressBarUrl) }
+
+    LaunchedEffect(activeAddressBarUrl) {
+        addressInput = activeAddressBarUrl
+    }
+    LaunchedEffect(showSingleMainView, isFullscreen) {
+        onFullscreenChanged(showSingleMainView && isFullscreen)
+    }
+    DisposableEffect(Unit) {
+        onDispose { onFullscreenChanged(false) }
+    }
+
+    fun tryStartSelectedMainMode(): Boolean {
+        val mode = famsUpSettings.siteMode
+        val needsPr = mode.includesPrSocial() && !subState.isPlanActive
+        val needsFams = mode.includesFamsUp() && !subState.isFamsUpPlanActive
+        if (needsPr || needsFams) {
+            missingModulePrompt = if (needsFams && !needsPr) {
+                SubscriptionPackage.MODULE_FAMSUP
+            } else {
+                SubscriptionPackage.MODULE_PR_SOCIAL
+            }
+            return false
+        }
+        onStartRequested(stats.selectedHours)
+        return true
+    }
 
     var profiles by remember { mutableStateOf(CloneProfileRepository.loadProfiles(context)) }
     var proxies by remember { mutableStateOf<Map<Int, CloneProxyConfig>>(emptyMap()) }
@@ -333,7 +382,9 @@ fun AutomationScreen(
         else showSingleMainView = false
     }
 
-    val isMainRunning = engineState.status != EngineStatus.IDLE
+    val isMainPrRunning = engineState.status != EngineStatus.IDLE
+    val isMainFamsRunning = famsUpEngineState.status != EngineStatus.IDLE
+    val isMainRunning = isMainPrRunning || isMainFamsRunning
     val anyCloneRunning = profiles.any { statuses[it.slotId]?.isRunning == true }
     val anyProfileRunning = isMainRunning || anyCloneRunning
     val totalProfiles = 1 + profiles.size
@@ -464,13 +515,19 @@ fun AutomationScreen(
                                     CloneSlotsRegistry.stopAllClones(context, "Stopped via Stop All")
                                     noticeBanner = "Stopping all running profiles..."
                                 } else {
-                                    onStartRequested(stats.selectedHours)
-                                    profiles.forEach { p ->
-                                        if (statuses[p.slotId]?.isRunning != true) {
-                                            CloneSlotsRegistry.startCloneService(context, p.slotId, stats.selectedHours)
+                                    val startedMain = tryStartSelectedMainMode()
+                                    if (subState.isPlanActive) {
+                                        profiles.forEach { p ->
+                                            if (statuses[p.slotId]?.isRunning != true) {
+                                                CloneSlotsRegistry.startCloneService(context, p.slotId, stats.selectedHours)
+                                            }
                                         }
+                                        if (startedMain) {
+                                            noticeBanner = "Started Main + ${profiles.size} clone(s)"
+                                        }
+                                    } else if (startedMain) {
+                                        noticeBanner = "Started Main (${famsUpSettings.siteMode.shortLabel})"
                                     }
-                                    noticeBanner = "Started Main + ${profiles.size} clone(s)"
                                 }
                                 resumeTick++
                             }
@@ -570,33 +627,49 @@ fun AutomationScreen(
 
             // Dynamic Profile Grid Layout: 1 = Full, 2 = 50/50, 3 = 1+2, 4 = 2×2, 5+ = Scrollable 2-Col (250.dp)
             val mainCardContent: @Composable (Modifier) -> Unit = { cardMod ->
-                val mainStateText = when (engineState.status) {
+                val activeStatus = when {
+                    engineState.status == EngineStatus.PAUSED_LOGIN || engineState.status == EngineStatus.PAUSED_CAPTCHA -> engineState.status
+                    famsUpEngineState.status == EngineStatus.PAUSED_LOGIN || famsUpEngineState.status == EngineStatus.PAUSED_CAPTCHA -> famsUpEngineState.status
+                    isMainRunning -> EngineStatus.RUNNING
+                    else -> EngineStatus.IDLE
+                }
+                val mainStateText = when (activeStatus) {
                     EngineStatus.RUNNING -> "Running"
                     EngineStatus.PAUSED_LOGIN, EngineStatus.PAUSED_CAPTCHA -> "Paused"
                     EngineStatus.IDLE -> "Stopped"
                 }
-                val mainDot = when (engineState.status) {
+                val mainDot = when (activeStatus) {
                     EngineStatus.RUNNING -> EmeraldActive
                     EngineStatus.PAUSED_LOGIN, EngineStatus.PAUSED_CAPTCHA -> AmberWarning
                     EngineStatus.IDLE -> ButtonBlueGlow
                 }
+                val activeFallbackStep = when {
+                    famsUpSettings.siteMode == SiteExecutionMode.FAMSUP_ONLY || (isMainFamsRunning && !isMainPrRunning) ->
+                        famsUpEngineState.stepText
+                    else -> engineState.stepText
+                }
+                val combinedCount = stats.todayIgTasks + stats.todayFamsUpTotalTasks
                 SplitProfileCard(
                     serialBadge = "#0",
                     profileTitle = "Main",
                     statusLabel = mainStateText,
                     dotColor = mainDot,
                     isRunning = isMainRunning,
-                    followsDone = stats.todayIgTasks,
-                    secondaryText = stats.siteBalanceText,
+                    followsDone = combinedCount,
+                    secondaryText = if (famsUpSettings.siteMode == SiteExecutionMode.FAMSUP_ONLY) {
+                        "FamsUp #${stats.todayFamsUpTotalTasks}"
+                    } else {
+                        stats.siteBalanceText
+                    },
                     proxyActive = false,
                     previewBitmap = mainPreview,
-                    fallbackStep = engineState.stepText,
+                    fallbackStep = activeFallbackStep,
                     canDelete = false,
                     canOpenSettings = false,
                     onCardClick = { showSingleMainView = true },
                     onToggleRun = {
                         if (isMainRunning) onStopRequested()
-                        else onStartRequested(stats.selectedHours)
+                        else tryStartSelectedMainMode()
                     },
                     onOpenBig = { showSingleMainView = true },
                     onOpenSettings = {},
@@ -791,7 +864,7 @@ fun AutomationScreen(
         // ============================================================
         // SINGLE INTERACTIVE MAIN (#0) LIVE WEB VIEW (with ← Split Grid)
         // ============================================================
-        val isRunningOrPaused = engineState.status != EngineStatus.IDLE
+        val isRunningOrPaused = isMainRunning
 
         Column(
             modifier = Modifier
@@ -859,7 +932,12 @@ fun AutomationScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier.weight(1f)
                         ) {
-                            val combinedStatus = engineState.status
+                            val combinedStatus = when {
+                                engineState.status == EngineStatus.PAUSED_LOGIN || engineState.status == EngineStatus.PAUSED_CAPTCHA -> engineState.status
+                                famsUpEngineState.status == EngineStatus.PAUSED_LOGIN || famsUpEngineState.status == EngineStatus.PAUSED_CAPTCHA -> famsUpEngineState.status
+                                isMainRunning -> EngineStatus.RUNNING
+                                else -> EngineStatus.IDLE
+                            }
                             val dotColor = when (combinedStatus) {
                                 EngineStatus.RUNNING -> EmeraldActive
                                 EngineStatus.PAUSED_LOGIN, EngineStatus.PAUSED_CAPTCHA -> CrimsonError
@@ -872,15 +950,25 @@ fun AutomationScreen(
                             Spacer(Modifier.width(8.dp))
                             PrBrandBadge(size = 20.dp)
                             Spacer(Modifier.width(8.dp))
+                            val modeTag = when {
+                                isMainPrRunning && isMainFamsRunning -> "PR + FamsUp"
+                                isMainFamsRunning || activeTab == WebViewManager.TAB_FAMSUP_MAIN || activeTab == WebViewManager.TAB_FAMSUP_VIEWER -> "FamsUp"
+                                else -> "IG"
+                            }
+                            val stepLine = when {
+                                activeTab == WebViewManager.TAB_FAMSUP_MAIN || activeTab == WebViewManager.TAB_FAMSUP_VIEWER -> famsUpEngineState.stepText
+                                isMainFamsRunning && !isMainPrRunning -> famsUpEngineState.stepText
+                                else -> engineState.stepText
+                            }
                             Column {
                                 Text(
-                                    text = "IG • ${combinedStatus.label}",
+                                    text = "$modeTag • ${combinedStatus.label}",
                                     style = MaterialTheme.typography.labelLarge.copy(color = TextPrimary),
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 Text(
-                                    text = engineState.stepText,
+                                    text = stepLine,
                                     style = MaterialTheme.typography.bodySmall.copy(color = TextSecondary),
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
@@ -890,16 +978,18 @@ fun AutomationScreen(
                         Spacer(Modifier.width(8.dp))
                         Column(horizontalAlignment = Alignment.End) {
                             Text(
-                                text = stats.siteBalanceText,
+                                text = "PR #${stats.todayIgTasks} • FU #${stats.todayFamsUpTotalTasks}",
                                 style = MaterialTheme.typography.labelLarge.copy(
                                     color = SunsetGold,
                                     fontFeatureSettings = TabularNumericStyle.fontFeatureSettings
                                 )
                             )
+                            val remMs = engineState.remainingTimerMs.takeIf { it > 0L } ?: famsUpEngineState.remainingTimerMs
+                            val isInfinite = engineState.isNonStop || famsUpEngineState.isNonStop
                             val timerLabel = when {
                                 !isRunningOrPaused -> if (stats.selectedHours < 0) "Non-Stop ∞" else "${stats.selectedHours}H Timer"
-                                engineState.isNonStop -> "24/7 ∞"
-                                else -> formatCountdown(engineState.remainingTimerMs)
+                                isInfinite -> "24/7 ∞"
+                                else -> formatCountdown(remMs)
                             }
                             Text(
                                 text = timerLabel,
@@ -912,7 +1002,7 @@ fun AutomationScreen(
                 }
             }
 
-            // Dynamic Browser-Like Tab Strip (PR Social + dynamic closable Instagram viewer tab)
+            // Dynamic Browser-Like Tab Strip (PR Social + IG + FamsUpTasks + FamsUp Web + + New Tabs)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -922,10 +1012,10 @@ fun AutomationScreen(
             ) {
                 DynamicBrowserTabPill(
                     label = "PR Social",
-                    selected = activeTab == 0,
+                    selected = activeTab == WebViewManager.TAB_PR_MAIN,
                     closable = false,
                     badge = { PrBrandBadge(size = 16.dp) },
-                    onSelect = { service.webViewManager.activeLiveWebTab.value = 0 },
+                    onSelect = { service.webViewManager.selectTab(WebViewManager.TAB_PR_MAIN) },
                     onClose = {},
                     testTag = "live_web_tab_ig_main",
                     modifier = Modifier.onboardingAnchor(onboardingRegistry, OnboardingAnchorKeys.LIVE_TAB_PR_SOCIAL)
@@ -933,14 +1023,61 @@ fun AutomationScreen(
                 if (isIgViewerOpen) {
                     DynamicBrowserTabPill(
                         label = "Instagram",
-                        selected = activeTab == 1,
+                        selected = activeTab == WebViewManager.TAB_IG_VIEWER,
                         closable = true,
                         badge = { InstagramLogoBadge(size = 16.dp) },
-                        onSelect = { service.webViewManager.activeLiveWebTab.value = 1 },
+                        onSelect = { service.webViewManager.selectTab(WebViewManager.TAB_IG_VIEWER) },
                         onClose = { service.webViewManager.closeViewerTab("IG") },
                         testTag = "live_web_tab_ig_viewer"
                     )
                 }
+                DynamicBrowserTabPill(
+                    label = "FamsUp",
+                    selected = activeTab == WebViewManager.TAB_FAMSUP_MAIN,
+                    closable = false,
+                    badge = { FamsBrandMiniBadge(size = 16.dp) },
+                    onSelect = { service.webViewManager.openFamsUpMainTab() },
+                    onClose = {},
+                    testTag = "live_web_tab_famsup_main"
+                )
+                if (isFamsUpViewerOpen) {
+                    DynamicBrowserTabPill(
+                        label = "FamsUp Web",
+                        selected = activeTab == WebViewManager.TAB_FAMSUP_VIEWER,
+                        closable = true,
+                        badge = { FamsBrandMiniBadge(size = 16.dp) },
+                        onSelect = { service.webViewManager.selectTab(WebViewManager.TAB_FAMSUP_VIEWER) },
+                        onClose = { service.webViewManager.closeFamsUpViewerTab() },
+                        testTag = "live_web_tab_famsup_viewer"
+                    )
+                }
+
+                userTabs.forEach { tabItem ->
+                    DynamicBrowserTabPill(
+                        label = tabItem.title.ifBlank { "Tab" },
+                        selected = activeTab == WebViewManager.TAB_USER_BROWSER && activeUserTabId == tabItem.id,
+                        closable = true,
+                        badge = {
+                            Icon(
+                                imageVector = Icons.Filled.Public,
+                                contentDescription = null,
+                                tint = ButtonBlueGlow,
+                                modifier = Modifier.size(14.dp)
+                            )
+                        },
+                        onSelect = { service.webViewManager.selectUserTab(tabItem.id) },
+                        onClose = { service.webViewManager.closeUserTab(tabItem.id) },
+                        testTag = "live_web_user_tab_${tabItem.id}"
+                    )
+                }
+
+                ShimmerGradientButton(
+                    text = "",
+                    icon = Icons.Filled.Add,
+                    onClick = { service.webViewManager.createNewUserTab() },
+                    minHeight = 40.dp,
+                    testTag = "live_web_new_tab_btn"
+                )
 
                 Box(
                     modifier = Modifier.onboardingAnchor(onboardingRegistry, OnboardingAnchorKeys.LIVE_LOGIN_BUTTONS)
@@ -957,26 +1094,14 @@ fun AutomationScreen(
                 ShimmerGradientButton(
                     text = "",
                     icon = Icons.Filled.Home,
-                    onClick = {
-                        if (activeTab == 1) {
-                            service.webViewManager.loadInViewerTab(AppConfig.INSTAGRAM_LOGIN_URL)
-                        } else {
-                            service.webViewManager.loadInMainTab(AppConfig.TARGET_URL)
-                        }
-                    },
+                    onClick = { service.webViewManager.goHomeInActiveTab() },
                     minHeight = 40.dp,
                     testTag = "live_web_home"
                 )
                 ShimmerGradientButton(
                     text = "",
                     icon = Icons.Filled.Refresh,
-                    onClick = {
-                        if (activeTab == 1) {
-                            service.webViewManager.viewerWebView.reload()
-                        } else {
-                            service.webViewManager.mainWebView.reload()
-                        }
-                    },
+                    onClick = { service.webViewManager.reloadActiveTab() },
                     minHeight = 40.dp,
                     testTag = "live_web_reload"
                 )
@@ -989,7 +1114,72 @@ fun AutomationScreen(
                 )
             }
 
-            // Strictly isolated Zero-Blink PersistentWebViewHost (PR Social + Instagram viewer)
+            if (!isFullscreen) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    OutlinedTextField(
+                        value = addressInput,
+                        onValueChange = { addressInput = it },
+                        singleLine = true,
+                        placeholder = {
+                            Text(
+                                text = "Enter URL or search Google...",
+                                style = MaterialTheme.typography.bodySmall.copy(color = TextMuted)
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Filled.Public,
+                                contentDescription = "Website address",
+                                tint = ButtonBlueGlow,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        },
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
+                        keyboardActions = KeyboardActions(
+                            onGo = {
+                                focusManager.clearFocus()
+                                service.webViewManager.loadUrlOrSearchInActiveTab(addressInput)
+                            }
+                        ),
+                        textStyle = MaterialTheme.typography.bodySmall.copy(color = TextPrimary),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = ButtonBlueGlow,
+                            unfocusedBorderColor = ChipSlateBorder,
+                            focusedContainerColor = ObsidianCardSolid,
+                            unfocusedContainerColor = ObsidianCardSolid,
+                            focusedTextColor = TextPrimary,
+                            unfocusedTextColor = TextPrimary
+                        ),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("live_web_address_bar")
+                    )
+                    IconButton(
+                        onClick = {
+                            focusManager.clearFocus()
+                            service.webViewManager.loadUrlOrSearchInActiveTab(addressInput)
+                        },
+                        modifier = Modifier
+                            .testTag("live_web_address_go_btn")
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(DashboardCardColor)
+                            .border(1.dp, ButtonBlueLight.copy(alpha = 0.7f), RoundedCornerShape(12.dp))
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.ArrowForward,
+                            contentDescription = "Navigate URL",
+                            tint = ButtonBlueGlow
+                        )
+                    }
+                }
+            }
+
+            // Strictly isolated Zero-Blink PersistentWebViewHost (PR Social + Instagram + FamsUp + User Tabs)
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1000,15 +1190,54 @@ fun AutomationScreen(
                 PersistentWebViewHost(
                     webViewManager = service.webViewManager,
                     activeTab = activeTab,
+                    activeUserTabId = activeUserTabId,
                     viewerVersion = viewerVersion,
                     overlayActive = overlayActive,
                     modifier = Modifier.fillMaxSize()
                 )
+
+                if (isFullscreen) {
+                    Row(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(10.dp)
+                            .testTag("live_web_exit_fullscreen_pill")
+                            .minimumInteractiveComponentSize()
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(ObsidianCardSolid.copy(alpha = 0.82f))
+                            .border(1.dp, ButtonBlueLight.copy(alpha = 0.7f), RoundedCornerShape(999.dp))
+                            .clickable { isFullscreen = false }
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.FullscreenExit,
+                            contentDescription = "Exit Fullscreen",
+                            tint = ButtonBlueGlow,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = "Exit Fullscreen",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                color = TextPrimary,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        )
+                    }
+                }
             }
         }
     }
 
     if (isAlarmRinging) {
+        val alarmText = if (famsUpEngineState.status == EngineStatus.PAUSED_LOGIN ||
+            famsUpEngineState.status == EngineStatus.PAUSED_CAPTCHA
+        ) {
+            famsUpEngineState.stepText
+        } else {
+            engineState.stepText
+        }
         AlertDialog(
             onDismissRequest = {},
             containerColor = ObsidianCardSolid,
@@ -1016,7 +1245,7 @@ fun AutomationScreen(
             title = { Text("Action Required / Captcha Alert", color = TextPrimary) },
             text = {
                 Text(
-                    engineState.stepText,
+                    alarmText,
                     style = MaterialTheme.typography.bodyMedium.copy(color = TextPrimary)
                 )
             },
@@ -1024,9 +1253,47 @@ fun AutomationScreen(
                 ShimmerGradientButton(
                     text = "Stop Alarm & Resume",
                     onClick = {
-                        service.engine.resumeAfterUserAction()
+                        if (engineState.status == EngineStatus.PAUSED_LOGIN || engineState.status == EngineStatus.PAUSED_CAPTCHA) {
+                            service.engine.resumeAfterUserAction()
+                        }
+                        if (famsUpEngineState.status == EngineStatus.PAUSED_LOGIN || famsUpEngineState.status == EngineStatus.PAUSED_CAPTCHA) {
+                            service.famsUpEngine.resumeAfterUserAction()
+                        }
+                        if (engineState.status == EngineStatus.IDLE && famsUpEngineState.status == EngineStatus.IDLE) {
+                            service.alarmManager.stopAlarm()
+                        }
                     }
                 )
+            }
+        )
+    }
+
+    missingModulePrompt?.let { neededModule ->
+        val modLabel = if (neededModule == SubscriptionPackage.MODULE_FAMSUP) "FamsUpTasks" else "PR Social"
+        AlertDialog(
+            onDismissRequest = { missingModulePrompt = null },
+            containerColor = ObsidianCardSolid,
+            icon = { Icon(Icons.Filled.Lock, contentDescription = null, tint = SunsetGold) },
+            title = { Text("$modLabel Plan Required", color = TextPrimary, fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    "Your selected mode (${famsUpSettings.siteMode.label}) requires an active $modLabel or Combo package.",
+                    style = MaterialTheme.typography.bodyMedium.copy(color = TextSecondary)
+                )
+            },
+            confirmButton = {
+                ShimmerGradientButton(
+                    text = "Get $modLabel Plan",
+                    onClick = {
+                        missingModulePrompt = null
+                        onRequirePlan(neededModule)
+                    }
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = { missingModulePrompt = null }) {
+                    Text("Cancel", color = TextSecondary)
+                }
             }
         )
     }
@@ -1505,9 +1772,29 @@ private fun DynamicBrowserTabPill(
 }
 
 @Composable
+private fun FamsBrandMiniBadge(size: androidx.compose.ui.unit.Dp = 16.dp) {
+    Box(
+        modifier = Modifier
+            .size(size)
+            .clip(CircleShape)
+            .background(SunsetGold.copy(alpha = 0.24f))
+            .border(1.dp, SunsetGold, CircleShape),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = "F",
+            color = SunsetGold,
+            fontSize = (size.value * 0.62f).sp,
+            fontWeight = FontWeight.ExtraBold
+        )
+    }
+}
+
+@Composable
 fun PersistentWebViewHost(
     webViewManager: WebViewManager,
     activeTab: Int,
+    activeUserTabId: String? = null,
     viewerVersion: Int,
     overlayActive: Boolean,
     modifier: Modifier = Modifier
@@ -1556,12 +1843,14 @@ fun PersistentWebViewHost(
                 wv.isFocusableInTouchMode = true
             }
             webViewManager.syncActiveTabPresentation(container)
+            val activeView = webViewManager.currentActiveWebView()
             if (reattached) {
-                val activeView = if (activeTab == 1) webViewManager.viewerWebView else webViewManager.mainWebView
                 webViewManager.syncVisibleViewport(activeView, container)
             }
             @Suppress("UNUSED_EXPRESSION")
             activeTab
+            @Suppress("UNUSED_EXPRESSION")
+            activeUserTabId
             @Suppress("UNUSED_EXPRESSION")
             viewerVersion
             @Suppress("UNUSED_EXPRESSION")

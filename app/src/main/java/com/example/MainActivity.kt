@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
@@ -14,6 +15,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -121,6 +123,7 @@ import com.example.auth.AuthViewModel
 import com.example.auth.DeviceMismatchException
 import com.example.auth.UserSecurityStatus
 import com.example.automation.AutomationPreferences
+import com.example.automation.FamsUpMediaHelper
 import com.example.service.AutomationForegroundService
 import com.example.stats.StatsRepository
 import com.example.subscription.SubscriptionRepository
@@ -180,7 +183,11 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+        )
+        FamsUpMediaHelper.setHostActivity(this)
 
         com.example.service.StopDiagnostics.captureHistoricalExitIfUnexpected(
             context = this,
@@ -262,6 +269,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        FamsUpMediaHelper.setHostActivity(this)
         boundServiceState?.setAppForegroundState(isScreenInteractive())
     }
 
@@ -278,6 +286,9 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        if (FamsUpMediaHelper.getHostActivity() === this) {
+            FamsUpMediaHelper.setHostActivity(null)
+        }
         if (AutomationForegroundService.isServiceRunning ||
             boundServiceState?.isAnyEngineRunning() == true ||
             AutomationForegroundService.isPersistedRunning(this)
@@ -533,7 +544,7 @@ private fun PRSocialAppRoot(
                     }
                     Spacer(Modifier.size(16.dp))
                     Text(
-                        text = "PR Social Pro",
+                        text = "PR-Fams Pro",
                         style = MaterialTheme.typography.headlineSmall.copy(
                             fontFamily = com.example.ui.theme.PlusJakartaFamily,
                             color = TextPrimary,
@@ -701,10 +712,13 @@ private fun MainAuthenticatedShell(
     val statsRepo = remember { StatsRepository.getInstance(context.applicationContext) }
     val automationPrefs = remember { AutomationPreferences.getInstance(context.applicationContext) }
     val humanTouchSettings by automationPrefs.settings.collectAsStateWithLifecycle()
+    val famsUpSettings by automationPrefs.famsUpSettings.collectAsStateWithLifecycle()
+    val hasAnyActivePlan = subState.isPlanActive || subState.isFamsUpPlanActive
 
     var showMoreMenu by remember { mutableStateOf(false) }
     var showHumanTouchDialog by remember { mutableStateOf(false) }
     var showDeveloperDialog by remember { mutableStateOf(false) }
+    var isAutomationFullscreen by remember { mutableStateOf(false) }
 
     LaunchedEffect(uid) {
         subViewModel.bindUser(uid)
@@ -723,36 +737,88 @@ private fun MainAuthenticatedShell(
     }
 
     var selectedTab by remember { mutableIntStateOf(0) }
+    LaunchedEffect(selectedTab) {
+        if (selectedTab != 1) {
+            isAutomationFullscreen = false
+        }
+    }
+
+    var pendingFileChooserCb by remember { mutableStateOf<((Array<Uri>?) -> Unit)?>(null) }
+    val manualFilePickerLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.GetContent()
+    ) { uri ->
+        val cb = pendingFileChooserCb
+        pendingFileChooserCb = null
+        cb?.invoke(if (uri != null) arrayOf(uri) else null)
+    }
+    DisposableEffect(service) {
+        val wvm = service?.webViewManager
+        if (wvm != null) {
+            wvm.manualFileChooserHandler = { cb, _ ->
+                pendingFileChooserCb?.invoke(null)
+                pendingFileChooserCb = cb
+                try {
+                    manualFilePickerLauncher.launch("image/*")
+                    true
+                } catch (_: Exception) {
+                    pendingFileChooserCb = null
+                    false
+                }
+            }
+        }
+        onDispose {
+            if (wvm != null) {
+                wvm.manualFileChooserHandler = null
+            }
+            pendingFileChooserCb?.invoke(null)
+            pendingFileChooserCb = null
+        }
+    }
+
     val onboardingRegistry = remember { OnboardingAnchorRegistry() }
     var showOnboarding by remember(uid) {
         mutableStateOf(!OnboardingPreferences.isCompleted(context))
     }
     var onboardingStep by remember(uid) { mutableIntStateOf(0) }
 
-    LaunchedEffect(showOnboarding, onboardingStep, subState.isPlanActive) {
+    LaunchedEffect(showOnboarding, onboardingStep, hasAnyActivePlan) {
         if (showOnboarding) {
             val targetTab = ONBOARDING_STEPS.getOrNull(onboardingStep)?.preferredTab ?: 0
-            selectedTab = if (targetTab == 1 && !subState.isPlanActive) 0 else targetTab
+            selectedTab = if (targetTab == 1 && !hasAnyActivePlan) 0 else targetTab
         }
     }
 
-    LaunchedEffect(subState.isPlanActive, subState.planStatus, selectedTab) {
-        if (!subState.isPlanActive && selectedTab == 1) {
+    LaunchedEffect(
+        subState.isPlanActive,
+        subState.isFamsUpPlanActive,
+        subState.planStatus,
+        subState.famsUpPlanStatus,
+        famsUpSettings.siteMode,
+        selectedTab
+    ) {
+        if (!hasAnyActivePlan && selectedTab == 1) {
             selectedTab = 0
         }
-        if (!subState.isPlanActive && (subState.planStatus == "revoked" || subState.planStatus == "blocked")) {
+        val prNeedsStop = famsUpSettings.siteMode.includesPrSocial() &&
+            !subState.isPlanActive &&
+            (subState.planStatus == "revoked" || subState.planStatus == "blocked")
+        val famsNeedsStop = famsUpSettings.siteMode.includesFamsUp() &&
+            !subState.isFamsUpPlanActive &&
+            (subState.famsUpPlanStatus == "revoked" || subState.famsUpPlanStatus == "blocked")
+        val isBlockedAccount = subState.planStatus == "blocked" || subState.famsUpPlanStatus == "blocked"
+        if (isBlockedAccount || prNeedsStop || famsNeedsStop) {
             val sharedSnap = SubscriptionRepository.sharedPlanState.value
             if (sharedSnap != null && sharedSnap.uid == uid && !sharedSnap.isFromCache &&
                 (AutomationForegroundService.isServiceRunning ||
                     service?.isAnyEngineRunning() == true ||
                     AutomationForegroundService.isPersistedRunning(context))
             ) {
-                val reason = if (subState.planStatus == "blocked") {
+                val reason = if (isBlockedAccount) {
                     "Account blocked by Admin"
                 } else {
                     "Subscription revoked by Admin"
                 }
-                val stopType = if (subState.planStatus == "blocked") {
+                val stopType = if (isBlockedAccount) {
                     AutomationForegroundService.StopReason.ACCOUNT_BANNED_OR_SESSION_REPLACED_VERIFIED
                 } else {
                     AutomationForegroundService.StopReason.SUBSCRIPTION_EXPIRED_VERIFIED
@@ -817,13 +883,14 @@ private fun MainAuthenticatedShell(
         Triple("Dashboard", Icons.Filled.Dashboard, "nav_dashboard"),
         Triple(
             "Automation",
-            if (subState.isPlanActive) Icons.Filled.PlayCircle else Icons.Filled.Lock,
+            if (hasAnyActivePlan) Icons.Filled.PlayCircle else Icons.Filled.Lock,
             "nav_automation"
         ),
         Triple("Wallet", Icons.Filled.AccountBalanceWallet, "nav_wallet"),
         Triple("Stats", Icons.Filled.BarChart, "nav_stats"),
         Triple("Settings", Icons.Filled.Settings, "nav_settings")
     )
+    val inAutomationFullscreen = selectedTab == 1 && isAutomationFullscreen
 
     Box(modifier = Modifier.fillMaxSize()) {
         if (allowHiddenHost && selectedTab != 1 && service != null && !overlayActive && isLifecycleInForeground) {
@@ -837,8 +904,13 @@ private fun MainAuthenticatedShell(
 
         Scaffold(
         containerColor = ObsidianBackground,
-        contentWindowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal),
+        contentWindowInsets = if (inAutomationFullscreen) {
+            WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Top)
+        } else {
+            WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal)
+        },
         topBar = {
+            if (!inAutomationFullscreen) {
             Surface(color = ObsidianCardSolid) {
                 Column(modifier = Modifier.fillMaxWidth()) {
                     Row(
@@ -859,7 +931,7 @@ private fun MainAuthenticatedShell(
                             Spacer(Modifier.width(10.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "PR Social Pro",
+                                    text = "PR-Fams Pro",
                                     style = MaterialTheme.typography.titleMedium.copy(
                                         color = TextPrimary,
                                         fontWeight = FontWeight.Bold
@@ -868,8 +940,11 @@ private fun MainAuthenticatedShell(
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 val planLabel = when {
-                                    subState.isPlanActive && subState.planStatus == "trial" -> "4H TRIAL"
-                                    subState.isPlanActive -> "PRO ACTIVE"
+                                    subState.isPlanActive && subState.isFamsUpPlanActive -> "DUAL ACTIVE"
+                                    subState.isPlanActive && subState.planStatus == "trial" -> "PR 4H TRIAL"
+                                    subState.isPlanActive -> "PR ACTIVE"
+                                    subState.isFamsUpPlanActive && subState.famsUpPlanStatus == "trial" -> "FAMSUP TRIAL"
+                                    subState.isFamsUpPlanActive -> "FAMSUP ACTIVE"
                                     else -> "FREE TIER"
                                 }
                                 val badgeText = if (humanTouchSettings.humanTouchEnabled) {
@@ -878,7 +953,7 @@ private fun MainAuthenticatedShell(
                                     planLabel
                                 }
                                 val badgeColor = when {
-                                    subState.isPlanActive -> EmeraldActive
+                                    hasAnyActivePlan -> EmeraldActive
                                     humanTouchSettings.humanTouchEnabled -> ButtonBlueGlow
                                     else -> TextMuted
                                 }
@@ -1065,8 +1140,10 @@ private fun MainAuthenticatedShell(
                     HorizontalDivider(color = ButtonBlueLight.copy(alpha = 0.22f))
                 }
             }
+            }
         },
         bottomBar = {
+            if (!inAutomationFullscreen) {
             NavigationBar(containerColor = ObsidianCard) {
                 navItems.forEachIndexed { index, (label, icon, tag) ->
                     val isSelected = selectedTab == index
@@ -1136,6 +1213,7 @@ private fun MainAuthenticatedShell(
                     )
                 }
             }
+            }
         }
     ) { innerPadding ->
         Box(
@@ -1159,7 +1237,10 @@ private fun MainAuthenticatedShell(
                         userName = displayName,
                         service = service,
                         onStartRequested = { hours ->
-                            if (subState.isPlanActive) onStartAutomation(hours)
+                            val mode = famsUpSettings.siteMode
+                            val canStartSelected = (mode.includesPrSocial() && subState.isPlanActive) ||
+                                (mode.includesFamsUp() && subState.isFamsUpPlanActive)
+                            if (canStartSelected) onStartAutomation(hours)
                         },
                         onStopRequested = {
                             onStopAutomation(
@@ -1168,7 +1249,7 @@ private fun MainAuthenticatedShell(
                             )
                         },
                         onGoToAutomation = {
-                            if (subState.isPlanActive) selectedTab = 1
+                            if (hasAnyActivePlan) selectedTab = 1
                         },
                         onboardingRegistry = onboardingRegistry
                     )
@@ -1183,7 +1264,13 @@ private fun MainAuthenticatedShell(
                                 AutomationForegroundService.StopReason.USER_MANUAL_STOP
                             )
                         },
-                        onRequirePlan = { selectedTab = 0 },
+                        onRequirePlan = { module ->
+                            subViewModel.selectPackageModule(module)
+                            selectedTab = 0
+                        },
+                        onFullscreenChanged = { fs ->
+                            isAutomationFullscreen = fs
+                        },
                         onboardingRegistry = onboardingRegistry
                     )
                     2 -> WalletScreen(walletViewModel = walletViewModel)

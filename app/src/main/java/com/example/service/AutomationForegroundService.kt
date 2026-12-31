@@ -38,7 +38,11 @@ import androidx.core.content.ContextCompat
 import com.example.MainActivity
 import com.example.R
 import com.example.alarm.CaptchaAlarmManager
+import com.example.automation.AutomationPreferences
+import com.example.automation.FamsUpEngine
+import com.example.automation.FamsUpMediaHelper
 import com.example.automation.PrSocialEngine
+import com.example.automation.SiteExecutionMode
 import com.example.automation.WebViewManager
 import com.example.config.FirebaseBootstrap
 import com.example.proxy.ProxyManager
@@ -96,6 +100,8 @@ class AutomationForegroundService : Service() {
         private set
     lateinit var engine: PrSocialEngine
         private set
+    lateinit var famsUpEngine: FamsUpEngine
+        private set
 
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiHighPerfLock: WifiManager.WifiLock? = null
@@ -130,6 +136,10 @@ class AutomationForegroundService : Service() {
     private var verifiedExpiresAtMs: Long = 0L
     @Volatile
     private var verifiedStatus: String? = null
+    @Volatile
+    private var verifiedFamsUpExpiresAtMs: Long = 0L
+    @Volatile
+    private var verifiedFamsUpStatus: String? = null
     @Volatile
     private var lastNotificationUpdateMs: Long = 0L
     @Volatile
@@ -190,12 +200,19 @@ class AutomationForegroundService : Service() {
         StopDiagnostics.recordEvent(this, "SERVICE_CREATE")
         acquireWakeLocks()
         createNotificationChannel()
-        promoteToForeground("PR Social Pro 24/7 Host Ready")
+        promoteToForeground("PR-Fams Pro 24/7 Host Ready")
         ensureFirebaseInitialized()
         webViewManager = WebViewManager(this)
         proxyManager = ProxyManager(this)
         alarmManager = CaptchaAlarmManager(this)
         engine = PrSocialEngine(
+            context = this,
+            webViewManager = webViewManager,
+            alarmManager = alarmManager,
+            scope = serviceScope,
+            shouldKeepRunningExternal = { isPersistedRunning(this) }
+        )
+        famsUpEngine = FamsUpEngine(
             context = this,
             webViewManager = webViewManager,
             alarmManager = alarmManager,
@@ -304,21 +321,21 @@ class AutomationForegroundService : Service() {
             )
             return AutoResumeResult.EXPIRED
         }
-        if (engine.isRunning() || !autoResumeGuard.compareAndSet(false, true)) {
+        if (isAnyEngineRunning() || !autoResumeGuard.compareAndSet(false, true)) {
             return AutoResumeResult.ALREADY_RUNNING
         }
-        promoteToForeground("PR Social Pro 24/7 Active")
+        promoteToForeground("PR-Fams Pro 24/7 Active")
         acquireWakeLocks()
         StopDiagnostics.recordEvent(this, "AUTO_RESUME_AFTER_OS_KILL", "$trigger isNonStop=$isNonStop")
         StatsRepository.getInstance(this)
-            .appendLog("Service restarted by system ($trigger) — resuming 24/7 Instagram automation")
+            .appendLog("Service restarted by system ($trigger) — resuming 24/7 automation")
         launchRunPipeline(isNonStop = isNonStop, endAtMs = savedEndAtMs)
         return AutoResumeResult.RESUMED
     }
 
     private fun launchRunPipeline(isNonStop: Boolean, endAtMs: Long) {
         autoResumeGuard.set(true)
-        startForegroundNotification("Starting PR Social Pro...")
+        startForegroundNotification("Starting PR-Fams Pro...")
         acquireWakeLocks()
         startSilentMediaKeepAlive()
         webViewManager.setLowMemoryAutomationMode(true)
@@ -328,6 +345,7 @@ class AutomationForegroundService : Service() {
         if (activeUid != monitoredUid || subscriptionMonitorJob == null) {
             startSubscriptionMonitor(activeUid)
         }
+        val selectedSiteMode = AutomationPreferences.getInstance(this).famsUpSettings.value.siteMode
         serviceScope.launch {
             var proxyReady = false
             while (isActive && isPersistedRunning(this@AutomationForegroundService)) {
@@ -352,7 +370,17 @@ class AutomationForegroundService : Service() {
                     autoResumeGuard.set(false)
                     return@launch
                 }
-                engine.start()
+                val snap = SubscriptionRepository.sharedPlanState.value
+                val now = trueServerNowMs().takeIf { it > 0L } ?: System.currentTimeMillis()
+                val allowPr = snap == null || !snap.exists || snap.isFromCache || snap.isPrSocialActive(now)
+                val allowFams = snap == null || !snap.exists || snap.isFromCache || snap.isFamsUpActive(now)
+
+                if (selectedSiteMode.includesPrSocial() && allowPr) {
+                    engine.start()
+                }
+                if (selectedSiteMode.includesFamsUp() && allowFams) {
+                    famsUpEngine.start()
+                }
                 autoResumeGuard.set(false)
                 if (!isAppInForeground || !isScreenInteractive()) {
                     attachFullViewport1PxOverlayHost()
@@ -361,7 +389,7 @@ class AutomationForegroundService : Service() {
         }
     }
 
-    fun isAnyEngineRunning(): Boolean = engine.isRunning()
+    fun isAnyEngineRunning(): Boolean = engine.isRunning() || famsUpEngine.isRunning()
 
     fun setAppForegroundState(inForeground: Boolean) {
         if (Looper.myLooper() != Looper.getMainLooper()) {
@@ -410,11 +438,13 @@ class AutomationForegroundService : Service() {
         cancelResurrectionAlarm()
         countdownJob?.cancel()
         stopSilentMediaKeepAlive()
+        FamsUpMediaHelper.pendingProofUploadUri.set(null)
         if (::webViewManager.isInitialized) {
             webViewManager.setLowMemoryAutomationMode(false)
             webViewManager.setMainBackgroundMode(false)
         }
-        engine.stopEngine(cleanReason)
+        if (::engine.isInitialized) engine.stopEngine(cleanReason)
+        if (::famsUpEngine.isInitialized) famsUpEngine.stopEngine(cleanReason)
         removeOverlayHost()
         releaseWakeLocks()
         isServiceRunning = false
@@ -440,13 +470,20 @@ class AutomationForegroundService : Service() {
 
     private fun buildCombinedStatusLine(): String {
         val snap = StatsRepository.getInstance(this).stats.value
-        return "IG: ${snap.todayIgTasks} | ${engine.state.value.stepText}"
+        val prOn = ::engine.isInitialized && engine.isRunning()
+        val famsOn = ::famsUpEngine.isInitialized && famsUpEngine.isRunning()
+        return when {
+            prOn && famsOn -> "PR: ${snap.todayIgTasks} | FamsUp: ${snap.todayFamsUpTotalTasks}"
+            famsOn -> "FamsUp: ${snap.todayFamsUpTotalTasks} | ${famsUpEngine.state.value.stepText}"
+            else -> "IG: ${snap.todayIgTasks} | ${engine.state.value.stepText}"
+        }
     }
 
     private fun startHourCountdownUntil(isNonStop: Boolean, endAtMs: Long) {
         countdownJob?.cancel()
         if (isNonStop) {
             engine.updateCountdownState(0L, isNonStop = true)
+            famsUpEngine.updateCountdownState(0L, isNonStop = true)
             updateNotification("Running 24/7 Non-Stop • ${buildCombinedStatusLine()}")
             countdownJob = serviceScope.launch {
                 while (isActive) {
@@ -463,6 +500,7 @@ class AutomationForegroundService : Service() {
                 val now = System.currentTimeMillis()
                 val left = (endAtMs - now).coerceAtLeast(0L)
                 engine.updateCountdownState(left, isNonStop = false)
+                famsUpEngine.updateCountdownState(left, isNonStop = false)
                 updateNotification("${formatDuration(left)} left • ${buildCombinedStatusLine()}")
                 if (endAtMs > 0L && now >= endAtMs) {
                     launch(Dispatchers.Main) {
@@ -600,6 +638,8 @@ class AutomationForegroundService : Service() {
         monitoredUid = uid
         verifiedExpiresAtMs = 0L
         verifiedStatus = null
+        verifiedFamsUpExpiresAtMs = 0L
+        verifiedFamsUpStatus = null
         if (uid.isNullOrBlank()) {
             SubscriptionRepository.stopSharedUserListener()
             return
@@ -636,27 +676,37 @@ class AutomationForegroundService : Service() {
 
                 verifiedStatus = snap.planStatus
                 verifiedExpiresAtMs = snap.expiresAtMs
+                verifiedFamsUpStatus = snap.planStatusFamsUp
+                verifiedFamsUpExpiresAtMs = if (snap.planType.equals("combo", true) && snap.expiresAtMs > snap.expiresAtFamsUpMs) {
+                    snap.expiresAtMs
+                } else {
+                    snap.expiresAtFamsUpMs
+                }
 
                 if (!isAnyEngineRunning() && !isServiceRunning && !isPersistedRunning(this@AutomationForegroundService)) {
                     return@collect
                 }
 
-                // Immediately verify with server when Admin explicitly sets isRevoked or planType == "none"
-                if (snap.isRevoked || snap.planType == "none") {
+                val siteMode = AutomationPreferences.getInstance(this@AutomationForegroundService).famsUpSettings.value.siteMode
+                val prInUse = engine.isRunning() || siteMode.includesPrSocial()
+                val famsInUse = famsUpEngine.isRunning() || siteMode.includesFamsUp()
+
+                val prExplicitlyOff = snap.isRevoked || snap.planType == "none"
+                val famsComboOk = !snap.isRevoked && snap.planType.equals("combo", true)
+                val famsExplicitlyOff = !famsComboOk && (snap.isFamsUpRevoked || snap.planTypeFamsUp == "none")
+
+                val currentServerNow = trueServerNowMs()
+                val prExpired = currentServerNow > 0L && snap.expiresAtMs > 0L && currentServerNow >= snap.expiresAtMs
+                val famsEffectiveExp = if (famsComboOk) maxOf(snap.expiresAtMs, snap.expiresAtFamsUpMs) else snap.expiresAtFamsUpMs
+                val famsExpired = currentServerNow > 0L && famsEffectiveExp > 0L && currentServerNow >= famsEffectiveExp
+
+                val needServerVerify = (prInUse && (prExplicitlyOff || prExpired)) ||
+                    (famsInUse && (famsExplicitlyOff || famsExpired))
+
+                if (needServerVerify) {
                     serviceScope.launch {
                         verifyWithServerBeforeStopping(uid, docRef)
                     }
-                    return@collect
-                }
-
-                val currentServerNow = trueServerNowMs()
-                val isServerExpired = currentServerNow > 0L && snap.expiresAtMs > 0L && currentServerNow >= snap.expiresAtMs
-                if (!isServerExpired) {
-                    return@collect
-                }
-
-                serviceScope.launch {
-                    verifyWithServerBeforeStopping(uid, docRef)
                 }
             }
         }
@@ -669,13 +719,20 @@ class AutomationForegroundService : Service() {
                     syncVerifiedServerOffset(uid)
                 }
                 val serverNow = trueServerNowMs()
-                val expMs = verifiedExpiresAtMs
-                // Guard: NEVER stop if trueServerNowMs == 0L or no verified expiresAt
-                if (serverNow <= 0L || expMs <= 0L) continue
-                if (serverNow >= expMs) {
+                if (serverNow <= 0L) continue
+
+                val siteMode = AutomationPreferences.getInstance(this@AutomationForegroundService).famsUpSettings.value.siteMode
+                val prExp = verifiedExpiresAtMs
+                val famsExp = verifiedFamsUpExpiresAtMs
+                val prCheckDue = (engine.isRunning() || siteMode.includesPrSocial()) && prExp > 0L && serverNow >= prExp
+                val famsCheckDue = (famsUpEngine.isRunning() || siteMode.includesFamsUp()) && famsExp > 0L && serverNow >= famsExp
+
+                if (prCheckDue || famsCheckDue) {
                     syncVerifiedServerOffset(uid)
                     val refreshedNow = trueServerNowMs()
-                    if (refreshedNow > 0L && refreshedNow >= expMs) {
+                    val recheckPr = (engine.isRunning() || siteMode.includesPrSocial()) && prExp > 0L && refreshedNow >= prExp
+                    val recheckFams = (famsUpEngine.isRunning() || siteMode.includesFamsUp()) && famsExp > 0L && refreshedNow >= famsExp
+                    if (refreshedNow > 0L && (recheckPr || recheckFams)) {
                         verifyWithServerBeforeStopping(uid, docRef)
                     }
                 }
@@ -711,31 +768,41 @@ class AutomationForegroundService : Service() {
 
             verifiedStatus = parsed.planStatus
             verifiedExpiresAtMs = parsed.expiresAtMs
-
-            if (parsed.isRevoked || parsed.planType == "none") {
-                if (isAnyEngineRunning() || isServiceRunning || isPersistedRunning(this)) {
-                    val reason = "Subscription revoked by Admin (server verified)"
-                    mainHandler.post {
-                        StatsRepository.getInstance(this@AutomationForegroundService)
-                            .appendLog("$reason — automation stopped", isError = true)
-                        stopAutomationAndService(
-                            reason = reason,
-                            stopReason = StopReason.SUBSCRIPTION_EXPIRED_VERIFIED
-                        )
-                    }
-                }
-                return
+            verifiedFamsUpStatus = parsed.planStatusFamsUp
+            verifiedFamsUpExpiresAtMs = if (parsed.planType.equals("combo", true) && parsed.expiresAtMs > parsed.expiresAtFamsUpMs) {
+                parsed.expiresAtMs
+            } else {
+                parsed.expiresAtFamsUpMs
             }
 
             if (!hasVerifiedServerTime) {
                 syncVerifiedServerOffset(uid)
             }
-            val serverNow = trueServerNowMs()
-            val isServerExpired = serverNow > 0L && parsed.expiresAtMs > 0L && serverNow >= parsed.expiresAtMs
+            val serverNow = trueServerNowMs().takeIf { it > 0L } ?: return
 
-            if (isServerExpired && (isAnyEngineRunning() || isServiceRunning || isPersistedRunning(this))) {
-                val reason = "Subscription expired (server verified)"
-                mainHandler.post {
+            val siteMode = AutomationPreferences.getInstance(this).famsUpSettings.value.siteMode
+            val prActive = parsed.isPrSocialActive(serverNow)
+            val famsActive = parsed.isFamsUpActive(serverNow)
+
+            mainHandler.post {
+                val prWasRunning = engine.isRunning()
+                val famsWasRunning = famsUpEngine.isRunning()
+
+                if (prWasRunning && !prActive) {
+                    engine.stopEngine("PR Social subscription expired/revoked (server verified)")
+                    StatsRepository.getInstance(this@AutomationForegroundService)
+                        .appendLog("PR Social plan inactive — stopped PR Social engine", isError = true)
+                }
+                if (famsWasRunning && !famsActive) {
+                    famsUpEngine.stopEngine("FamsUpTasks subscription expired/revoked (server verified)")
+                    StatsRepository.getInstance(this@AutomationForegroundService)
+                        .appendLog("FamsUpTasks plan inactive — stopped FamsUp engine", isError = true)
+                }
+
+                val canKeepPr = siteMode.includesPrSocial() && prActive
+                val canKeepFams = siteMode.includesFamsUp() && famsActive
+                if (!canKeepPr && !canKeepFams && (isServiceRunning || isPersistedRunning(this@AutomationForegroundService))) {
+                    val reason = "Subscription expired or revoked (server verified)"
                     StatsRepository.getInstance(this@AutomationForegroundService)
                         .appendLog("$reason — automation stopped", isError = true)
                     stopAutomationAndService(
@@ -1246,7 +1313,7 @@ class AutomationForegroundService : Service() {
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle("PR Social Pro • Active")
+            .setContentTitle("PR-Fams Pro • Active")
             .setContentText(content)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
@@ -1260,10 +1327,10 @@ class AutomationForegroundService : Service() {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val ch = NotificationChannel(
             CHANNEL_ID,
-            "PR Social Pro 24/7 Engine",
+            "PR-Fams Pro 24/7 Engine",
             NotificationManager.IMPORTANCE_LOW
         ).apply {
-            description = "Keeps PR Social Instagram automation running 24/7"
+            description = "Keeps PR Social & FamsUpTasks automation running 24/7"
         }
         nm.createNotificationChannel(ch)
     }

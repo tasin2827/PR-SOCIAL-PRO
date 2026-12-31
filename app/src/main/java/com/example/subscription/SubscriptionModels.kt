@@ -8,6 +8,7 @@ import kotlin.math.roundToInt
 data class SubscriptionPackage(
     val id: String,
     val packageType: String = "",
+    val module: String = "pr_social",
     val name: String,
     val description: String,
     val priceBdt: Double,
@@ -16,6 +17,16 @@ data class SubscriptionPackage(
 ) {
     val usdAmount: Double
         get() = priceBdt / AppConfig.BDT_PER_USD
+
+    fun normalizedModule(): String = normalizeModuleId(module)
+
+    fun isCombo(): Boolean = normalizedModule() == "combo"
+
+    fun matchesTabModule(tabModule: String): Boolean {
+        val normTab = normalizeModuleId(tabModule)
+        val normPkg = normalizedModule()
+        return normPkg == "combo" || normPkg == normTab
+    }
 
     fun formattedBdt(): String {
         return if (priceBdt % 1.0 == 0.0) {
@@ -32,10 +43,24 @@ data class SubscriptionPackage(
     }
 
     companion object {
+        const val MODULE_PR_SOCIAL = "pr_social"
+        const val MODULE_FAMSUP = "famsup"
+        const val MODULE_COMBO = "combo"
+
+        fun normalizeModuleId(raw: String?): String {
+            val clean = raw?.trim()?.lowercase(Locale.US).orEmpty()
+            return when {
+                clean == "combo" || clean == "both" || clean == "all" || clean.contains("combo") -> MODULE_COMBO
+                clean == "famsup" || clean == "famsuptasks" || clean == "famsup_tasks" || clean.contains("fams") -> MODULE_FAMSUP
+                else -> MODULE_PR_SOCIAL
+            }
+        }
+
         val FALLBACK_PACKAGES: List<SubscriptionPackage> = listOf(
             SubscriptionPackage(
                 id = "pkg_15d",
                 packageType = "15d",
+                module = MODULE_PR_SOCIAL,
                 name = "15 Days Pro Plan",
                 description = "Full 24/7 PR Social & Instagram Automation",
                 priceBdt = 60.0,
@@ -45,6 +70,7 @@ data class SubscriptionPackage(
             SubscriptionPackage(
                 id = "pkg_30d",
                 packageType = "30d",
+                module = MODULE_PR_SOCIAL,
                 name = "30 Days Pro Plan",
                 description = "Best Value 30-Day 24/7 Automation",
                 priceBdt = 150.0,
@@ -82,6 +108,7 @@ data class PaymentRequestRecord(
     val method: String,
     val trxId: String,
     val status: String,
+    val targetModule: String = SubscriptionPackage.MODULE_PR_SOCIAL,
     val rejectReason: String = "",
     val createdAtMs: Long,
     val updatedAtMs: Long,
@@ -95,11 +122,15 @@ data class SubscriptionState(
     val expiresAtMs: Long = 0L,
     val remainingTimeMs: Long = 0L,
     val isFamsUpPlanActive: Boolean = false,
+    val famsUpPlanStatus: String = "free",
     val activeFamsUpPackageName: String = "Free Tier",
     val famsUpExpiresAtMs: Long = 0L,
     val famsUpRemainingTimeMs: Long = 0L,
     val hasUsedTrial: Boolean = false,
     val deviceTrialClaimed: Boolean = false,
+    val hasUsedTrialFamsUp: Boolean = false,
+    val deviceFamsUpTrialClaimed: Boolean = false,
+    val selectedPackageModule: String = SubscriptionPackage.MODULE_PR_SOCIAL,
     val serverTimeOffsetMs: Long = 0L,
     val packages: List<SubscriptionPackage> = SubscriptionPackage.FALLBACK_PACKAGES,
     val paymentRequests: List<PaymentRequestRecord> = emptyList(),
